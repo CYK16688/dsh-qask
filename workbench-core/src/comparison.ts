@@ -489,7 +489,7 @@ export class ComparisonService {
         if (existing) return existing
         const owning = db.runs.find(r => !r.nativeWorkbench && r.routes.some(c => ownsSession(c, sourceId)))
         if (owning && db.continuations[owning.taskId]?.sessionId !== sourceId) {
-          throw new ComparisonError('recursive-comparison', '比较中的候选路线不能再次自动创建候选。')
+          throw new ComparisonError('recursive-comparison', '比较中的候选窗口不能再次自动创建候选。')
         }
       }
       const preferences = comparisonPreferences(db.settings)
@@ -1264,8 +1264,8 @@ export class ComparisonService {
     return this.locked(id, async () => {
       const run = await this.read(id); const route = run.routes.find(c => c.id === routeId)
       this.requireActiveRun(run)
-      if (!route || route.phase !== 'needs-attachments') throw new ComparisonError('bad-state', '此路线当前不等待附件。')
-      if (!Array.isArray(receipts) || receipts.length !== run.attachments.length || receipts.some(r => typeof r !== 'string' || !/^[0-9a-f-]{36}$/i.test(r))) throw new ComparisonError('bad-request', '请为此路线上传全部原附件。')
+      if (!route || route.phase !== 'needs-attachments') throw new ComparisonError('bad-state', '此窗口当前不等待附件。')
+      if (!Array.isArray(receipts) || receipts.length !== run.attachments.length || receipts.some(r => typeof r !== 'string' || !/^[0-9a-f-]{36}$/i.test(r))) throw new ComparisonError('bad-request', '请为此窗口上传全部原附件。')
       await this.sendInitial(id, routeId, receipts); return this.read(id)
     })
   }
@@ -1516,19 +1516,19 @@ export class ComparisonService {
         if (route.cwd && baseline) {
           const afterBoundary = (event: ComparisonNativeEvent) => event.seq > (end?.seq ?? -1) &&
             ['turn/start', 'user/message', 'tool/call', 'tool/ptc-dispatch-start', 'working-directory/change'].includes(event.type)
-          if (observed?.cwd !== route.cwd) result.note = '路线的实际工作目录已变化，无法固定累计改动。'
+          if (observed?.cwd !== route.cwd) result.note = '窗口的实际工作目录已变化，无法固定累计改动。'
           else if (end && !events.some(afterBoundary)) {
             try {
               const snapshot = await captureResultSnapshot(route.cwd, {id: `result-${result.id}`})
               const after = await this.native.readEvents(route.sessionId)
-              if (after.some(afterBoundary)) throw new Error('捕获结果时路线已继续执行或切换目录。')
+              if (after.some(afterBoundary)) throw new Error('捕获结果时窗口已继续执行或切换目录。')
               const team = await this.native.observe(route.sessionId)
-              if (team.cwd !== route.cwd || sourceBusy(team) || team.childrenKnown !== true || !isDeepStrictEqual(team.children, observed?.children)) throw new Error('捕获结果时路线目录或团队状态发生变化。')
+              if (team.cwd !== route.cwd || sourceBusy(team) || team.childrenKnown !== true || !isDeepStrictEqual(team.children, observed?.children)) throw new Error('捕获结果时窗口目录或团队状态发生变化。')
               const diff = await compareSnapshots(baseline, snapshot)
               Object.assign(result, {snapshot, snapshotId: snapshot.id, patch: diff.patch, truncated: diff.truncated,
                 files: diff.files.map((f: any) => typeof f === 'string' ? f : f.path ?? String(f))})
             } catch (error) { result.note = `无法固定这次代码结果：${message(error)}` }
-          } else result.note = '路线已继续执行，未将当前文件冒充本轮结束时的代码结果。'
+          } else result.note = '窗口已继续执行，未将当前文件冒充本轮结束时的代码结果。'
         }
         result.roundDiff = await roundDiff
         await this.mutate(id, r => { const c = r.routes.find(x => x.id === route.id)!; const d = c.dispatches.find(x => x.id === dispatch.id)!;
@@ -1792,8 +1792,8 @@ export class ComparisonService {
         return this.read(id)
       }
       const route = run.routes.find(c => c.id === routeId)
-      if (route?.cleanedAt) throw new ComparisonError('bad-state', '此路线已移入回收区，请先恢复或从历史结果另开。')
-      if (!route || !['failed', 'interrupted', 'cancelled', 'pending'].includes(route.phase)) throw new ComparisonError('bad-state', '此路线不能直接重试。请先核实原生投递状态。')
+      if (route?.cleanedAt) throw new ComparisonError('bad-state', '此窗口已回收，请先恢复或从历史结果另开。')
+      if (!route || !['failed', 'interrupted', 'cancelled', 'pending'].includes(route.phase)) throw new ComparisonError('bad-state', '此窗口不能直接重试。请先核实原生投递状态。')
       if (run.nativeWorkbench) {
         if (route.cwd || isNativeMainline(run, route)) {
           throw new ComparisonError('bad-state', '请在原生对话中重试，或从结果页补发未接收的广播。')
@@ -1817,7 +1817,7 @@ export class ComparisonService {
       }
       if (run.restoration) throw new ComparisonError('bad-state', '请在恢复的会话中重新发送这次追问。')
       if (followup && !fromBaseline) {
-        throw new ComparisonError('bad-state', '可在此路线重新发送该问题，或从共同起点重做。')
+        throw new ComparisonError('bad-state', '可在此窗口重新发送该问题，或从起点重做。')
       }
       let model = route.model
       if (run.entry === 'standalone' && route.dispatches.length) {
@@ -1914,7 +1914,7 @@ export class ComparisonService {
       : this.broadcastRoutes(run, input.routeIds)
     const legacyReceipts = routes.map(route => this.broadcastReceipts(input.attachmentReceipts?.[route.id]))
     if (!question && !(savedAttachments?.length || (savedAttachments === undefined && legacyReceipts.every(receipts => receipts.length)))) {
-      throw new ComparisonError('bad-request', '请输入追问或为每条接收路线上传有效附件。')
+      throw new ComparisonError('bad-request', '请输入追问或为每条接收窗口上传有效附件。')
     }
     if (!allowUnconfigured) await this.assertBroadcastModels(routes, run)
     const mainlineResultId = run.nativeWorkbench && run.entry === 'task' && !routes.some(route => isNativeMainline(run, route))
@@ -2081,7 +2081,7 @@ export class ComparisonService {
       await this.refresh(id)
       const run = await this.read(id); const route = run.routes.find(c => c.id === routeId)
       if (route?.detachedAt) throw new ComparisonError('bad-state', '此会话已移出工作台，请先加回。')
-      if (route?.cleanedAt) throw new ComparisonError('bad-state', '此路线已清理，请先恢复目录，或从历史结果另开。')
+      if (route?.cleanedAt) throw new ComparisonError('bad-state', '此窗口已清理，请先恢复目录，或从历史结果另开。')
       const plan = cleanupFingerprint === undefined ? undefined : await this.buildSelectionCleanup(run, routeId)
       if (plan && (plan.fingerprint !== cleanupFingerprint || !plan.items.some(item => item.canRemove))) {
         throw new ComparisonError('stale-preview', '其他工作树已变化，请重新核对删除范围。')
@@ -2107,7 +2107,7 @@ export class ComparisonService {
         const snapshot = result.snapshot as ComparisonSnapshot
         moved ||= code.contentFingerprint !== snapshot.contentFingerprint || (run.nativeWorkbench === true && code.head !== snapshot.baseCommit)
       }
-      if (moved && !continueCurrent) throw new ComparisonError('comparison-stale-result', '此路线在结果之后有新进度。请选择按当前进度继续。')
+      if (moved && !continueCurrent) throw new ComparisonError('comparison-stale-result', '此窗口在结果之后有新进度。请选择按当前进度继续。')
       await this.store.update(db => {
         const saved = db.runs.find(r => r.id === id)!
         recordRouteSelection(db, saved, route, result.id, moved)
@@ -2664,8 +2664,8 @@ export class ComparisonService {
     return this.locked(id, async () => {
       const run = await this.read(id); const route = run.routes.find(c => c.id === routeId)
       this.requireActiveRun(run)
-      if (!route?.cwd || run.selection?.routeId !== routeId) throw new ComparisonError('bad-state', '请先采用这条路线。')
-      if (route.cleanedAt) throw new ComparisonError('bad-state', '请先恢复路线目录。')
+      if (!route?.cwd || run.selection?.routeId !== routeId) throw new ComparisonError('bad-state', '请先采用这个窗口。')
+      if (route.cleanedAt) throw new ComparisonError('bad-state', '请先恢复窗口目录。')
       if (!routeBaseline(run, route) || route.repoRoot === run.sourceCwd) throw new ComparisonError('unavailable', '并行实施需要 Git 项目的独立工作树，请在 Git 项目中重新打开窗口。')
       if (selectedSession(run, run.selection) !== route.sessionId) {
         throw new ComparisonError('bad-state', '已采用的是历史尝试，请打开其原生会话继续。')
@@ -2706,7 +2706,7 @@ export class ComparisonService {
       if (run.sourceAtSeq === undefined && !routeId) return this.mutate(id, r => { r.phase = 'cancelled' })
       if (routeId) {
         const route = run.routes.find(c => c.id === routeId)
-        if (!route) throw new ComparisonError('not-found', '找不到路线。')
+        if (!route) throw new ComparisonError('not-found', '找不到窗口。')
         if (!dispatchId && ['pending','needs-attachments'].includes(route.phase)) {
           await this.mutate(id, r => {r.routes.find(c=>c.id===routeId)!.phase='cancelled'})
         } else {
@@ -2746,7 +2746,7 @@ export class ComparisonService {
     if (isNativeMainline(run, route)) throw new ComparisonError('bad-state', '主线目录由用户保留。')
     if (route.workspace) throw new ComparisonError('bad-state', '此窗口使用用户指定的目录，由用户保留。')
     const snapshotId = (route.workspaceSnapshot as ComparisonSnapshot | undefined)?.id ?? run.snapshotId
-    if (!snapshotId || !route.cwd || !route.repoRoot) throw new ComparisonError('bad-state', '此路线没有可验证的独立代码副本。')
+    if (!snapshotId || !route.cwd || !route.repoRoot) throw new ComparisonError('bad-state', '此窗口没有可验证的独立代码副本。')
     const legacy = {snapshotId, routeKey: `${route.id}-${route.attempt}`, sourceRoot: run.sourceCwd}
     const allocation = route.allocatedWorktree
     if (allocation?.linked) {
@@ -2774,8 +2774,8 @@ export class ComparisonService {
     const run = await this.read(runId)
     const route = run.routes.find(item => item.id === routeId)!
     const state = await this.native.observe(route.sessionId)
-    if (sourceBusy(state) || state.childrenKnown !== true) throw new ComparisonError('busy', '路线或子任务仍在运行、排队，或状态无法确认。')
-    if (state.cwd !== route.cwd) throw new ComparisonError('in-use', '路线已切换目录，请重新核对。')
+    if (sourceBusy(state) || state.childrenKnown !== true) throw new ComparisonError('busy', '窗口或子任务仍在运行、排队，或状态无法确认。')
+    if (state.cwd !== route.cwd) throw new ComparisonError('in-use', '窗口已切换目录，请重新核对。')
     if (run.nativeWorkbench && !route.cleanedAt) {
       const saved = (route.result?.snapshot ?? routeBaseline(run, route)) as ComparisonSnapshot | undefined
       const current = await inspectSnapshotSource(route.cwd!, {includeUntracked: 'all'})
@@ -2789,7 +2789,7 @@ export class ComparisonService {
     const refs = await this.native.readSessionReferences(route.repoRoot!)
     if (!restoring && refs.some(value => !sessionIds.includes(value.sessionId))) throw new ComparisonError('in-use', '其他会话仍引用此目录，请先处理引用。')
     if (archived && sessionIds.some(id => refs.find(value => value.sessionId === id)?.archived !== true)) {
-      throw new ComparisonError('in-use', '路线已重新打开，请重新预览清理。')
+      throw new ComparisonError('in-use', '窗口已重新打开，请重新预览清理。')
     }
     const sessions = sessionIds.map(id => ({sessionId: id, archived: refs.find(value => value.sessionId === id)?.archived === true}))
     if (restoring) return sessions
@@ -2799,11 +2799,11 @@ export class ComparisonService {
     if (!latest.selection && !latest.dismissedAt && !adoptingRouteId) throw new ComparisonError('bad-state', '请先采用一个结果或弃用整个工作台，再回收目录。')
     if (latest.selection?.routeId === routeId || latest.appliedResult?.routeId === routeId || latest.applicationIntent?.routeId === routeId ||
         Object.values(db.continuations).some(value => sessionIds.includes(value.sessionId))) {
-      throw new ComparisonError('in-use', '这是已采用或正在继续的路线。')
+      throw new ComparisonError('in-use', '这是已采用或正在继续的窗口。')
     }
     if (db.runs.some(value => sessionIds.includes(value.sourceSessionId) ||
         (value.id !== runId && route.repoRoot && (value.sourceCwd === route.repoRoot || value.sourceCwd.startsWith(route.repoRoot + sep))))) {
-      throw new ComparisonError('in-use', '此路线正被其他对比批次作为上下文来源。')
+      throw new ComparisonError('in-use', '此窗口正被其他对比记录作为上下文来源。')
     }
     if (route.repoRoot && db.runs.some(value => value.routes.some(candidate =>
       candidate.implementationPreparationHistory?.some(preparation => preparation.allocated?.path === route.repoRoot)))) {
@@ -2969,7 +2969,7 @@ export class ComparisonService {
           throw error
         })) {
           const restored = await target.inspect()
-          if (restored.cwd !== route.cwd || restored.worktreePath !== route.repoRoot) throw new Error('恢复目录与路线记录不一致。')
+          if (restored.cwd !== route.cwd || restored.worktreePath !== route.repoRoot) throw new Error('恢复目录与窗口记录不一致。')
           await this.native.unarchiveCandidate({sessionId: route.sessionId, cwd: route.cwd!, runId: id, sessionIds: route.cleanupArchivedSessionIds})
           run = await this.mutate(id, value => {const saved = value.routes.find(candidate => candidate.id === route.id)!;
             saved.cleanedAt = undefined; saved.quarantinePath = undefined; saved.purgeIntent = undefined; saved.cleanupArchivedSessionIds = undefined})
@@ -2990,7 +2990,7 @@ export class ComparisonService {
         const purgePending = 'purgePending' in preview && preview.purgePending === true
         if (purgePending) item.purgePending = true
         if (preview.worktreePath !== (route.quarantinePath ? join(route.quarantinePath, basename(route.repoRoot!)) : route.repoRoot) ||
-            relative(preview.worktreePath, preview.cwd) !== relative(route.repoRoot!, route.cwd!)) throw new Error('目录与路线记录不一致。')
+            relative(preview.worktreePath, preview.cwd) !== relative(route.repoRoot!, route.cwd!)) throw new Error('目录与窗口记录不一致。')
         await assertManagedRouteUnused(preview.wrapperPath)
         if (route.cleanedAt) {
           item.sessions = await this.assertCleanupSafe(id, route.id, true, true)
@@ -3014,7 +3014,7 @@ export class ComparisonService {
       const preview = await this.buildCleanupPreview(id)
       if (preview.fingerprint !== fingerprint) throw new ComparisonError('stale-preview', '目录或任务状态已变化，请重新预览。')
       const eligible = preview.items.filter(item => item.canRemove)
-      if (!eligible.length) throw new ComparisonError('bad-state', '没有可安全清理的未采用路线。')
+      if (!eligible.length) throw new ComparisonError('bad-state', '没有可安全清理的未采用窗口。')
       for (const item of eligible) {
         const run = await this.read(id); const route = run.routes.find(value => value.id === item.routeId)!
         const sessions = await this.assertCleanupSafe(id, route.id)
@@ -3052,7 +3052,7 @@ export class ComparisonService {
   async restoreCleaned(id: string, routeId: string, fingerprint?: string): Promise<ComparisonRun> {
     return this.locked(id, async () => {
       const run = await this.read(id); const route = run.routes.find(value => value.id === routeId)
-      if (!route?.quarantinePath || route.purgedAt) throw new ComparisonError('bad-state', '此路线不在回收区。')
+      if (!route?.quarantinePath || route.purgedAt) throw new ComparisonError('bad-state', '此窗口不在回收区。')
       const target = this.cleanupTarget(run, route)
       const preview = await target.inspect(route.quarantinePath)
       if ('purgePending' in preview && preview.purgePending) throw new ComparisonError('bad-state', '永久删除已开始，无法恢复不完整目录。请继续删除或从保存的结果另开。')
@@ -3069,7 +3069,7 @@ export class ComparisonService {
   async purgeCleaned(id: string, routeId: string, fingerprint: string): Promise<ComparisonRun> {
     return this.locked(id, async () => {
       const run = await this.read(id); const route = run.routes.find(value => value.id === routeId)
-      if (!route?.quarantinePath || route.purgedAt) throw new ComparisonError('bad-state', '此路线不在回收区。')
+      if (!route?.quarantinePath || route.purgedAt) throw new ComparisonError('bad-state', '此窗口不在回收区。')
       const target = this.cleanupTarget(run, route)
       const inspected = await target.inspect(route.quarantinePath)
       if ('purgeBlockedReason' in inspected && typeof inspected.purgeBlockedReason === 'string') {
@@ -3143,7 +3143,7 @@ export class ComparisonService {
   async restore(id: string, routeId: string, resultId: string, createWorktree = false): Promise<ComparisonRun> {
     return this.locked(id, async () => {
       const parent = await this.read(id); const route = parent.routes.find(c=>c.id===routeId)
-      if (!route) throw new ComparisonError('not-found', '找不到路线。')
+      if (!route) throw new ComparisonError('not-found', '找不到窗口。')
       const {result, sessionId, cwd, attempt} = this.findResult(route, resultId)
       if (result.endSeq === undefined || !cwd || (!createWorktree && !result.snapshot)) {
         throw new ComparisonError('unavailable', '此结果没有完整代码快照与历史位置，不能精确恢复。')

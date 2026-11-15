@@ -98,7 +98,7 @@ function openSettings() {
 async function openOrdinaryPanes() {
   layoutService.selectPanel(panelId)
   await settle()
-  byText('普通窗格', 'button').props.onClick()
+  byText('普通对话窗口', 'button').props.onClick()
   await settle()
 }
 

@@ -953,7 +953,7 @@ export function createComparisonWorkbench(React: ReactHost, {
           const value = await call<ComparisonRun>('get', { runId }, signal)
           if (controller.signal.aborted || version !== requestVersion.current) return
           if (value.id !== runId || (standalone ? value.entry !== 'standalone' : value.sourceSessionId !== sourceSessionId)) {
-            throw new Error('宿主返回了不同的对比批次。')
+            throw new Error('宿主返回了不同的对比记录。')
           }
           setRun(value)
           setPollError('')
@@ -1645,7 +1645,7 @@ export function createComparisonWorkbench(React: ReactHost, {
           throw failure
         }
         setUnconfirmedBroadcast(attempt.runId)
-        throw new Error(`本次广播登记状态未确认，请核对原批次。${errorText(failure)}`)
+        throw new Error(`本次广播登记状态未确认，请核对原广播。${errorText(failure)}`)
       }
       broadcastAttempts.current.delete(attempt.runId)
       setUnconfirmedBroadcast(undefined)
@@ -1702,7 +1702,7 @@ export function createComparisonWorkbench(React: ReactHost, {
             if (picked) throw new Error('请选择本次广播的原附件。')
             return
           }
-          if (manifest.some(file => !file.sha256)) setResultStatus('旧批次未保存附件校验信息，本次按原文件名、类型和大小补发。')
+          if (manifest.some(file => !file.sha256)) setResultStatus('旧记录未保存附件校验信息，本次按原文件名、类型和大小补发。')
           void saveBroadcastAttachments(matched, broadcastCacheId(runId, batchId))
           upload = await uploadBroadcastFiles([route], matched)
         }
@@ -1774,7 +1774,7 @@ export function createComparisonWorkbench(React: ReactHost, {
         h('div', { className: cls('dialog-body') },
           preview && h('p', null, code ? '将回复和改动带回原主线，保存为上下文。你下次发言时再继续。'
             : '将所选方案保存到原主线上下文。你下次发言时再继续。'),
-          code && h('p', { className: cls('muted') }, '改动相对于共同起点，带回后保持未提交，不创建提交或改写分支历史。'),
+          code && h('p', { className: cls('muted') }, '改动相对于起点，带回后保持未提交，不创建提交或改写分支历史。'),
           preview && h('code', { className: cls('dialog-path') }, preview.targetCwd),
           preview?.reply && h('details', { open: !code }, h('summary', null, '所选回复'), h('pre', { className: cls('reply') }, preview.reply)),
           code && preview.application && h('details', { open: true },
@@ -2173,11 +2173,11 @@ export function createComparisonWorkbench(React: ReactHost, {
 
     function retryRoute(route: ComparisonRoute): any {
       const fromBaseline = route.dispatches.length > 1 && (route.phase === 'failed' || route.phase === 'interrupted')
-      return button(fromBaseline ? '从共同起点重做' : '重试此路线', () => {
+      return button(fromBaseline ? '从起点重做' : '重试此窗口', () => {
         void mutate(async () => setRun(await call('retry', { runId, routeId: route.id, ...(fromBaseline ? { fromBaseline } : {}) })))
       }, {
         disabled: working,
-        'aria-label': (fromBaseline ? '从共同起点重做 ' : '重试 ') + route.title,
+        'aria-label': (fromBaseline ? '从起点重做 ' : '重试 ') + route.title,
         title: fromBaseline ? '用初始问题创建新尝试' : undefined,
       })
     }
@@ -2328,7 +2328,7 @@ export function createComparisonWorkbench(React: ReactHost, {
 
     function recycleRoutes(preview: ComparisonCleanupPreview): void {
       if (preview !== cleanup || !preview.fingerprint || !preview.items.some((item) => item.canRemove)) return
-      finishCleanup('cleanup.apply', { runId, fingerprint: preview.fingerprint }, '目录已移入回收区，可以恢复或永久删除。')
+      finishCleanup('cleanup.apply', { runId, fingerprint: preview.fingerprint }, '目录已回收，可以恢复或永久删除。')
     }
 
     function changeRecycledRoute(item: ComparisonCleanupItem, purge = false): void {
@@ -2394,7 +2394,7 @@ export function createComparisonWorkbench(React: ReactHost, {
       void mutate(async () => {
         const restored = await call<ComparisonRun>('restore', createWorktree ? { ...target, createWorktree: true } : target)
         if (!restored.id || restored.id === target.runId || !restored.sourceSessionId || !restored.routes.length) {
-          throw new Error('宿主未返回新的历史路线。')
+          throw new Error('宿主未返回新的历史窗口。')
         }
         if (standalone ? restored.entry === 'standalone' : restored.sourceSessionId === sourceSessionId) {
           switchRun(restored.id, true)
@@ -2412,7 +2412,7 @@ export function createComparisonWorkbench(React: ReactHost, {
       if (!adopted && !mainlineSelected) return
       void mutate(async () => {
         const value = await call<{ run: ComparisonRun; sessionId: string }>('unselect', { runId })
-        if (value.run.id !== runId) throw new Error('宿主返回了不同的对比批次。')
+        if (value.run.id !== runId) throw new Error('宿主返回了不同的对比记录。')
         setRun(value.run)
         setApplication(null)
         setAdopting(null)
@@ -2802,7 +2802,7 @@ export function createComparisonWorkbench(React: ReactHost, {
         ? button('重新读取来源', retryPrepare)
         : '读取来源…')
       return h('div', { className: cls('setup') },
-        continuationRun && button(continuationRun.selectedRouteId === mainlineId ? '继续已保留主线' : '继续已采用路线',
+        continuationRun && button(continuationRun.selectedRouteId === mainlineId ? '继续已保留主线' : '继续已采用窗口',
           () => openHistory(continuationRun, true), { disabled: working }),
         showGuide && h('div', { className: cls('guide'), role: 'note', 'aria-label': '新手引导' },
           h('p', { className: cls('guide-title') }, '三步开始对比'),
@@ -2819,14 +2819,14 @@ export function createComparisonWorkbench(React: ReactHost, {
             h('p', { role: 'status', className: cls('muted') }, '请先在主线完成一轮对话。'),
             button('重新读取主线', retryPrepare, { disabled: working })),
           !needsFirstSourceTurn && (waitsForFirstTurn
-            ? h('p', { role: 'status', className: cls('muted') }, '主线汇总后，新增路线才会开始。')
+            ? h('p', { role: 'status', className: cls('muted') }, '主线汇总后，新增窗口才会开始。')
             : sourceBusy && h('p', { className: cls('muted') }, startFrom === 'after-team'
-              ? '当前子任务结束且主线汇总后，新增路线才会开始。'
-              : '此刻从上个完整回合分出路线。进行中的结果尚未进入该回合。')),
+              ? '当前子任务结束且主线汇总后，新增窗口才会开始。'
+              : '此刻从上个完整回合分出窗口。进行中的结果尚未进入该回合。')),
           h('div', { className: cls('question'),
             onDragOver: (event: any) => { if (Array.from(event.dataTransfer?.types ?? []).includes('Files')) event.preventDefault() },
             onDrop: (event: any) => { event.preventDefault(); addFiles(event.dataTransfer.files) } },
-            h('textarea', { className: mp('field'), value: question, 'aria-label': '对比问题', placeholder: '让新增路线处理什么？',
+            h('textarea', { className: mp('field'), value: question, 'aria-label': '对比问题', placeholder: '让新增窗口处理什么？',
               disabled: working, rows: 4, onChange: (event: any) => setQuestion(event.currentTarget.value),
               onPaste: (event: any) => { if (event.clipboardData?.files?.length) addFiles(event.clipboardData.files) } }),
             h('input', { ref: chooser, type: 'file', hidden: true, multiple: true, 'aria-label': '对比附件文件',
@@ -2858,7 +2858,7 @@ export function createComparisonWorkbench(React: ReactHost, {
           (prepare.code || (prepare.codeError && mode === 'trial')) && h('details', { className: cls('code'), open: Boolean(prepare.code?.untracked.length || prepare.codeError) },
             h('summary', null, '代码起点', prepare.code && ' · ' + prepare.code.head.slice(0, 10)),
             prepare.codeError ? h('p', { role: 'status' }, prepare.codeError) : h('div', null,
-              h('p', { className: cls('muted') }, '新增路线使用启动时的工作区快照，包含已跟踪文件的改动。'),
+              h('p', { className: cls('muted') }, '新增窗口使用启动时的工作区快照，包含已跟踪文件的改动。'),
               ...((prepare.code?.untracked ?? []).map((path) => h('label', { className: cls('check'), key: path },
                 h('input', { type: 'checkbox', disabled: working, checked: includeUntracked.includes(path),
                   onChange: (event: any) => {
@@ -3005,7 +3005,7 @@ export function createComparisonWorkbench(React: ReactHost, {
         mainlineResult && h(ResultOverview, { result: mainlineResult }),
         mainlineResult ? h(EvidenceCard, { latest: mainline.result, result: mainlineResult }) :
           h('p', { className: cls('muted') + ' ' + cls('result-empty') }, mainline.phase === 'running' || mainline.phase === 'queued'
-            ? '等待主线结果' : '此批次暂无主线结果'),
+            ? '等待主线结果' : '本次暂无主线结果'),
         h('div', { className: mp('actions') + ' ' + cls('result-decision') },
           button('继续主线', mainlineSelected || currentRun?.dismissedAt ? () => openMainline(true) : keepMainline,
             { disabled: working || mainline.phase === 'unavailable', className: mp('button') + ' ' + mp('button--primary') }),
@@ -3117,7 +3117,7 @@ export function createComparisonWorkbench(React: ReactHost, {
           h('summary', { className: mp('button') + ' ' + mp('button--icon'), title: '更多操作', 'aria-label': '更多操作' },
             toolIcon('M5 12h.01M12 12h.01M19 12h.01')),
           h('div', { className: mp('popover') },
-            onOrdinary && button('普通窗格', onOrdinary, { disabled: working, className: mp('button') + ' ' + mp('popover-action') }),
+            onOrdinary && button('普通对话窗口', onOrdinary, { disabled: working, className: mp('button') + ' ' + mp('popover-action') }),
             currentRun && !currentRun.selection && !currentRun.dismissedAt && button('都不采用', dismiss,
               { disabled: working || currentRun.phase === 'waiting_source' || currentRun.phase === 'preparing', className: mp('button') + ' ' + mp('popover-action') }))),
         iconButton(maximizeLabel, () => setMaximized((previous) => !previous),
@@ -3192,11 +3192,11 @@ export function createComparisonWorkbench(React: ReactHost, {
         currentRun.waitReason || '等待官方子任务结束，由主线汇总后再准备外援。'),
       currentRun.phase === 'waiting_source' && currentRun.startFrom === 'latest-completed'
         && !currentRun.waitReason
-        && h('span', { className: cls('muted') }, '新增路线等待主线完成第一个回合。'),
+        && h('span', { className: cls('muted') }, '新增窗口等待主线完成第一个回合。'),
       currentRun.contextPartial && h('span', { className: cls('muted') },
         nativeWorkbench
           ? currentRun.sourceAtSeq === -1 ? '主线尚无完整回合，新增窗口从空白开始。' : '新增窗口使用最近已完成的对话。'
-          : '新增路线从上个完整回合开始，未继承当时进行中的结果。',
+          : '新增窗口从上个完整回合开始，未继承当时进行中的结果。',
         !nativeWorkbench && currentRun.snapshotId && ' 代码取启动时的快照。'),
       attachmentProgress && h('span', { role: 'status' }, `上传附件 ${attachmentProgress.completed}/${attachmentProgress.total}`),
       currentRun.phase === 'waiting_source' && button('取消等待', () => {
@@ -3234,7 +3234,7 @@ export function createComparisonWorkbench(React: ReactHost, {
         showMainline && button(mainlineLabel, () => openMainline(), { key: mainlineId, 'aria-pressed': activePaneId === mainlineId }),
         ...visibleRoutes.map((route) => button(route.title, () => openRoute(route),
           { key: route.id, 'aria-pressed': route.id === activePaneId, disabled: Boolean(route.cleanedAt),
-            title: route.cleanedAt ? route.purgedAt ? '路线目录已永久删除' : '路线目录已回收' : undefined }))),
+            title: route.cleanedAt ? route.purgedAt ? '窗口目录已永久删除' : '窗口目录已回收' : undefined }))),
       currentRun && !nativeWorkbench && adopted && !adopted.cleanedAt && adoptedSessionId === adopted.sessionId && !historicalPane
         && currentRun.mode === 'plan' && implementing && h('div', { className: mp('panel') },
         h('div', { className: mp('actions'), role: 'group', 'aria-label': '实施权限' },
@@ -3262,7 +3262,7 @@ export function createComparisonWorkbench(React: ReactHost, {
             && latestDispatch?.broadcastId === `initial-${currentRun.id}` && latestDispatch.phase === 'not-sent'
             && !route.error && !latestDispatch.error
           const compactModelRequest = !uploadErrors[route.id] && (missingModel || modelRequestReady)
-          const cleaned = attempt.cleanedAt ? attempt.purgedAt ? '路线目录已永久删除' : '路线目录已回收' : ''
+          const cleaned = attempt.cleanedAt ? attempt.purgedAt ? '窗口目录已永久删除' : '窗口目录已回收' : ''
           const canSwitch = !historicalPane && !cleaned && !currentRun.selection && !currentRun.restoration && !currentRun.gitLaunch && !currentRun.chatOnly
             && !currentRun.dismissedAt && (nativeWorkbench
               ? route.id !== mainlineId && !busyRoutes.has(route.phase)
@@ -3378,7 +3378,7 @@ export function createComparisonWorkbench(React: ReactHost, {
           )
         }) : []),
         currentRun && !paneCount && h('div', { className: mp('empty') },
-          h('p', null, '此工作台的路线已回收'), button('查看结果', () => setTab('results'))),
+          h('p', null, '此工作台的窗口已回收'), button('查看结果', () => setTab('results'))),
       ),
       !singleConversation && !historicalPane && recipients.length > 0 && h('footer', { className: mp('footer') },
         h(BroadcastComposer, { ...followup, busy: working || unconfirmedBroadcast === runId, recipients, selectedPaneIds: selectedIds, attachmentProgress,
@@ -3397,14 +3397,14 @@ export function createComparisonWorkbench(React: ReactHost, {
           h('span', null, standalone && '独立工作台 · ', modeLabel[currentRun.mode]),
           !isolatedWorktree && h('span', null, '实时目录 · 只读'),
           currentRun.dismissedAt && h('span', { role: 'status' }, '已弃用'),
-          currentRun.baseCommit && h('code', { title: '共同起点' }, currentRun.baseCommit.slice(0, 10)),
+          currentRun.baseCommit && h('code', { title: '起点' }, currentRun.baseCommit.slice(0, 10)),
           currentRun.testCommand && h('span', null, '验收 ', h('code', null, currentRun.testCommand)),
           currentRun.attachments.length > 0 && h('span', { title: currentRun.attachments.map((file) => file.name).join('、') }, `${currentRun.attachments.length} 个附件`)),
         nativeMainlineRoute && currentRun.baseCommit && h('div', { className: cls('result-context') + ' ' + cls('muted') },
-          h('span', null, '外援共同起点 ', h('code', { title: currentRun.baseCommit }, currentRun.baseCommit.slice(0, 10))),
+          h('span', null, '外援起点 ', h('code', { title: currentRun.baseCommit }, currentRun.baseCommit.slice(0, 10))),
           currentRun.testCommand && h('span', null, '验收 ', h('code', null, currentRun.testCommand))),
-        batches.length > 0 && h('label', { className: cls('result-batches') }, '广播批次',
-          select('广播批次', selectedBatch?.id ?? '', (id) => {
+        batches.length > 0 && h('label', { className: cls('result-batches') }, '广播记录',
+          select('广播记录', selectedBatch?.id ?? '', (id) => {
             setBroadcastId(id)
             setApplication(null)
             setAdopting(null)
@@ -3498,7 +3498,7 @@ export function createComparisonWorkbench(React: ReactHost, {
                     if (files.length) retryBroadcast(route, batchDispatch, files)
                     event.currentTarget.value = ''
                   } }))),
-            removed && h('p', { className: cls('muted') }, purged ? '路线目录已永久删除。' : '路线目录已回收，可在清理预览中查看。'),
+            removed && h('p', { className: cls('muted') }, purged ? '窗口目录已永久删除。' : '窗口目录已回收，可在清理预览中查看。'),
             !selectedBatch && evidence.length > 1 && version && select(route.title + ' 的结果版本', version.result.id,
               (id) => {
                 setVersions((previous) => ({ ...previous, [route.id]: id }))
@@ -3531,7 +3531,7 @@ export function createComparisonWorkbench(React: ReactHost, {
               }),
               canBringBack && !canApplyChanges && appendNativeDraft && version?.result.replies.some(reply => reply.trim())
                 && button(`把建议带回${applicationLabel}`, () => bringAdvice(route, version.result), { disabled: working }),
-              adopting?.routeId === route.id && h('div', { className: cls('continue-current'), role: 'group', 'aria-label': '路线已有新进度' },
+              adopting?.routeId === route.id && h('div', { className: cls('continue-current'), role: 'group', 'aria-label': '窗口已有新进度' },
                 h('span', null, '此结果之后已有新进度。'),
                 button('按当前进度继续', () => requestAdoption(route, adopting.resultId, true), { disabled: working }),
                 button('取消', () => setAdopting(null), { disabled: working })),
@@ -3541,10 +3541,10 @@ export function createComparisonWorkbench(React: ReactHost, {
               nativeWorkbench && route.instruction && h('details', null,
                 h('summary', null, '分工要求'), h('p', { className: cls('reply') }, route.instruction)),
               versionCwd && h('details', { className: cls('route-directory') + ' ' + cls('muted') },
-                h('summary', null, '路线目录'), h('p', null, h('code', null, versionCwd))),
+                h('summary', null, '窗口目录'), h('p', null, h('code', null, versionCwd))),
               h('div', { className: mp('actions') },
                 !route.detachedAt && (canOpenVersion || removed) && button('查看对话', () => openRoute(route, true, version), { 'aria-label': '打开 ' + route.title,
-                  disabled: Boolean(removed), title: removed ? purged ? '路线目录已永久删除' : '路线目录已回收' : undefined }),
+                  disabled: Boolean(removed), title: removed ? purged ? '窗口目录已永久删除' : '窗口目录已回收' : undefined }),
                 target && !isNativeMainline && !continueInWorktree && button('从此结果另开', () => restoreResult(target),
                   { disabled: working || !restorable }),
                 adopted?.id === route.id && button(isNativeMainline ? '撤销保留' : '撤销采用', unselect, { disabled: working })),

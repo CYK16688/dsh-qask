@@ -464,16 +464,21 @@ export function createComparisonWorkbench(React: ReactHost, {
     const failed = result.tests.filter(test => verifiedTestStatus(test) === 'failed').length
     const unverified = result.tests.length - passed - failed
     const round = result.roundDiff
+    // Lead with the two facts that decide a winner (changed code? tests green?), fold the rest
+    // into a single tooltip so the row stays readable at a glance.
+    const changed = result.sharedTurn ? '共享轮次'
+      : round?.files?.length ? `${round.truncated ? '≥' : ''}${round.files.length} 个文件`
+        : round?.files && !round.truncated ? '无改动' : '改动待核实'
+    const testSummary = result.tests.length ? (failed ? `失败 ${failed}` : `通过 ${passed}`) : '无测试'
+    const detail = [
+      result.files && `累计 ${result.files.length} 个文件`,
+      passed > 0 && `${passed} 项通过`, failed > 0 && `${failed} 项失败`,
+      unverified > 0 && `${unverified} 项未确认`,
+    ].filter(Boolean).join(' · ')
     return h('div', { className: cls('result-overview') },
-      h('div', { className: cls('result-facts') },
-        result.sharedTurn ? h('span', null, '共享轮次 · 改动未单独归属') :
-          round?.files?.length ? h('span', null, `本轮${round.truncated ? '至少' : ''} ${round.files.length} 个文件`) :
-            round?.files && !round.truncated ? h('span', null, '本轮无文件改动') : h('span', null, '本轮改动未核实'),
-        result.files && h('span', null, `累计 ${result.files.length} 个文件`),
-        passed > 0 && h('span', { 'data-status': 'passed' }, `${passed} 项测试通过`),
-        failed > 0 && h('span', { 'data-status': 'failed' }, `${failed} 项测试失败`),
-        unverified > 0 && h('span', null, `${unverified} 项测试未确认`),
-        !result.tests.length && h('span', null, '无测试记录')))
+      h('div', { className: cls('result-facts'), title: detail || undefined },
+        h('span', { className: cls('fact-changed') }, changed),
+        h('span', { 'data-status': failed ? 'failed' : passed ? 'passed' : undefined }, testSummary)))
   }
 
   function EvidenceCard({ latest, result }: { latest?: ComparisonResult; result: ComparisonResult }): any {
@@ -2866,6 +2871,15 @@ export function createComparisonWorkbench(React: ReactHost, {
           h('div', { className: cls('options') },
             h('button', { className: mp('button') + ' ' + mp('button--primary'), type: 'submit', disabled: !allowStart },
               '开始对比'),
+            !allowStart && !working && (() => {
+              const reason = !question.trim() ? '先写下要问的问题'
+                : needsFirstSourceTurn ? '请先在主线完成一轮对话'
+                  : !prepare?.capabilities[mode] ? '当前权限不支持此运行方式'
+                    : mode === 'trial' && !prepare?.code ? '并行试做需要 Git 项目'
+                      : invalidWorktree ? invalidWorktree.title + ' 的工作树不可用'
+                        : '检查模型和窗口设置'
+              return h('span', { className: cls('muted'), role: 'status' }, reason)
+            })(),
           ),
         ),
       )
@@ -3136,7 +3150,9 @@ export function createComparisonWorkbench(React: ReactHost, {
         h('span', { className: cls('muted') }, entry.dismissedAt ? '已弃用' : entry.selectedRouteId === mainlineId ? '已保留主线'
           : entry.selectedRouteId ? '已采用' : standalone && !entry.question && entry.phase === 'ready' ? '待发送' : runLabel[entry.phase]),
         h('time', { className: cls('muted'), dateTime: entry.createdAt }, new Date(entry.createdAt).toLocaleString()),
-      ))) : h('p', { className: cls('muted') }, '还没有对比记录'),
+      ))) : h('div', { className: cls('history-empty') },
+        h('p', { className: cls('muted') }, '还没有对比记录'),
+        h('p', { className: cls('muted') }, '在上方写下问题，点「开始对比」，几个窗口会各给一版方案。')),
     )),
     (error || pollError) && h('div', { role: 'alert', className: mp('alert') }, error || pollError,
       nativeWorkbench && !standalone && !runId && button('重新打开工作台', () => {

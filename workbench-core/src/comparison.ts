@@ -36,6 +36,7 @@ import { ComparisonError, type HistoricalSelection,
   lastSourceEvent, sourceBusy, sourceRootBusy, hasSummaryAfter, lastUserRequest, mainlineReply, nativeDispatches,
   confirmsToolStart } from './comparison-helpers.js'
 export { ComparisonError } from './comparison-helpers.js'
+import { listWorkbenches, listWorkbenchGroups, type ReadModelContext } from './comparison-read-model.js'
 
 type Native = ComparisonNative
 type RouteDirectory = {cwd: string; repoRoot: string; branch?: string; workspaceSnapshot?: ComparisonSnapshot}
@@ -1861,18 +1862,7 @@ export class ComparisonService {
   }
 
   async list(sourceSessionId: string, entry?: 'standalone', includeDrafts = false) {
-    if (!includeDrafts) await this.conversationWrite
-    const db = await this.store.read()
-    const parent = db.runs.find(r => r.routes.some(c => ownsSession(c, sourceSessionId)))
-    const taskId = parent?.taskId ?? sourceSessionId
-    const related = db.runs.filter(r => entry === 'standalone' ? r.entry === 'standalone' : r.entry !== 'standalone' && (r.taskId === taskId || r.sourceSessionId === sourceSessionId))
-    const published = includeDrafts ? related : (await Promise.all(related.map(async run =>
-      await this.workbenchConversation(run) ? run : undefined))).filter(run => run !== undefined)
-    return {runs: published.reverse().map(r => ({id: r.id, entry: r.entry,
-      nativeWorkbench: r.nativeWorkbench,
-      layout: r.layout, sourceSessionId: r.sourceSessionId, sourceCwd: r.sourceCwd, dismissedAt: r.dismissedAt,
-      question: r.question, createdAt: r.createdAt, phase: r.phase, selectedRouteId: r.selection?.routeId})),
-      continuationSessionId: db.continuations[taskId]?.sessionId, continuationRunId: db.continuations[taskId]?.runId}
+    return listWorkbenches(this.readModelContext(), sourceSessionId, entry, includeDrafts)
   }
 
   private archivedWorkbenchSessions(): Set<string> {
@@ -1889,35 +1879,21 @@ export class ComparisonService {
     return projects
   }
 
-  async workbenches(cwd?: string, sessionId?: string, includePending = false): Promise<WorkbenchGroup[]> {
-    await this.conversationWrite
-    const directory = directorySetting(cwd, '项目目录')
-    const canonicalDirectory = directory && await realpath(directory).catch(() => directory)
-    const memberId = sessionId === undefined ? undefined : text(sessionId, '会话标识', 240)
-    const archived = this.archivedWorkbenchSessions()
-    const sourceTitles = new Map<string, string | undefined>()
-    const projects = await this.registeredWorkbenchProjects()
-    const workspaceIds = new Map<string, string | undefined>()
-    const groups: WorkbenchGroup[] = []
-    for (const run of (await this.store.read()).runs) {
-      if (directory && run.sourceCwd !== directory && run.sourceCwd !== canonicalDirectory) continue
-      const members = workbenchMembers(run, archived)
-      if (memberId && !members.some(member => member.sessionId === memberId)) continue
-      const hasConversation = await this.workbenchConversation(run)
-      const pendingPreparation = includePending && !hasConversation && memberId && activeSourceWorkbench(run, memberId) &&
-        waitingForWorkbenchPreparation(run)
-      if (!hasConversation && !pendingPreparation) continue
-      if (run.entry !== 'standalone' && !run.workbenchName && !sourceTitles.has(run.sourceSessionId)) {
-        const title = this.host.sessionTitle?.(run.sourceSessionId)
-        sourceTitles.set(run.sourceSessionId, workbenchTitleLine(title) || undefined)
-      }
-      if (!workspaceIds.has(run.sourceCwd)) {
-        workspaceIds.set(run.sourceCwd, await workbenchWorkspaceId(run.sourceCwd, projects))
-      }
-      groups.push(workbenchGroup(run, members, {sourceTitle: sourceTitles.get(run.sourceSessionId), workspaceId: workspaceIds.get(run.sourceCwd),
-        ...(pendingPreparation ? {pendingPreparation: true} : {})}))
+  private readModelContext(directory?: string): ReadModelContext {
+    return {
+      store: this.store,
+      native: this.native,
+      archivedSessionIds: () => this.archivedWorkbenchSessions(),
+      sessionTitle: (sessionId) => this.host.sessionTitle?.(sessionId),
+      workspaceProjects: () => this.registeredWorkbenchProjects(),
+      workbenchConversation: (run) => this.workbenchConversation(run),
+      directory,
+      conversationSettled: () => this.conversationWrite.then(() => undefined),
     }
-    return groups.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt) || b.createdAt.localeCompare(a.createdAt))
+  }
+
+  async workbenches(cwd?: string, sessionId?: string, includePending = false): Promise<WorkbenchGroup[]> {
+    return listWorkbenchGroups(this.readModelContext(directorySetting(cwd, '项目目录')), cwd, sessionId, includePending)
   }
 
   async sessionRemovalImpact(sessionId: string): Promise<{directories: string[]; workbenches: string[]}> {

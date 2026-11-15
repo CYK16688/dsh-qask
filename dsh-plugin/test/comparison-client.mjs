@@ -1221,9 +1221,8 @@ test('sidebar presets reopen independently while task actions and notifications 
     assert.equal(byText('内部实施指令 /routes/a', 'p'), undefined)
     change(byName('窗口 1 的结果版本'), 'implemented')
     render()
-    assert.ok(byText('1 项测试通过', 'span'))
-    assert.ok(byText('本轮 1 个文件', 'span'))
-    assert.ok(byText('累计 1 个文件', 'span'))
+    assert.ok(byText('通过 1', 'span'), 'test summary collapses to a short fact')
+    assert.ok(byText('1 个文件', 'span'), 'changed-file fact stays visible')
     const selectCountBeforePreview = requests.filter(({ method }) => method === 'comparison.select').length
     byText('预览并带回主线').props.onClick()
     await settle()
@@ -1717,9 +1716,8 @@ test('sidebar presets reopen independently while task actions and notifications 
     const instructions = find(routeCard, node => node.type === 'details' &&
       node.children.some(child => child?.type === 'summary' && child.children.includes('分工要求')))
     assert.ok(find(instructions, node => node.type === 'p' && node.children.includes(routeA.instruction)))
-    assert.ok(byText('1 项测试通过', 'span'))
-    assert.ok(byText('本轮 1 个文件', 'span'))
-    assert.ok(byText('累计 1 个文件', 'span'))
+    assert.ok(byText('通过 1', 'span'), 'test summary collapses to a short fact')
+    assert.ok(byText('1 个文件', 'span'), 'changed-file fact stays visible')
     assert.equal(find(byName('主线的结果'), node => node.type === 'button' && node.children.includes('预览并带回主线')), undefined)
     assert.equal(byName('清理工作树'), undefined)
     const adoptsBefore = requests.filter(({ method }) => method === 'comparison.select').length

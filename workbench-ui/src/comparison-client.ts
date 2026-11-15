@@ -3205,16 +3205,25 @@ export function createComparisonWorkbench(React: ReactHost, {
       currentRun.phase === 'preparing' && button('取消准备', () => {
         void mutate(async () => setRun(await call('cancel', { runId })))
       }, { disabled: working }),
-      currentRun.phase === 'needs_attention' && currentRun.sourceAtSeq === undefined
-        && button(standalone ? '重新准备窗口' : '从当前进度重新准备', () => {
-        void mutate(async () => setRun(await call('retry', { runId })))
-      }, { disabled: working, className: mp('button') + ' ' + mp('button--primary') }),
+      currentRun.phase === 'needs_attention'
+        && button(currentRun.sourceAtSeq === undefined ? (standalone ? '重新准备窗口' : '从当前进度重新准备') : '重新检查',
+          async () => {
+            if (currentRun.sourceAtSeq === undefined) void mutate(async () => setRun(await call('retry', { runId })))
+            else await mutate(async () => setRun(await call('retry', { runId })))
+          }, { disabled: working, className: mp('button') + ' ' + mp('button--primary') }),
       currentRun.routes.some((route) => route.phase === 'needs-attachments') && !sourceFiles.length
         && h('label', { className: cls('check') }, '选择原附件 ',
           h('input', { type: 'file', multiple: true, 'aria-label': '选择原附件', disabled: working,
             onChange: (event: any) => { void restoreFiles(event.currentTarget.files).catch(failure => setError(errorText(failure))); event.currentTarget.value = '' } })),
     ),
     h('div', { className: cls('conversations'), hidden: tab !== 'conversation' },
+      showGuide && currentRun && !currentRun.dismissedAt && tab === 'conversation' && h('div', { className: cls('guide'), role: 'note', 'aria-label': '新手引导' },
+        h('p', { className: cls('guide-title') }, '三步使用'),
+        h('ol', { className: cls('guide-steps') },
+          h('li', null, '在各窗口分别对话，或勾选窗口后发送同一条问题'),
+          h('li', null, '点「结果」并排对比每个窗口的回答和改动'),
+          h('li', null, '选一路继续，或用「带回主线」把改动拿回去')),
+        h('button', { type: 'button', className: cls('guide-dismiss'), onClick: dismissGuide, 'aria-label': '关闭引导' }, '知道了')),
       otherWindowCount > 0 && (nativeWorkbench || currentRun?.collapseUnselected !== false) && h('div', { className: cls('route-switch') },
         button(hideUnselected ? `显示其他窗口（${otherWindowCount}）` : '收起其他窗口', () => {
           setShowUnselected(hideUnselected)

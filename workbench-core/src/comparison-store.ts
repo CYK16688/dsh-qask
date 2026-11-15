@@ -1,5 +1,5 @@
 import { workbenchDataHome } from './data-home.js'
-import { mkdir, open, readFile, rename, rm } from 'node:fs/promises'
+import { mkdir, open, readdir, readFile, rename, rm, stat } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 import { realpathSync } from 'node:fs'
 import { randomUUID } from 'node:crypto'
@@ -47,6 +47,45 @@ export class ComparisonStore {
       throw new Error('方案对比记录格式无法读取，原文件已保留。')
     }
     return value
+  }
+
+  /** Housekeeping: drop stale temp files and cull old, finished, unreferenced runs so the
+   * database does not grow without bound. Never touches active runs or continuation targets. */
+  async maintenance(options: { keepRuns?: number; staleTempMs?: number } = {}): Promise<{ removedTemp: number; culledRuns: number }> {
+    const keepRuns = options.keepRuns ?? 60
+    const staleTempMs = options.staleTempMs ?? 10 * 60_000
+    let removedTemp = 0
+    try {
+      const now = Date.now()
+      for (const name of await readdir(this.directory)) {
+        if (!/^\.state-.*\.tmp$/.test(name)) continue
+        const path = join(this.directory, name)
+        const info = await stat(path).catch(() => undefined)
+        if (info && now - info.mtimeMs > staleTempMs) { await rm(path, { force: true }); removedTemp++ }
+      }
+    } catch { /* directory may not exist yet */ }
+    let culledRuns = 0
+    const db = await this.readCurrent().catch(() => undefined)
+    if (db) {
+      const protectedIds = new Set<string>(Object.values(db.continuations).map(entry => entry.runId))
+      const inProgress = new Set(['preparing', 'waiting_source', 'running', 'needs_attention'])
+      // Eligible = finished (not in progress), not a continuation target, not mid-application.
+      const eligible = db.runs
+        .map((run, index) => ({ run, index }))
+        .filter(({ run }) => !inProgress.has(run.phase) && !protectedIds.has(run.id) && !run.applicationIntent)
+        .sort((a, b) => (b.run.updatedAt ?? b.run.createdAt).localeCompare(a.run.updatedAt ?? a.run.createdAt))
+      if (eligible.length > keepRuns) {
+        const dropIds = new Set(eligible.slice(keepRuns).map(({ run }) => run.id))
+        await this.update(state => {
+          state.runs = state.runs.filter(run => !dropIds.has(run.id))
+          for (const taskId of Object.keys(state.continuations)) {
+            if (dropIds.has(state.continuations[taskId].runId)) delete state.continuations[taskId]
+          }
+        })
+        culledRuns = dropIds.size
+      }
+    }
+    return { removedTemp, culledRuns }
   }
 
   update<T>(change: (db: ComparisonDatabase) => T): Promise<T> {

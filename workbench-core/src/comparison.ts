@@ -80,6 +80,9 @@ export class ComparisonService {
         this.conversationWrite = this.conversationWrite.then(() => this.recordWorkbenchMessage(sessionId, event)).catch(() => undefined)
       }
     })
+    // One-time housekeeping: prune stale temp files and cull old finished runs so the
+    // database stays bounded. Best-effort; never blocks activation.
+    void this.store.maintenance().catch(() => undefined)
     this.timer = setInterval(() => { void this.tick().catch(() => undefined) }, 2000)
     this.timer.unref?.()
     void this.tick().catch(() => undefined)
@@ -1234,7 +1237,16 @@ export class ComparisonService {
     })
   }
 
-  private async admitDispatch(id: string, route: ComparisonRoute, dispatch: ComparisonDispatch, receipts?: string[]): Promise<void> {
+  private async admitDispatch(id: string, route: ComparisonRoute, dispatch: ComparisonDispatch, receipts?: string[],
+    allowCancelled = false): Promise<void> {
+    // Hard gate: a dispatch cancelled before it ever reached the host is never delivered by an
+    // ordinary path. Only an explicit user retry (allowCancelled=true, guarded by
+    // assertCancelledDispatch) may re-admit it.
+    const current = (await this.read(id)).routes.find(item => item.id === route.id)?.dispatches.find(item => item.id === dispatch.id)
+    if (current?.cancelledBeforeAdmission && !allowCancelled) {
+      if (current.phase !== 'cancelled') await this.setDispatchPhase(id, route.id, dispatch.id, 'cancelled')
+      return
+    }
     if (dispatch.phase !== 'uncertain') await this.setDispatchPhase(id, route.id, dispatch.id, 'uncertain')
     try {
       const delivered = await this.native.deliver({sessionId: route.sessionId, requestId: dispatch.requestId,
@@ -1954,7 +1966,7 @@ export class ComparisonService {
   }
 
   private async sendBroadcastTarget(runId: string, batch: ComparisonBroadcast | undefined, route: ComparisonRoute,
-    dispatch: ComparisonDispatch, rawReceipts: unknown, uploadError: unknown): Promise<void> {
+    dispatch: ComparisonDispatch, rawReceipts: unknown, uploadError: unknown, allowCancelled = false): Promise<void> {
     if (route.detachedAt) throw new ComparisonError('bad-state', '此会话已移出工作台，请先加回。')
     const receipts = this.broadcastReceipts(rawReceipts)
     const expected = batch?.attachments?.length
@@ -1965,7 +1977,7 @@ export class ComparisonService {
       await this.setDispatchPhase(runId, route.id, dispatch.id, dispatch.phase, note)
       return
     }
-    await this.admitDispatch(runId, route, dispatch, receipts.length ? receipts : undefined)
+    await this.admitDispatch(runId, route, dispatch, receipts.length ? receipts : undefined, allowCancelled)
   }
 
   private async assertCancelledDispatch(route: ComparisonRoute, dispatch: ComparisonDispatch): Promise<void> {
@@ -2017,7 +2029,8 @@ export class ComparisonService {
       }
       await this.assertCancelledDispatch(route, dispatch)
       if (dispatch.cancelledBeforeAdmission) {
-        await this.sendBroadcastTarget(id, batch, route, dispatch, uploaded, undefined)
+        // Explicit user retry of a locally-cancelled reservation: the one path allowed to deliver it.
+        await this.sendBroadcastTarget(id, batch, route, dispatch, uploaded, undefined, true)
         return this.read(id)
       }
       // A native cancellation already consumed the previous request ID. Only a confirmed cancellation earns a fresh ID.

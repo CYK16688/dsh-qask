@@ -11,12 +11,12 @@ import { test } from 'node:test'
 const root = fileURLToPath(new URL('../..', import.meta.url))
 const shared = [join(root, 'workbench-core/src'), join(root, 'workbench-ui/src')]
 
-async function sources(dir) {
+async function sources(dir, ext = /\.(ts|tsx)$/) {
   const out = []
   for (const entry of await readdir(dir, { withFileTypes: true })) {
     const path = join(dir, entry.name)
-    if (entry.isDirectory()) out.push(...(await sources(path)))
-    else if (/\.(ts|tsx)$/.test(entry.name)) out.push(path)
+    if (entry.isDirectory()) out.push(...(await sources(path, ext)))
+    else if (ext.test(entry.name)) out.push(path)
   }
   return out
 }
@@ -38,4 +38,12 @@ test('shared workbench core/ui stay platform-agnostic (portability guard)', asyn
     }
   }
   assert.deepEqual(problems, [], 'platform leakage into shared packages:\n' + problems.join('\n'))
+})
+test('shared workbench-ui styles use neutral --qask- tokens, not platform --dsh- tokens', async () => {
+  const leaks = []
+  for (const file of await sources(join(root, 'workbench-ui/src'), /\.css$/)) {
+    const text = await readFile(file, 'utf8')
+    if (/--dsh-/.test(text)) leaks.push(file.replace(root + '/', ''))
+  }
+  assert.deepEqual(leaks, [], 'platform --dsh- CSS tokens leaked into shared styles:\n' + leaks.join('\n'))
 })

@@ -2764,7 +2764,8 @@ export function createComparisonWorkbench(React: ReactHost, {
         collaboration: collaborationSettings,
         advanced: () => [
           ...collaborationSettings(),
-          ...worktreeSettings(),
+          h('details', { open: false, className: cls('settings-wide') },
+            h('summary', null, '工作树位置与命名'), ...worktreeSettings()),
           h('details', { open: editingTaskPreset, className: cls('settings-wide'),
             onToggle: (event: any) => setEditingTaskPreset(event.currentTarget.open) },
             h('summary', null, '专用预设'), ...taskSettings()),

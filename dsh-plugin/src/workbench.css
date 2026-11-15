@@ -1,0 +1,2 @@
+/* Compatibility stylesheet; builds load the shared layout and host theme separately. */
+@import "../../workbench-ui/src/workbench.css";

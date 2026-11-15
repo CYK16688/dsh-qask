@@ -1,0 +1,200 @@
+.dsh-broadcast {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  padding: 5px 8px;
+  border: 1px solid var(--qask-stroke);
+  border-radius: var(--qask-radius-large);
+  background: var(--qask-input);
+  box-shadow: var(--qask-shadow-soft);
+}
+
+.dsh-broadcast[data-dragging='true'] {
+  border-color: var(--qask-accent);
+  background: color-mix(in srgb, var(--qask-accent) 6%, var(--qask-input));
+}
+
+.dsh-broadcast__editor {
+  box-sizing: border-box;
+  width: 100%;
+  min-height: 30px;
+  max-height: 144px;
+  overflow-y: auto;
+  resize: none;
+  border: 0;
+  padding: 3px 4px;
+  background: transparent;
+  color: var(--qask-text);
+  font: inherit;
+  font-size: 14px;
+  line-height: 22px;
+}
+
+.dsh-broadcast__editor::placeholder {
+  color: var(--qask-placeholder);
+}
+
+.dsh-broadcast:focus-within {
+  border-color: color-mix(in srgb, var(--qask-accent) 35%, var(--qask-stroke));
+}
+
+.dsh-broadcast__editor:focus {
+  outline: none;
+}
+
+.dsh-broadcast__actions,
+.dsh-broadcast__target {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.dsh-broadcast__target {
+  flex: 1 1 140px;
+  flex-wrap: nowrap;
+  justify-content: flex-end;
+  align-items: flex-end;
+}
+
+.dsh-broadcast__recipient-list {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 2px 4px;
+  min-width: 0;
+  max-block-size: min(25vh, 126px);
+  overflow: auto;
+}
+
+.dsh-broadcast__recipient-option {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  max-inline-size: min(148px, 100%);
+  min-width: 0;
+  min-height: 28px;
+  box-sizing: border-box;
+  padding-inline: 7px;
+  border-radius: var(--qask-radius);
+  color: var(--qask-muted);
+  font: var(--qask-font-small);
+  cursor: pointer;
+}
+
+.dsh-broadcast__recipient-option:hover:not(:has(:disabled)) {
+  background: var(--qask-hover);
+}
+
+.dsh-broadcast__recipient-option:has(:checked) {
+  color: var(--qask-text);
+}
+
+.dsh-broadcast__recipient-option > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.dsh-broadcast__icon {
+  width: 16px;
+  height: 16px;
+  flex: none;
+  pointer-events: none;
+}
+
+.dsh-broadcast__add,
+.dsh-broadcast__remove,
+.dsh-broadcast__send {
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: var(--qask-hover);
+  color: var(--qask-text);
+  cursor: pointer;
+}
+
+.dsh-broadcast__add:hover:enabled,
+.dsh-broadcast__remove:hover:enabled {
+  background: color-mix(in srgb, var(--qask-text) 15%, transparent);
+}
+
+.dsh-broadcast__send {
+  background: var(--qask-accent);
+  color: var(--qask-on-accent);
+}
+
+.dsh-broadcast__send:hover:enabled {
+  background: color-mix(in srgb, var(--qask-accent) 87%, var(--qask-text));
+}
+
+.dsh-broadcast button:disabled {
+  opacity: .46;
+  cursor: default;
+}
+
+.dsh-broadcast button:focus-visible {
+  outline: 2px solid var(--qask-focus);
+  outline-offset: 1px;
+}
+
+.dsh-broadcast__attachments {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  max-height: 116px;
+  overflow: auto;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.dsh-broadcast__attachment {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  max-width: min(100%, 218px);
+  padding: 4px 6px;
+  border: 1px solid var(--qask-line);
+  border-radius: var(--qask-radius);
+  background: var(--qask-surface);
+  color: var(--qask-text);
+}
+
+.dsh-broadcast__filename {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.dsh-broadcast__preview {
+  flex: none;
+  width: 24px;
+  height: 24px;
+  border-radius: var(--qask-radius-small);
+  object-fit: cover;
+}
+
+.dsh-broadcast__remove {
+  width: 24px;
+  height: 24px;
+  background: transparent;
+  color: var(--qask-muted);
+}
+
+.dsh-broadcast__remove .dsh-broadcast__icon {
+  width: 13px;
+  height: 13px;
+}
+
+.dsh-broadcast__status {
+  color: var(--qask-muted);
+  font: var(--qask-font-small);
+}

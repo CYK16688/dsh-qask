@@ -1,0 +1,1282 @@
+import assert from 'node:assert/strict'
+import { mkdir, mkdtemp, realpath, rename, rm, symlink, writeFile } from 'node:fs/promises'
+import { homedir } from 'node:os'
+import { join } from 'node:path'
+import test from 'node:test'
+import { comparisonAdapterSetting, createComparisonNative, nativeCandidateLifecycleDisposer, latestSafeBoundary, validateBoundary } from '../lib/comparison-native.js'
+
+const model = { provider: 'provider-b', model: 'model-b' }
+const oldModel = { provider: 'provider-a', model: 'model-a' }
+const readProgram = 'console.log(JSON.stringify(await tools.read({"file_path":"README.md"})));'
+
+function log(...entries) {
+  return entries.map(([type, data, options], seq) => ({ seq, type, data, time: 1000 + seq, ...options }))
+}
+
+function cordisWithoutAdapter(ctx) {
+  ctx.get = (key) => {
+    if (key.startsWith('comparison')) throw new Error(`cannot get property "${key}" without inject`)
+    return ctx[key]
+  }
+}
+
+test('optional host adapter settings preserve adapter values and ignore unavailable Cordis injection', () => {
+  const key = 'comparisonNativeTrialSandbox'
+  const ctx = {}
+  cordisWithoutAdapter(ctx)
+  assert.equal(comparisonAdapterSetting(ctx, key), undefined)
+  assert.equal(comparisonAdapterSetting({get: name => name === key ? true : undefined}, key), true)
+  assert.throws(() => comparisonAdapterSetting({get() { throw new Error('adapter failed') }}, key), /adapter failed/)
+})
+
+test('validates both native inboxes and an exact, closed tool boundary', () => {
+  const message = { id: 'message-1', source: { kind: 'user', rpcId: 'request-1' } }
+  const call = { type: 'tool-call', id: 'call-1' }
+  const events = log(
+    ['turn/start', { turn: 1 }],
+    ['step/start', { turn: 1, step: 1 }],
+    ['assistant/message', { turn: 1, step: 1, message: { content: [call] } }, { surfaceOp: 'append' }],
+    ['tool/call', { turn: 1, step: 1, callId: call.id }],
+    ['tool/result', { turn: 1, step: 1, message: { source: { callId: call.id } } }, { surfaceOp: 'append' }],
+    ['agent/inbox/spliced', { target: 'next-step', start: 0, inserted: [message] }],
+    ['step/end', { turn: 1, step: 1 }],
+    ['turn/end', { turn: 1, reason: { kind: 'completed' } }],
+    ['agent/inbox/spliced', { target: 'next-step', start: 0, removedCount: 1, inserted: [] }],
+    ['agent/inbox/spliced', { target: 'next-turn', start: 0, inserted: [message] }],
+    ['agent/inbox/spliced', { target: 'next-turn', start: 0, removedCount: 1, inserted: [] }],
+  )
+  assert.throws(() => validateBoundary(events, 3), /未结束/)
+  assert.throws(() => validateBoundary(events, 7), /待发或引导/)
+  assert.doesNotThrow(() => validateBoundary(events, 8))
+  assert.throws(() => validateBoundary(events, 9), /待发或引导/)
+  assert.doesNotThrow(() => validateBoundary(events, 10))
+  const broken = structuredClone(events)
+  broken[4].surfaceOp = { op: 'replace', startSeq: 2, endSeq: 3 }
+  assert.throws(() => validateBoundary(broken, 10), /缺少工具/)
+  broken[4].seq = 91
+  assert.throws(() => validateBoundary(broken, 10), /连续/)
+})
+
+test('selects the most recent verified completed turn while later work is open or queued', () => {
+  const events = log(
+    ['turn/start', { turn: 1 }],
+    ['turn/end', { turn: 1, reason: { kind: 'completed' } }],
+    ['turn/start', { turn: 2 }],
+    ['agent/inbox/spliced', { target: 'next-turn', start: 0, inserted: [{ id: 'message' }] }],
+    ['turn/end', { turn: 2, reason: { kind: 'completed' } }],
+    ['agent/inbox/spliced', { target: 'next-turn', start: 0, removedCount: 1, inserted: [] }],
+    ['turn/start', { turn: 3 }],
+    ['turn/end', { turn: 3, reason: { kind: 'aborted' } }],
+    ['turn/start', { turn: 4 }],
+  )
+  assert.equal(latestSafeBoundary(events), 1)
+  assert.equal(latestSafeBoundary(events.slice(0, 1)), null)
+})
+
+async function fixture(t, nested = false) {
+  const base = await realpath(await mkdtemp(join(homedir(), '.qask-native-test-')))
+  t.after(() => rm(base, { force: true, recursive: true }))
+  const sourceCwd = join(base, 'source')
+  const repoRoot = join(base, 'candidate')
+  const candidateCwd = nested ? join(repoRoot, 'src') : repoRoot
+  await Promise.all([mkdir(sourceCwd), mkdir(candidateCwd, { recursive: true })])
+  await Promise.all([
+    writeFile(join(sourceCwd, 'README.md'), 'live'),
+    writeFile(join(repoRoot, 'README.md'), 'snapshot'),
+    symlink(join(sourceCwd, 'README.md'), join(candidateCwd, 'external.md')),
+  ])
+  const sourceId = 'session-source'
+  const sessionId = 'session-comparison'
+  const sourceEvents = log(
+    ['working-directory/change', { cwd: sourceCwd }],
+    ['model/selection', oldModel],
+    ['permission/preset', { preset: 'auto' }],
+    ['sandbox/mode', { mode: 'danger-full-access' }],
+    ['approval/policy', { policy: 'ask' }],
+    ['turn/start', { turn: 1 }],
+    ['turn/end', { turn: 1, reason: { kind: 'completed' } }],
+  )
+  const all = new Map()
+  const tracked = { creates: 0, disposals: 0, prompts: [], cancelled: [], guard: undefined, promptContext: undefined, contexts: new Map() }
+  const session = (header, events, inheritedEventCount = 0) => ({
+    id: header.id, header, inheritedEventCount,
+    get seq() { return events.length },
+    eventAt: (seq) => events[seq],
+    snapshotEvents: (start = 0, end = events.length) => events.slice(start, end),
+    deriveMessages: () => events.filter((event) => event.type === 'user/message' && event.surfaceOp === 'append')
+      .map((event) => ({ content: event.data.content ?? [] })),
+    append(type, data) {
+      events.push({ type, data, seq: events.length, time: Date.now(), ...(type === 'user/message' ? { surfaceOp: 'append' } : {}) })
+    },
+  })
+  const cwd = (record) => record.snapshotEvents().findLast((event) => event.type === 'working-directory/change')?.data.cwd ?? record.header.cwd
+  const currentModel = (record) => record.snapshotEvents().findLast((event) => event.type === 'model/selection')?.data
+  const sandboxPolicy = {
+    resolve: ({ session: record } = {}) => ({
+      mode: record?.snapshotEvents().findLast((event) => event.type === 'sandbox/mode')?.data.mode ?? 'danger-full-access',
+      workspaceRoot: record?.header.cwd ?? sourceCwd,
+    }),
+  }
+  const approval = {
+    effectivePolicy: (record) => record.snapshotEvents().findLast((event) => event.type === 'approval/policy')?.data.policy ?? 'ask',
+  }
+  const workspace = {
+    path: sourceCwd,
+    sessionIds: [sourceId],
+    async attachSession(id) {
+      const root = await realpath(all.get(id).session.header.cwd)
+      if (root !== this.path) throw new Error('DSH workspace and stored session cwd differ')
+      this.sessionIds.push(id)
+    },
+  }
+  const tools = {
+    guard: (guard) => { tracked.guard = guard },
+    get: () => ({ parameters: { properties: { sandbox_permissions: {} } } }),
+  }
+  const ctx = {
+    get(name) { return this[name] },
+    on(name, callback) {
+      if (name === 'agent/created') tracked.validateChild = callback
+      if (name === 'system-prompt/assemble') tracked.promptAssembly = callback
+    },
+    tools, approval, sandboxPolicy,
+    systemPrompt: { context: (context) => { tracked.promptContext = context; tracked.contexts.set(context.name, context) } },
+    ptcRuntime: { sandboxMode: 'read-only' },
+    fs: { sandboxMode: 'workspace-write', processPathFromHostPath: (path) => path },
+    shell: { sandboxMode: 'workspace-write' },
+    workingDirectory: { get: cwd },
+    llm: { resolveCallConfig: async () => {}, resolveModelInfo: async () => ({ inputModalities: ['text', 'image'] }) },
+    sessionTitle: { rename: (record, title) => record.append('session/title', { title }) },
+    permissionPresets: {
+      names: ['workspace-write', 'danger-full-access'],
+      defaultPreset: 'workspace-write',
+      resolve: (name) => ({ sandbox: name, approval: name === 'workspace-write' ? 'ask' : 'never' }),
+      set(record, name) {
+        record.append('permission/preset', { preset: name })
+        record.append('sandbox/mode', { mode: name })
+        record.append('approval/policy', { policy: name === 'workspace-write' ? 'ask' : 'never' })
+      },
+    },
+    sessionQuery: {
+      async listSessions() { return [...all.values()].map(({ session }) => ({ header: session.header })) },
+      async observeSession(id) {
+        const record = all.get(id)?.session
+        if (!record) throw Object.assign(new Error('missing'), { code: 'SESSION_QUERY_SESSION_NOT_FOUND' })
+        return {
+          header: record.header, events: record.snapshotEvents(), inheritedEventCount: record.inheritedEventCount,
+          projections: { values: { agentPreset: 'ptc', workingDirectory: cwd(record), modelSelection: { next: currentModel(record) } } },
+          [Symbol.dispose]() { tracked.disposals += 1 },
+        }
+      },
+    },
+    sessions: { get: (id) => all.get(id)?.session, flush: async () => {} },
+    agents: {
+      get: (id) => all.get(id),
+      async create(options) {
+        tracked.creates += 1
+        assert.equal(all.has(options.sessionId), false)
+        assert.equal(options.meta.origin, undefined)
+        assert.equal(options.parentAgent, undefined)
+        assert.equal(options.meta.agentPreset, 'ptc')
+        const ownSelection = options.seed.slice(options.inheritedEventCount)
+          .findLast((event) => event.type === 'model/selection')?.data
+        if (ownSelection) assert.deepEqual(options.agentOptions, ownSelection)
+        const record = session({ id: options.sessionId, ...options.meta }, options.seed, options.inheritedEventCount)
+        const agent = agentFor(record, options.agentOptions)
+        await options.setup(ctx, agent)
+        assert.equal(cwd(record), options.seed.findLast(event => event.type === 'working-directory/change').data.cwd)
+        const inheritedSelection = options.seed.slice(0, options.inheritedEventCount)
+          .findLast((event) => event.type === 'model/selection')?.data
+        assert.deepEqual(currentModel(record), ownSelection ?? inheritedSelection)
+        all.set(options.sessionId, agent)
+        return { agent }
+      },
+    },
+    sessionController: {
+      agents: {
+        presetForObservation: (observation) => observation.projections.values.agentPreset,
+        async serializeImageAdmission(_agent, run) { return run() },
+        async composeAgent(agentPreset) {
+          tracked.requestedPreset = agentPreset
+          agentPreset ??= 'ptc'
+          return { agentPreset, setup: () => { tracked.presetMounted = agentPreset } }
+        },
+      },
+      commands: { requireModel: async () => {}, forkWorkspace: async () => workspace },
+      resolveAgent: async (id) => ({ agent: all.get(id) }),
+      async prompt(request, signal) {
+        signal.throwIfAborted()
+        tracked.prompts.push(request)
+        const queue = all.get(request.sessionId).inbox[request.mode === 'steer' ? 'nextStep' : 'nextTurn']
+        queue.push({ id: 'occurrence-' + request.requestId, source: { kind: 'user', rpcId: request.requestId } })
+        return { accepted: true }
+      },
+      async updateQueue({ sessionId: id, itemId, action }) {
+        assert.equal(action.kind, 'remove')
+        tracked.cancelled.push(itemId)
+        const { inbox } = all.get(id)
+        for (const queue of [inbox.nextTurn, inbox.nextStep]) {
+          const index = queue.findIndex((message) => message.id === itemId)
+          if (index >= 0) queue.splice(index, 1)
+        }
+      },
+    },
+  }
+  function agentFor(record, options) {
+    return {
+      session: record, ctx, status: 'idle', model: {
+        options: options ?? {},
+        current() {
+          const { provider, model, reasoningEffort } = this.options
+          return this.recordedSelection() ?? (provider && model
+            ? { provider, model, ...(reasoningEffort ? { reasoningEffort } : {}) }
+            : undefined)
+        },
+        recordedSelection: () => currentModel(record) ?? null,
+        select(selection) { record.append('model/selection', selection) },
+      },
+      inbox: {
+        nextTurn: [], nextStep: [],
+        get hasPending() { return this.nextTurn.length > 0 || this.nextStep.length > 0 },
+      },
+    }
+  }
+  all.set(sourceId, agentFor(session({ id: sourceId, cwd: sourceCwd }, sourceEvents)))
+  const input = { sessionId, sourceSessionId: sourceId, atSeq: sourceEvents.length - 1, cwd: candidateCwd, repoRoot,
+    model, mode: 'plan', title: '方案一', runId: 'run-one' }
+  return { ctx, all, tracked, workspace, input, sourceEvents, base, session, agentFor }
+}
+
+test('uses one durable ordinary fork identity and never reconfigures an unrelated session', async (t) => {
+  const { ctx, all, tracked, workspace, input, sourceEvents } = await fixture(t)
+  const native = createComparisonNative(ctx)
+  const before = structuredClone(sourceEvents)
+  assert.deepEqual(native.capabilities(), { plan: true, trial: true })
+  assert.equal((await native.observe(input.sourceSessionId)).latestCompletedSeq, input.atSeq)
+  assert.deepEqual(await Promise.all([native.createCandidate(input), native.createCandidate(input)]),
+    [{ sessionId: input.sessionId }, { sessionId: input.sessionId }])
+  const { session } = all.get(input.sessionId)
+  assert.equal(tracked.creates, 1)
+  assert.equal(tracked.presetMounted, 'ptc')
+  assert.equal(session.inheritedEventCount, before.length)
+  assert.equal(session.snapshotEvents()[before.length].type, 'session/end-seed')
+  assert.deepEqual(session.snapshotEvents().slice(0, before.length), before)
+  assert.deepEqual(await native.readOwnEvents(input.sessionId), session.snapshotEvents().slice(before.length))
+  assert.deepEqual(sourceEvents, before)
+  assert.deepEqual(workspace.sessionIds, [input.sourceSessionId])
+  assert.equal(await native.isCandidate(input.sessionId), true)
+  assert.equal(await native.isCandidate(input.sourceSessionId), false)
+  assert.equal((await native.observe(input.sessionId)).permissionMode, 'read-only')
+  assert.equal(ctx.approval.effectivePolicy(session), 'never')
+  assert.ok(tracked.disposals >= 4)
+  await assert.rejects(native.createCandidate({ ...input, runId: 'unrelated' }), /已被占用/)
+  assert.equal(tracked.creates, 1)
+})
+
+test('attaches a candidate when its stored cwd matches the source workspace', async (t) => {
+  const { ctx, workspace, input } = await fixture(t)
+  const native = createComparisonNative(ctx)
+  const inWorkspace = { ...input, cwd: workspace.path, repoRoot: workspace.path }
+  assert.deepEqual(await native.createCandidate(inWorkspace), { sessionId: input.sessionId })
+  assert.deepEqual(await native.createCandidate(inWorkspace), { sessionId: input.sessionId })
+  assert.deepEqual(workspace.sessionIds, [input.sourceSessionId, input.sessionId])
+})
+
+test('native workbench forks retain DSH permissions and can use native tools and directory changes', async (t) => {
+  const { ctx, all, tracked, input, sourceEvents, session, agentFor } = await fixture(t)
+  cordisWithoutAdapter(ctx)
+  const native = createComparisonNative(ctx)
+  const workbench = { ...input, nativeWorkbench: true, model: undefined }
+  assert.equal(native.canCreateWorkbench(), true)
+  await native.createCandidate(workbench)
+  const agent = all.get(input.sessionId)
+  assert.deepEqual(agent.session.snapshotEvents().slice(0, agent.session.inheritedEventCount), sourceEvents)
+  assert.equal(await native.readSelectedModel(input.sessionId), undefined)
+  assert.equal((await native.observe(input.sessionId)).model, undefined)
+  assert.deepEqual(await native.readManagedModelSelection(input.sessionId), {managed: true, model: undefined})
+  await assert.rejects(native.deliver({sessionId: input.sessionId, requestId: 'unconfigured', text: 'Do not send'}), /选择模型/)
+  assert.equal((await native.observe(input.sessionId)).permissionMode, 'danger-full-access')
+  assert.equal(ctx.approval.effectivePolicy(agent.session), 'ask')
+  assert.equal(tracked.promptContext.text({ agent }), '')
+  for (const name of ['bash', 'run_code', 'subagent', 'spawn_teammate']) {
+    assert.equal(tracked.guard({ agent, name, arguments: { run_in_background: true } }), undefined)
+  }
+  const child = agentFor(session({ id: 'native-child', cwd: input.cwd, origin: 'subagent',
+    parentSession: input.sessionId }, []))
+  assert.doesNotThrow(() => tracked.validateChild({ agent: child }))
+  agent.session.append('working-directory/change', { cwd: sourceEvents[0].data.cwd })
+  assert.deepEqual(await native.selectTaskModel(input.sessionId, model), {selected: model})
+  assert.deepEqual(await native.readManagedModelSelection(input.sessionId), {managed: true, model})
+  assert.equal((await native.deliver({ sessionId: input.sessionId, requestId: 'workbench', text: '继续' })).status, 'queued')
+  await assert.rejects(native.createCandidate({ ...workbench, nativeWorkbench: undefined, model }), /已被占用/)
+})
+
+test('native task workbench starts without an inherited or profile default model', async (t) => {
+  const { ctx, all, input, sourceEvents } = await fixture(t)
+  sourceEvents.splice(-2)
+  ctx.sessionController.agents.agentOptions = () => oldModel
+  const native = createComparisonNative(ctx)
+  await native.createCandidate({ ...input, nativeWorkbench: true, atSeq: -1, model: undefined })
+  const { session } = all.get(input.sessionId)
+  assert.equal(session.inheritedEventCount, 0)
+  assert.equal(session.snapshotEvents().some(({ type }) => type === 'turn/start' || type === 'model/selection'), false)
+  assert.equal((await native.observe(input.sessionId)).permissionMode, 'workspace-write')
+  assert.equal(ctx.approval.effectivePolicy(session), 'ask')
+  assert.equal(await native.readSelectedModel(input.sessionId), undefined)
+})
+
+test('unconfigured task keeps model provenance in history but remains unselected across native resume', async (t) => {
+  const {ctx, all, input, sourceEvents, agentFor} = await fixture(t)
+  ctx.sessionController.agents.agentOptions = () => oldModel
+  const native = createComparisonNative(ctx)
+  await native.createCandidate({...input, nativeWorkbench: true, model: undefined})
+  const record = all.get(input.sessionId).session
+  assert.deepEqual(record.snapshotEvents().slice(0, record.inheritedEventCount), sourceEvents)
+  assert.ok(record.snapshotEvents().slice(0, record.inheritedEventCount).some(event => event.type === 'model/selection'))
+  all.set(input.sessionId, agentFor(record, oldModel))
+  const resumed = createComparisonNative(ctx)
+  assert.equal(await resumed.readSelectedModel(input.sessionId), undefined)
+  assert.equal((await resumed.observe(input.sessionId)).model, undefined)
+  await resumed.selectTaskModel(input.sessionId, oldModel)
+  assert.deepEqual(await resumed.readSelectedModel(input.sessionId), oldModel)
+  assert.ok(record.snapshotEvents().slice(record.inheritedEventCount).some(event => event.type === 'model/selection'))
+  await resumed.selectTaskModel(input.sessionId, model)
+  assert.deepEqual(await resumed.readSelectedModel(input.sessionId), model)
+  assert.deepEqual(record.snapshotEvents().slice(0, record.inheritedEventCount), sourceEvents)
+  await assert.rejects(resumed.selectLayoutModel(input.sessionId, oldModel), /归属/)
+})
+
+test('verified original session uses DSH model selection and queue without candidate ownership', async (t) => {
+  const { ctx, input, tracked } = await fixture(t)
+  cordisWithoutAdapter(ctx)
+  const native = createComparisonNative(ctx)
+  const sessionId = input.sourceSessionId
+  const request = { sessionId, requestId: 'mainline', text: '继续' }
+  await assert.rejects(native.deliver(request), /无法验证候选会话归属/)
+  assert.deepEqual(await native.readSelectedModel(sessionId, true), oldModel)
+  assert.equal((await native.deliver({ ...request, nativeSource: true })).status, 'queued')
+  assert.equal((await native.deliver({ ...request, nativeSource: true })).status, 'queued')
+  assert.equal(tracked.prompts.length, 1)
+  assert.equal(await native.cancelQueued(sessionId, request.requestId, true), true)
+  assert.equal(await native.cancelQueued(sessionId, request.requestId, true), false)
+})
+
+test('creates standalone windows with empty history, native default composition, and a recoverable owner', async (t) => {
+  const { ctx, all, tracked, workspace, input } = await fixture(t, true)
+  const sourceCwd = all.get(input.sourceSessionId).session.header.cwd
+  const standalone = { ...input, standalone: true, sourceSessionId: 'standalone-run', sourceCwd, atSeq: -1, mode: 'trial',
+    instruction: 'Focus on API ergonomics {{literal}}.', testCommand: 'npm test' }
+  ctx.sessionController.agents.presetForObservation = () => assert.fail('standalone cannot read source preset')
+  ctx.sessionController.commands.forkWorkspace = () => assert.fail('standalone cannot attach to source workspace')
+  const observeSession = ctx.sessionQuery.observeSession
+  ctx.sessionQuery.observeSession = (id) => {
+    assert.equal(id, input.sessionId)
+    return observeSession(id)
+  }
+  const native = createComparisonNative(ctx)
+  assert.deepEqual(await native.createCandidate(standalone), { sessionId: input.sessionId })
+  const { session } = all.get(input.sessionId)
+  assert.equal(tracked.requestedPreset, undefined)
+  assert.equal(tracked.presetMounted, 'ptc')
+  assert.equal(session.inheritedEventCount, 0)
+  assert.equal(session.header.parentSession, undefined)
+  assert.deepEqual(session.snapshotEvents().slice(0, 2).map(({ type }) => type),
+    ['session/end-seed', 'plugin:dsh-multipane/comparison-candidate'])
+  assert.equal(session.snapshotEvents().some(({ type }) => type === 'turn/end'), false)
+  assert.deepEqual(workspace.sessionIds, [input.sourceSessionId])
+  assert.equal(tracked.promptContext.required, true)
+  assert.equal(tracked.promptContext.interpolate, false)
+  const context = (agent) => tracked.promptContext.text({ agent })
+  assert.match(context(all.get(input.sessionId)), /Focus on API ergonomics \{\{literal\}\}/)
+  assert.match(context(all.get(input.sessionId)), /Run the configured verification command after implementation.*\nnpm test/)
+  assert.equal(context(all.get(input.sourceSessionId)), '')
+  const reloaded = createComparisonNative(ctx, () => assert.fail('new ownership already contains its configuration'))
+  assert.equal(await reloaded.isCandidate(input.sessionId), true)
+  assert.deepEqual(await reloaded.createCandidate(standalone), { sessionId: input.sessionId })
+  assert.match(context(all.get(input.sessionId)), /Focus on API ergonomics/)
+  assert.equal(tracked.creates, 1)
+  await assert.rejects(reloaded.createCandidate({ ...standalone, atSeq: 0 }), /空会话起点/)
+  await assert.rejects(reloaded.createCandidate({ ...standalone, instruction: 'other route' }), /已被占用/)
+  await assert.rejects(reloaded.createCandidate({ ...standalone, testCommand: 'other command' }), /已被占用/)
+  assert.equal((await reloaded.deliver({ sessionId: input.sessionId, requestId: 'first', text: 'ready' })).status, 'queued')
+  const ownerEvent = session.snapshotEvents()[1]
+  ownerEvent.data.sessionId = 'other-route'
+  await assert.rejects(reloaded.createCandidate(standalone), /已被占用/)
+  assert.equal(context(all.get(input.sessionId)), '')
+  assert.equal(tracked.creates, 1)
+})
+
+test('opens an unconfigured native standalone session and waits for an effective model before broadcast', async (t) => {
+  const { ctx, all, tracked, input } = await fixture(t, true)
+  const sourceCwd = all.get(input.sourceSessionId).session.header.cwd
+  const standalone = { ...input, model: undefined, standalone: true, sourceSessionId: 'standalone-run', sourceCwd, atSeq: -1 }
+  const unavailableDefault = { provider: 'unconfigured-provider', model: 'unconfigured-model' }
+  let nativeDefault
+  ctx.sessionController.agents.agentOptions = () => ({
+    get provider() { return nativeDefault?.provider },
+    get model() { return nativeDefault?.model },
+  })
+  ctx.sessionController.commands.requireModel = () => assert.fail('unconfigured creation cannot validate a model')
+  ctx.llm.resolveCallConfig = () => assert.fail('unconfigured creation cannot resolve a model')
+  const native = createComparisonNative(ctx)
+  await assert.rejects(native.createCandidate({ ...input, model: undefined }), /选择模型/)
+  assert.deepEqual(await native.createCandidate(standalone), { sessionId: input.sessionId })
+  const { session } = all.get(input.sessionId)
+  assert.equal(session.snapshotEvents().some(({ type }) => type === 'model/selection'), false)
+  assert.equal(Object.hasOwn(session.snapshotEvents()[1].data, 'model'), false)
+  assert.equal(await native.isCandidate(input.sessionId), true)
+  await assert.rejects(native.readSelectedModel(input.sourceSessionId), /无法验证候选会话归属/)
+  assert.equal(await native.readSelectedModel(input.sessionId), undefined)
+  const request = { sessionId: input.sessionId, requestId: 'first', text: '比较问题' }
+  await assert.rejects(native.deliver(request), /DSH 聊天框选择模型/)
+  assert.equal(tracked.prompts.length, 0)
+
+  ctx.sessionController.commands.requireModel = async (selection) => {
+    if (selection.provider === unavailableDefault.provider) {
+      throw Object.assign(new Error('model unavailable'), { code: 'session/model-unavailable' })
+    }
+  }
+  nativeDefault = unavailableDefault
+  assert.equal(await native.readSelectedModel(input.sessionId), undefined)
+  nativeDefault = model
+  assert.deepEqual(await native.readSelectedModel(input.sessionId), model)
+  session.append('model/selection', oldModel)
+  assert.deepEqual(await native.readSelectedModel(input.sessionId), oldModel)
+  assert.equal((await native.deliver(request)).status, 'queued')
+  assert.equal(tracked.prompts.length, 1)
+  assert.deepEqual(await native.createCandidate(standalone), { sessionId: input.sessionId })
+  assert.equal(tracked.creates, 1)
+})
+
+test('honors a native model change in a preset standalone window before first broadcast', async (t) => {
+  const { ctx, all, input } = await fixture(t, true)
+  const sourceCwd = all.get(input.sourceSessionId).session.header.cwd
+  const native = createComparisonNative(ctx)
+  await native.createCandidate({ ...input, standalone: true, sourceSessionId: 'standalone-run', sourceCwd, atSeq: -1 })
+  all.get(input.sessionId).session.append('model/selection', oldModel)
+  assert.deepEqual(await native.readSelectedModel(input.sessionId), oldModel)
+  assert.equal((await native.deliver({ sessionId: input.sessionId, requestId: 'first', text: '比较问题' })).status, 'queued')
+})
+
+test('uses only session selections for layout windows and records explicit picks without updating the DSH default', async (t) => {
+  const { ctx, all, tracked, input, agentFor } = await fixture(t)
+  const sourceCwd = all.get(input.sourceSessionId).session.header.cwd
+  ctx.agentDefaultModel = { currentSelection: () => model, saveSelection: () => assert.fail('profile default must not change') }
+  ctx.sessionController.agents.agentOptions = () => model
+  const native = createComparisonNative(ctx)
+  const standalone = { ...input, model: undefined, standalone: true, layoutManaged: true,
+    sourceSessionId: 'standalone-run', sourceCwd, atSeq: -1 }
+  await native.createCandidate(standalone)
+  assert.equal(await native.readLayoutModelSelection(input.sessionId), undefined)
+  assert.equal((await native.observe(input.sessionId)).model, undefined)
+  assert.equal(await native.readSelectedModel(input.sessionId), undefined)
+  await assert.rejects(native.deliver({ sessionId: input.sessionId, requestId: 'blocked', text: '比较' }), /选择模型/)
+  assert.equal(tracked.prompts.length, 0)
+  await assert.rejects(native.selectLayoutModel(input.sourceSessionId, model), /会话归属/)
+
+  const reopened = agentFor(all.get(input.sessionId).session, model)
+  reopened.send = (...args) => args
+  tracked.validateChild({ agent: reopened })
+  all.set(input.sessionId, reopened)
+  assert.equal(reopened.model.current(), undefined)
+  assert.throws(() => reopened.send('未选模型的原生消息'), /选择模型/)
+  const chosen = { ...oldModel, reasoningEffort: 'high' }
+  assert.deepEqual(await native.selectLayoutModel(input.sessionId, chosen), { selected: chosen })
+  const event = reopened.session.snapshotEvents().at(-1)
+  assert.deepEqual(await native.readLayoutModelSelection(input.sessionId), { model: chosen, seq: event.seq, time: event.time })
+  assert.deepEqual(await native.readSelectedModel(input.sessionId), chosen)
+  assert.deepEqual(reopened.send('可以发送'), ['可以发送'])
+  assert.deepEqual(ctx.agentDefaultModel.currentSelection(), model)
+
+  const next = { ...standalone, sessionId: 'next-layout-window', model: chosen }
+  await native.createCandidate(next)
+  assert.deepEqual(await native.readSelectedModel(next.sessionId), chosen)
+  assert.equal(await native.readLayoutModelSelection(next.sessionId), undefined)
+  assert.equal(await native.readLayoutModelSelection('missing'), undefined)
+  await assert.rejects(native.createCandidate({ ...next, layoutManaged: false }), /已被占用/)
+})
+
+test('recovers legacy settings before the first native model step without rewriting ownership history', async (t) => {
+  const { ctx, all, tracked, input } = await fixture(t)
+  await createComparisonNative(ctx).createCandidate(input)
+  const agent = all.get(input.sessionId)
+  const event = agent.session.snapshotEvents()[input.atSeq + 2]
+  event.data.version = 1
+  delete event.data.instruction
+  delete event.data.testCommand
+  const initialHistory = structuredClone(agent.session.snapshotEvents())
+  const configuration = { instruction: 'Check failure recovery.', testCommand: 'npm run verify' }
+  const read = []
+  const native = createComparisonNative(ctx, async (identity) => { read.push(identity); return configuration })
+  assert.deepEqual(await native.createCandidate({ ...input, ...configuration }), { sessionId: input.sessionId })
+  const assemble = async (subject) => {
+    const context = { agent: subject }
+    const assembly = { contexts: [
+      { name: 'unrelated', text: 'preserved' },
+      { name: tracked.promptContext.name, text: tracked.promptContext.text(context) },
+    ] }
+    return tracked.promptAssembly(assembly, context, async () => assembly)
+  }
+  assert.equal((await assemble(all.get(input.sourceSessionId))).contexts[1].text, '')
+  const first = await assemble(agent)
+  assert.deepEqual(first.contexts[0], { name: 'unrelated', text: 'preserved' })
+  assert.match(first.contexts[1].text, /Check failure recovery/)
+  assert.match(first.contexts[1].text, /do not run it in this phase.*\nnpm run verify/)
+  assert.equal(tracked.promptContext.text({ agent }), first.contexts[1].text)
+  assert.deepEqual(read, [{ sessionId: input.sessionId, runId: input.runId }])
+  assert.deepEqual(agent.session.snapshotEvents(), initialHistory)
+})
+
+test('reads a selected non-Git directory live in read-only task and standalone windows', async (t) => {
+  const { ctx, all, tracked, input } = await fixture(t)
+  const source = all.get(input.sourceSessionId)
+  const cwd = source.session.header.cwd
+  const native = createComparisonNative(ctx)
+  const task = { ...input, cwd, repoRoot: cwd }
+  const standalone = { ...task, sessionId: 'standalone', standalone: true, sourceSessionId: 'standalone-run', sourceCwd: cwd, atSeq: -1 }
+  await native.createCandidate(task)
+  await native.createCandidate(standalone)
+  for (const { sessionId, atSeq } of [task, standalone]) {
+    const agent = all.get(sessionId)
+    const check = (name, args) => tracked.guard({ name, arguments: args, agent })
+    assert.equal(agent.session.inheritedEventCount, atSeq + 1)
+    assert.equal((await native.observe(sessionId)).permissionMode, 'read-only')
+    assert.match(tracked.promptContext.text({ agent }), /reads the current files in the selected directory/)
+    assert.equal(check('read', { file_path: 'README.md' }), undefined)
+    assert.match(check('write', { file_path: 'README.md' }), /仅允许读取/)
+    assert.match(check('bash', { command: 'npm test' }), /仅允许读取/)
+    agent.session.append('turn/start', { turn: 2 })
+    agent.session.append('turn/end', { turn: 2, reason: { kind: 'completed' } })
+    await assert.rejects(native.enableImplementation(sessionId, cwd), /来源目录实时只读/)
+    assert.equal((await native.observe(sessionId)).permissionMode, 'read-only')
+  }
+  await assert.rejects(native.createCandidate({ ...task, sessionId: 'trial-source', mode: 'trial' }), /可写目录会触及来源/)
+})
+
+test('reads the official descendant catalog and native child states without activating any session', async (t) => {
+  const { ctx, all, tracked, input, sourceEvents } = await fixture(t)
+  const sourceId = input.sourceSessionId
+  const cwd = all.get(sourceId).session.header.cwd
+  const rootRead = ctx.sessionQuery.observeSession
+  const observed = []
+  const readCatalog = []
+  const records = new Map()
+  const finished = log(['turn/start', { turn: 1 }], ['turn/end', { turn: 1, reason: { kind: 'completed' } }])
+  const queued = log(['agent/inbox/spliced', { target: 'next-turn', start: 0, inserted: [{ id: 'next' }] }])
+  const row = (id, parentId, events, status, mode = 'continuable') => {
+    const header = { id, cwd, origin: 'subagent', parentSession: parentId }
+    const source = status ? 'live' : 'prepared'
+    records.set(id, { header, source, events, inheritedEventCount: 0 })
+    if (status) all.set(id, { session: { header, snapshotEvents: () => events }, status, inbox: { hasPending: false } })
+    return { kind: 'child', id, parentId, mode, activity: status ? 'running' : 'inactive', label: id }
+  }
+  const rows = [
+    row('working', sourceId, log(['turn/start', { turn: 1 }]), 'running'),
+    row('teammate', sourceId, finished, 'idle'),
+    row('nested-queued', 'teammate', queued, 'idle'),
+    row('archived', sourceId, queued),
+    row('finished', sourceId, finished, undefined, 'one-shot'),
+  ]
+  ctx.workspaceRegistry = { archivedSessionIds: ['archived'] }
+  ctx.subagents = {
+    async listDescendants(id) { readCatalog.push(id); return id === sourceId ? rows : [] },
+    startActivation() { assert.fail('observation cannot start a child') },
+  }
+  ctx.sessionController.resolveAgent = () => assert.fail('observation cannot resolve an Agent')
+  ctx.agents.resume = () => assert.fail('observation cannot resume an Agent')
+  ctx.sessionQuery.observeSession = async (id, options) => {
+    observed.push(id)
+    if (id === sourceId) return rootRead(id)
+    const record = records.get(id)
+    assert.ok(record)
+    if (id === 'missing') throw new Error('child history unreadable')
+    if (options) assert.deepEqual(options, { projectionMode: 'none' })
+    return { ...record, [Symbol.dispose]() { tracked.disposals += 1 } }
+  }
+  all.set('unrelated', { session: { header: { id: 'unrelated', cwd } }, status: 'running' })
+  const native = createComparisonNative(ctx)
+  const before = structuredClone(sourceEvents)
+  const result = await native.observe(sourceId)
+  assert.equal(result.childrenKnown, true)
+  assert.deepEqual(result.children.map(({ sessionId, status, active, parentSessionId, lastEventSeq }) =>
+    [sessionId, status, active, parentSessionId, lastEventSeq]), [
+    ['working', 'running', true, sourceId, 0],
+    ['teammate', 'completed', false, sourceId, 1],
+    ['nested-queued', 'queued', true, 'teammate', 0],
+    ['archived', 'archived', false, sourceId, 0],
+    ['finished', 'completed', false, sourceId, 1],
+  ])
+  assert.deepEqual(readCatalog, [sourceId])
+  assert.deepEqual(observed, [sourceId, ...rows.map(({ id }) => id)])
+  assert.equal(tracked.disposals, observed.length)
+  assert.equal(tracked.guard({ name: 'subagent', agent: all.get(sourceId) }), undefined)
+  const child = await native.observe('working')
+  assert.equal(child.origin, 'subagent')
+  assert.equal(child.parentSessionId, sourceId)
+  assert.equal(child.childrenKnown, true)
+  records.set('inherited-only', { header: { id: 'inherited-only', cwd, origin: 'subagent', parentSession: sourceId },
+    source: 'prepared', events: finished, inheritedEventCount: finished.length })
+  assert.deepEqual(await native.readOwnEvents('inherited-only'), [])
+  rows.push(
+    row('missing', sourceId, []),
+    { kind: 'diagnostic', id: 'damaged', parentId: 'teammate', reason: 'corrupt' },
+    { kind: 'child', id: 'remote', parentId: sourceId, mode: 'external', activity: 'inactive' },
+  )
+  const partial = await native.observe(sourceId)
+  assert.equal(partial.childrenKnown, false)
+  assert.deepEqual(partial.children.slice(-3).map(({ sessionId, status }) => [sessionId, status]),
+    [['missing', 'unknown'], ['damaged', 'unknown'], ['remote', 'unknown']])
+  assert.deepEqual(partial.children.slice(0, 5), result.children)
+  assert.deepEqual(sourceEvents, before)
+  assert.equal(tracked.creates, 0)
+})
+
+test('observes consumed native settlements and completed foreground workflow results', async (t) => {
+  const { ctx, all, input } = await fixture(t)
+  const native = createComparisonNative(ctx)
+  const source = all.get(input.sourceSessionId).session
+  const notice = { kind: 'subagent-settled', form: 'notice', senderSessionId: 'child' }
+  source.append('agent/inbox/spliced', { target: 'next-turn', start: 0, inserted: [{ id: 'pending-notice', source: notice }] })
+  source.append('user/message', { source: { kind: 'agent-message', form: 'relay', senderSessionId: 'child' } })
+  assert.deepEqual((await native.observe(input.sourceSessionId)).childSettlements, [])
+  source.append('agent/inbox/spliced', { target: 'next-turn', start: 0, removedCount: 1, inserted: [] })
+  source.append('user/message', { source: notice })
+  const { seq, time } = source.snapshotEvents().at(-1)
+  source.append('tool-workflow/run-start', { runId: 'run' })
+  source.append('tool-workflow/agent-start', { runId: 'run', seq: 1, childId: 'workflow-child' })
+  source.append('tool-workflow/agent-end', { runId: 'run', seq: 1, outcome: 'completed' })
+  const consumed = { sessionId: 'child', seq, time }
+  assert.deepEqual((await native.observe(input.sourceSessionId)).childSettlements, [consumed])
+  source.append('tool-workflow/run-end', { runId: 'run', stopReason: 'completed' })
+  assert.deepEqual((await native.observe(input.sourceSessionId)).childSettlements, [consumed, {
+    sessionId: 'workflow-child', seq: source.snapshotEvents().at(-1).seq, time: source.snapshotEvents().at(-1).time, outcome: 'completed',
+  }])
+})
+
+test('distinguishes unavailable descendant listings from a verified empty catalog', async (t) => {
+  const { ctx, input } = await fixture(t)
+  const native = createComparisonNative(ctx)
+  assert.equal((await native.observe(input.sourceSessionId)).childrenKnown, false)
+  ctx.subagents = { async listDescendants() { throw new Error('missing projection') } }
+  assert.equal((await native.observe(input.sourceSessionId)).childrenKnown, false)
+  ctx.subagents = { async listDescendants() { return [] } }
+  const source = await native.observe(input.sourceSessionId)
+  assert.equal(source.childrenKnown, true)
+  assert.deepEqual(source.children, [])
+})
+
+test('uses a verified inherited plan only for the explicit new worktree permission transition', async (t) => {
+  const { ctx, all, tracked, input } = await fixture(t)
+  ctx.subagents = { list: () => ['spawn'], getProvider: () => ({ prepareContinuable() {} }) }
+  const native = createComparisonNative(ctx)
+  const cwd = all.get(input.sourceSessionId).session.header.cwd
+  const standalone = { ...input, sessionId: 'shared-plan', standalone: true, sourceSessionId: 'standalone-run',
+    sourceCwd: cwd, cwd, repoRoot: cwd, atSeq: -1 }
+  await native.createCandidate(standalone)
+  const source = all.get(standalone.sessionId)
+  source.session.append('turn/start', { turn: 1 })
+  const openBoundary = source.session.snapshotEvents().at(-1).seq
+  await assert.rejects(native.createCandidate({ ...input, sourceSessionId: standalone.sessionId,
+    atSeq: openBoundary, restoredPlan: true }), /未结束的轮次/)
+  source.session.append('turn/end', { turn: 1, reason: { kind: 'completed' } })
+  const restored = { ...input, sourceSessionId: standalone.sessionId, atSeq: source.session.snapshotEvents().at(-1).seq, restoredPlan: true }
+  await native.createCandidate(restored)
+  const child = all.get(input.sessionId)
+  assert.equal(child.session.inheritedEventCount, source.session.snapshotEvents().length)
+  assert.equal((await native.observe(input.sessionId)).permissionMode, 'read-only')
+  assert.match(tracked.guard({ name: 'write', agent: child }), /仅允许读取/)
+  await native.enableImplementation(input.sessionId, input.cwd)
+  native.allowComparisonSource(input.sessionId, true, Date.now(), true)
+  assert.equal((await native.observe(input.sessionId)).permissionMode, 'workspace-write')
+  assert.equal(tracked.guard({ name: 'write', arguments: { file_path: 'result.txt' }, agent: child }), undefined)
+  assert.equal(tracked.guard({ name: 'subagent', arguments: {}, agent: child }), undefined)
+  assert.equal((await native.observe(standalone.sessionId)).permissionMode, 'read-only')
+})
+
+test('guards planned work and uses the native scoped permission transition after plan completion', async (t) => {
+  const { ctx, all, tracked, input } = await fixture(t)
+  const native = createComparisonNative(ctx)
+  await native.createCandidate(input)
+  const agent = all.get(input.sessionId)
+  const source = all.get(input.sourceSessionId)
+  const check = (name, args = {}) => tracked.guard({ name, arguments: args, agent })
+  assert.equal(tracked.guard({ name: 'start_comparison', agent: source }), undefined)
+  assert.match(check('start_comparison'), /新的用户请求/)
+  assert.equal(check('read', { file_path: 'README.md' }), undefined)
+  assert.equal(check('glob', { pattern: '**/*.md' }), undefined)
+  assert.match(check('read', { file_path: join(input.cwd, '..', 'source', 'README.md') }), /候选工作目录/)
+  assert.match(check('grep', { pattern: 'x', path: '../source' }), /候选工作目录/)
+  assert.match(check('read', { file_path: 'external.md' }), /候选工作目录/)
+  assert.equal(check('run_code', { code: readProgram }), undefined)
+  assert.match(check('run_code', { code: 'await import("node:fs");' }), /仅允许读取/)
+  assert.match(check('run_code', { code: readProgram + ' await fetch("https://example.com");' }), /仅允许读取/)
+  assert.match(check('run_code', { code: readProgram.replace('"README.md"', 'await f()') }), /仅允许读取/)
+  assert.match(check('run_code', { code: readProgram, sandbox_permissions: 'workspace-write' }), /权限/)
+  assert.match(check('bash', { command: 'touch local.txt' }), /仅允许读取/)
+  assert.match(check('write'), /仅允许读取/)
+  assert.match(check('subagent'), /仅允许读取/)
+  assert.match(tracked.promptContext.text({ agent }), /file_path/)
+  await assert.rejects(native.enableImplementation(input.sessionId, input.cwd), /先完成/)
+  agent.session.append('turn/start', { turn: 2 })
+  agent.session.append('turn/end', { turn: 2, reason: { kind: 'completed' } })
+  await native.enableImplementation(input.sessionId, input.cwd)
+  assert.equal((await native.observe(input.sessionId)).permissionMode, 'workspace-write')
+  assert.equal(check('write', { file_path: 'new.txt' }), undefined)
+  assert.match(check('write', { file_path: 'external.md' }), /候选工作树/)
+  assert.equal(check('bash', { command: 'npm test' }), undefined)
+  assert.match(check('bash', { command: 'npm test', run_in_background: true }), /隔离/)
+  assert.match(check('bash', { command: 'npm test', sandbox_permissions: 'danger-full-access' }), /权限/)
+  assert.match(check('subagent'), /采用此路线并启用实施/)
+  agent.session.append('sandbox/mode', { mode: 'danger-full-access' })
+  assert.match(check('write'), /仅允许读取/)
+})
+
+test('keeps native delegation in the adopted candidate and scopes descendant tools after deselection', async (t) => {
+  const { ctx, all, tracked, input, session, agentFor } = await fixture(t, true)
+  const localProviders = { spawn: { prepareContinuable() {} }, fork: { prepareContinuable() {} } }
+  ctx.subagents = { list: () => Object.keys(localProviders), getProvider: (name) => localProviders[name] }
+  const native = createComparisonNative(ctx)
+  await native.createCandidate({ ...input, instruction: 'Review retry behavior.', testCommand: 'npm test' })
+  const lead = all.get(input.sessionId)
+  const check = (agent, name, args = {}) => tracked.guard({ name, arguments: args, agent })
+  const context = (agent) => tracked.promptContext.text({ agent })
+  assert.match(context(lead), /Review retry behavior/)
+  assert.match(context(lead), /do not run it in this phase/)
+  lead.session.append('turn/start', { turn: 2 })
+  lead.session.append('turn/end', { turn: 2, reason: { kind: 'completed' } })
+  await native.enableImplementation(input.sessionId, input.cwd)
+  native.allowComparisonSource(input.sessionId, true)
+  assert.match(check(lead, 'subagent'), /启用实施/)
+  assert.match(context(lead), /read-only planning mode/)
+  native.allowComparisonSource(input.sessionId, true, Date.now(), true)
+  assert.equal(check(lead, 'subagent'), undefined)
+  assert.match(context(lead), /Review retry behavior/)
+  assert.match(context(lead), /Run the configured verification command after implementation/)
+  assert.match(context(lead), /only within this route/)
+  assert.equal(check(lead, 'subagent_fork', { cwd: '.' }), undefined)
+  assert.match(check(lead, 'subagent', { cwd: '..' }), /沿用候选会话/)
+  assert.match(check(lead, 'subagent', { agent_preset: 'unrelated' }), /沿用候选会话/)
+  localProviders.external = {}
+  assert.match(check(lead, 'subagent'), /进程内/)
+  delete localProviders.external
+  assert.match(check(lead, 'send_message', { agent_id: input.sourceSessionId }), /不属于此路线/)
+
+  const child = agentFor(session({ id: 'child', cwd: input.repoRoot, origin: 'subagent', parentSession: lead.session.id }, log(
+    ['working-directory/change', { cwd: input.cwd }],
+    ['sandbox/mode', { mode: 'workspace-write' }],
+    ['approval/policy', { policy: 'never' }],
+  )))
+  all.set('child', child)
+  assert.equal(context(child), '', 'an unverified parent link cannot read the route configuration')
+  ctx.agents.isOwnedBy = (id, owner) => id === 'child' && owner === lead
+  assert.doesNotThrow(() => tracked.validateChild({ agent: child }))
+  assert.match(context(child), /Review retry behavior/)
+  assert.match(context(child), /only when the parent assigns verification/)
+  assert.equal(context(agentFor(session({ id: 'source-child', cwd: input.repoRoot, origin: 'subagent',
+    parentSession: input.sourceSessionId }, []))), '')
+  assert.equal(check(child, 'write', { file_path: 'result.txt' }), undefined)
+  assert.match(check(child, 'write', { file_path: '../../source/result.txt' }), /候选工作树/)
+  assert.match(check(child, 'read', { file_path: 'external.md' }), /候选工作目录/)
+  assert.equal(check(child, 'send_message', { agent_id: lead.session.id }), undefined)
+  const members = [{ id: lead.session.id, name: 'lead' }, { id: child.session.id, name: 'worker' }]
+  ctx.agentTeams = { tryMembership: () => ({ root: lead }), listMembers: () => members }
+  assert.equal(check(lead, 'spawn_teammate', { name: 'worker' }), undefined)
+  assert.equal(check(child, 'team_task_list'), undefined)
+  assert.equal(check(lead, 'send_message', { target: 'worker' }), undefined)
+  assert.match(check(lead, 'send_message', { target: 'unrelated' }), /不属于此路线/)
+  const teamCode = 'console.log(JSON.stringify(await tools.spawn_teammate({"name":"worker"})));'
+  assert.equal(check(lead, 'run_code', { code: teamCode }), undefined)
+  native.allowComparisonSource(input.sessionId, false)
+  assert.match(check(child, 'subagent'), /启用实施/)
+  assert.equal(check(child, 'send_message', { target: 'lead' }), undefined)
+  assert.equal(check(child, 'write', { file_path: 'result.txt' }), undefined)
+  child.session.append('sandbox/mode', { mode: 'danger-full-access' })
+  assert.throws(() => tracked.validateChild({ agent: child }), /原生权限/)
+  assert.match(check(child, 'write', { file_path: 'result.txt' }), /仅允许读取/)
+})
+
+test('archives only an unused candidate and detects session references through current working directories', async (t) => {
+  const { ctx, all, input, session, agentFor } = await fixture(t, true)
+  const archivedSessionIds = []
+  ctx.workspaceRegistry = {
+    archivedSessionIds,
+    async archiveSession(id, options) { assert.equal(options, undefined); archivedSessionIds.push(id) },
+    async unarchiveSession(id) { archivedSessionIds.splice(archivedSessionIds.indexOf(id), 1) },
+  }
+  let rows = []
+  ctx.subagents = { listDescendants: async () => rows }
+  const native = createComparisonNative(ctx)
+  await native.createCandidate(input)
+  const foreign = agentFor(session({ id: 'other', cwd: all.get(input.sourceSessionId).session.header.cwd },
+    log(['working-directory/change', { cwd: input.cwd }])))
+  all.set('other', foreign)
+  assert.deepEqual(await native.readSessionReferences(input.repoRoot), [
+    { sessionId: input.sessionId, archived: false }, { sessionId: 'other', archived: false },
+  ])
+  const archive = { sessionId: input.sessionId, cwd: input.cwd, runId: input.runId }
+  await assert.rejects(native.archiveCandidate({ ...archive, runId: 'unrelated' }), /归属/)
+  native.allowComparisonSource(input.sessionId, true)
+  await assert.rejects(native.archiveCandidate(archive), /仍被使用/)
+  native.allowComparisonSource(input.sessionId, false)
+  rows = [{ kind: 'diagnostic', id: 'missing', parentId: input.sessionId }]
+  await assert.rejects(native.archiveCandidate(archive), /子任务/)
+  rows = []
+  await assert.rejects(native.archiveCandidate(archive), /其他会话仍引用/)
+  all.delete('other')
+  assert.deepEqual(await native.archiveCandidate(archive), { archivedSessionIds: [input.sessionId] })
+  assert.equal((await native.readSessionReferences(input.repoRoot))[0].archived, true)
+  await assert.rejects(native.deliver({ sessionId: input.sessionId, requestId: 'blocked', text: 'resume' }), /已归档/)
+  await native.unarchiveCandidate(archive)
+  assert.equal((await native.readSessionReferences(input.repoRoot))[0].archived, false)
+})
+
+test('archives an idle owned descendant tree, preserves earlier archives, and rolls back a partial archive', async (t) => {
+  const { ctx, all, input, base, session, agentFor } = await fixture(t, true)
+  const native = createComparisonNative(ctx)
+  await native.createCandidate({ ...input, mode: 'trial' })
+  const { sessionId, repoRoot, cwd, runId } = input
+  const member = (id, parentId) => {
+    const agent = agentFor(session({ id, cwd: repoRoot, origin: 'subagent', parentSession: parentId }, log(
+      ['working-directory/change', { cwd }],
+      ['turn/start', { turn: 1 }],
+      ['turn/end', { turn: 1, reason: { kind: 'completed' } }],
+    )))
+    all.set(id, agent)
+    return { kind: 'child', id, parentId, mode: 'continuable' }
+  }
+  const rows = [member('child', sessionId), member('leaf', 'child'), member('previously-archived', sessionId)]
+  ctx.subagents = { listDescendants: async () => rows }
+  const archivedSessionIds = ['previously-archived']
+  const changes = []
+  let refusal
+  ctx.workspaceRegistry = {
+    archivedSessionIds,
+    async archiveSession(id, options) {
+      assert.equal(options, undefined)
+      changes.push(['archive', id])
+      if (id === refusal) throw new Error('native refused busy member')
+      archivedSessionIds.push(id)
+    },
+    async unarchiveSession(id) {
+      changes.push(['unarchive', id])
+      archivedSessionIds.splice(archivedSessionIds.indexOf(id), 1)
+    },
+  }
+  const request = { sessionId, cwd, runId }
+  const tree = { sessionIds: [sessionId, 'child', 'leaf', 'previously-archived'] }
+  assert.deepEqual(await native.readCandidateArchiveTree(request), tree)
+  const leaf = all.get('leaf')
+  leaf.inbox.nextTurn.push({ id: 'queued' })
+  await assert.rejects(native.archiveCandidate(request), /仍被使用/)
+  leaf.inbox.nextTurn.length = 0
+  leaf.session.append('working-directory/change', { cwd: all.get(input.sourceSessionId).session.header.cwd })
+  await assert.rejects(native.archiveCandidate(request), /工作目录已变化/)
+  leaf.session.append('working-directory/change', { cwd })
+  leaf.session.header.parentSession = input.sourceSessionId
+  await assert.rejects(native.archiveCandidate(request), /原生目录不符/)
+  leaf.session.header.parentSession = 'child'
+  assert.deepEqual(changes, [], 'invalid and busy trees are left untouched')
+
+  refusal = 'child'
+  await assert.rejects(native.archiveCandidate(request), /native refused busy member/)
+  assert.deepEqual(changes, [['archive', 'leaf'], ['archive', 'child'], ['unarchive', 'leaf']])
+  assert.deepEqual(archivedSessionIds, ['previously-archived'])
+  refusal = undefined
+  changes.length = 0
+  const archived = await native.archiveCandidate(request)
+  assert.deepEqual(archived, { archivedSessionIds: ['leaf', 'child', sessionId] })
+  assert.deepEqual(changes, [['archive', 'leaf'], ['archive', 'child'], ['archive', sessionId]])
+  assert.ok((await native.readSessionReferences(repoRoot)).every(ref => ref.archived))
+  await assert.rejects(native.unarchiveCandidate({ ...request, sessionIds: [input.sourceSessionId] }), /不属于/)
+
+  const quarantine = join(base, 'quarantine')
+  await rename(repoRoot, quarantine)
+  assert.deepEqual(await native.readCandidateArchiveTree(request, { allowMissing: true }), tree)
+  await assert.rejects(native.unarchiveCandidate({ ...request, sessionIds: archived.archivedSessionIds }), /ENOENT/)
+  await rename(quarantine, repoRoot)
+  await native.unarchiveCandidate({ ...request, sessionIds: archived.archivedSessionIds })
+  assert.deepEqual(changes.slice(-3), [['unarchive', 'leaf'], ['unarchive', 'child'], ['unarchive', sessionId]])
+  assert.deepEqual(archivedSessionIds, ['previously-archived'])
+})
+
+test('restores a historical candidate from its native history after the original checkout is removed', async (t) => {
+  const { ctx, all, input, base } = await fixture(t)
+  const native = createComparisonNative(ctx)
+  await native.createCandidate({ ...input, mode: 'trial' })
+  const source = all.get(input.sessionId).session
+  source.append('turn/start', { turn: 2 })
+  source.append('turn/end', { turn: 2, reason: { kind: 'completed' } })
+  ctx.workspaceRegistry = { archivedSessionIds: [input.sessionId] }
+  await rm(input.cwd, { recursive: true })
+  const cwd = join(base, 'restored')
+  await mkdir(cwd)
+  await native.createCandidate({
+    ...input, sessionId: 'restored-session', sourceSessionId: input.sessionId, atSeq: source.snapshotEvents().at(-1).seq,
+    cwd, repoRoot: cwd, mode: 'trial', runId: 'restored-run',
+  })
+  const restored = await native.observe('restored-session')
+  assert.equal(restored.cwd, cwd)
+  assert.equal(restored.permissionMode, 'workspace-write')
+  assert.equal(restored.latestCompletedSeq, source.snapshotEvents().at(-1).seq)
+})
+
+test('uses the complete isolated worktree as the sandbox root for a nested native cwd', async (t) => {
+  const { ctx, all, tracked, input } = await fixture(t, true)
+  const native = createComparisonNative(ctx)
+  await native.createCandidate({ ...input, mode: 'trial' })
+  const agent = all.get(input.sessionId)
+  const check = (name, args) => tracked.guard({ name, arguments: args, agent })
+  assert.equal(agent.session.header.cwd, input.repoRoot)
+  assert.equal((await native.observe(input.sessionId)).cwd, input.cwd)
+  assert.equal(check('read', { file_path: '../README.md' }), undefined)
+  assert.equal(check('write', { file_path: '../new.txt' }), undefined)
+  assert.match(check('write', { file_path: '../../outside.txt' }), /候选工作树/)
+  assert.equal(check('bash', { command: 'npm test', workdir: '..' }), undefined)
+  assert.match(check('bash', { command: 'npm test', workdir: '../..' }), /候选工作树/)
+})
+
+test('allows a selected continuation to compare again only from a newer user turn', async (t) => {
+  const { ctx, all, tracked, input } = await fixture(t)
+  const native = createComparisonNative(ctx)
+  await native.createCandidate(input)
+  const agent = all.get(input.sessionId)
+  const check = (name, args = {}) => tracked.guard({ name, arguments: args, agent })
+  const selectedAt = Date.now()
+  agent.session.append('turn/start', { turn: 2 })
+  agent.session.append('user/message', { source: { kind: 'user' } })
+  agent.session.snapshotEvents().at(-1).time = selectedAt - 1
+  native.allowComparisonSource(input.sessionId, true, selectedAt)
+  assert.match(check('start_comparison'), /新的用户请求/)
+  agent.session.append('turn/end', { turn: 2, reason: { kind: 'completed' } })
+  agent.session.append('turn/start', { turn: 3 })
+  agent.session.append('user/message', { source: { kind: 'user' } })
+  agent.session.snapshotEvents().at(-1).time = selectedAt + 1
+  assert.equal(check('start_comparison'), undefined)
+  const code = 'console.log(JSON.stringify(await tools.start_comparison({"question":"compare"})));'
+  assert.equal(check('run_code', { code }), undefined)
+  native.allowComparisonSource(input.sessionId, false)
+  assert.match(check('start_comparison'), /新的用户请求/)
+})
+
+test('verifies the selected model before initial dispatch and honors native changes afterward', async (t) => {
+  const { ctx, all, tracked, input } = await fixture(t)
+  const native = createComparisonNative(ctx)
+  await native.createCandidate(input)
+  const agent = all.get(input.sessionId)
+  const { session } = agent
+  session.append('model/selection', oldModel)
+  const first = { sessionId: input.sessionId, requestId: 'first', text: '比较问题' }
+  await assert.rejects(native.deliver(first), /实际模型/)
+  session.append('model/selection', model)
+  assert.equal((await native.deliver(first)).status, 'queued')
+  agent.inbox.nextTurn.length = 0
+  session.append('turn/start', { turn: 2 })
+  session.append('user/message', { source: { kind: 'user', rpcId: 'first' } })
+  session.append('turn/end', { turn: 2, reason: { kind: 'completed' } })
+  session.append('model/selection', oldModel)
+  assert.equal((await native.deliver({ ...first, requestId: 'followup' })).status, 'queued')
+  assert.equal(tracked.prompts.length, 2)
+})
+
+test('opens only referenced inherited attachments and rejects unavailable or unsupported materials', async (t) => {
+  const { ctx, all, tracked, input, base } = await fixture(t)
+  const native = createComparisonNative(ctx)
+  const filePath = join(base, 'stored-material.txt')
+  const otherPath = join(base, 'unreferenced.txt')
+  await Promise.all([writeFile(filePath, 'reference'), writeFile(otherPath, 'unreferenced')])
+  ctx.attachments = { fileHostPath: () => filePath, imageHostPath: () => filePath }
+  const source = all.get(input.sourceSessionId).session
+  source.append('turn/start', { turn: 2 })
+  source.append('user/message', { source: { kind: 'user', rpcId: 'inherited' },
+    content: [{ type: 'file', attachment: { attachmentId: 'allowed-file' } }] })
+  source.append('turn/end', { turn: 2, reason: { kind: 'completed' } })
+  const fork = { ...input, atSeq: source.snapshotEvents().at(-1).seq }
+  await native.createCandidate(fork)
+  const agent = all.get(input.sessionId)
+  const check = (file_path) => tracked.guard({ name: 'read', arguments: { file_path }, agent })
+  assert.equal(check(filePath), undefined)
+  assert.match(check(otherPath), /本会话的附件/)
+  const request = { sessionId: input.sessionId, requestId: 'inherited', text: 'compare' }
+  await assert.rejects(native.deliver(request), /历史请求冲突/)
+  await rm(filePath)
+  await assert.rejects(native.deliver({ ...request, requestId: 'new' }), /附件不可读/)
+  await writeFile(filePath, 'image placeholder')
+  source.append('turn/start', { turn: 3 })
+  source.append('user/message', { source: { kind: 'user' }, content: [{ type: 'image', attachment: { attachmentId: 'shared-image' } }] })
+  source.append('turn/end', { turn: 3, reason: { kind: 'completed' } })
+  ctx.llm.resolveModelInfo = async () => ({ inputModalities: ['text'] })
+  await assert.rejects(native.createCandidate({ ...fork, sessionId: 'session-text-only', atSeq: source.snapshotEvents().at(-1).seq }), /无法读取共同上下文中的图片/)
+})
+
+test('deduplicates native delivery and removes only the owned request occurrence', async (t) => {
+  const { ctx, all, tracked, input } = await fixture(t)
+  const native = createComparisonNative(ctx)
+  await native.createCandidate(input)
+  const request = { sessionId: input.sessionId, requestId: 'own', text: '比较问题', receipts: ['file-1'], mode: 'steer' }
+  const agent = all.get(input.sessionId)
+  agent.inbox.nextStep.push({ id: 'another', source: { kind: 'user', rpcId: 'another' } })
+  const expected = { status: 'steered', occurrenceId: 'occurrence-own' }
+  assert.deepEqual(await native.deliver(request), expected)
+  assert.deepEqual(await native.deliver(request), expected)
+  assert.equal(tracked.prompts.length, 1)
+  assert.deepEqual(tracked.prompts[0].content, [{ type: 'file', receiptId: 'file-1' }, { type: 'text', text: '比较问题' }])
+  assert.equal(await native.cancelQueued(input.sessionId, 'own'), true)
+  assert.deepEqual(tracked.cancelled, ['occurrence-own'])
+  assert.deepEqual(agent.inbox.nextStep.map((message) => message.id), ['another'])
+  assert.equal(await native.cancelQueued(input.sessionId, 'own'), false)
+})
+
+test('missing optional native services leave comparison disabled', () => {
+  const native = createComparisonNative({})
+  assert.equal(native.capabilities().plan, false)
+  assert.equal(native.capabilities().trial, false)
+  assert.ok(native.capabilities().reason)
+})
+
+test('reads source acknowledgement events from persistence after a live flush', async () => {
+  const source = { id: 'session-source' }
+  const durable = log(['turn/start', { turn: 1 }], ['turn/end', { turn: 1, reason: { kind: 'completed' } }])
+  const trace = []
+  let readError
+  const native = createComparisonNative({
+    sessions: {
+      get: () => source,
+      async flush(session) { assert.equal(session, source); trace.push('flush') },
+    },
+    sessionPersistence: {
+      async open(id, mode) {
+        assert.equal(id, source.id)
+        assert.equal(mode, 'read')
+        trace.push('open')
+        return {
+          async read() { trace.push('read'); if (readError) throw readError; return { events: durable } },
+          async close() { trace.push('close') },
+        }
+      },
+    },
+  })
+  assert.deepEqual(await native.readDurableEvents(source.id), durable)
+  assert.deepEqual(trace, ['flush', 'open', 'read', 'close'])
+  trace.length = 0
+  readError = new Error('fixture persisted read failed')
+  await assert.rejects(native.readDurableEvents(source.id), /fixture persisted read failed/)
+  assert.deepEqual(trace, ['flush', 'open', 'read', 'close'])
+})
+
+test('task windows seed native read-only permissions and switch locally after becoming idle', async (t) => {
+  const { ctx, all, input } = await fixture(t)
+  ctx.permissionPresets.names.unshift('read-only')
+  const native = createComparisonNative(ctx)
+  await native.createCandidate({ ...input, nativeWorkbench: true, taskMode: 'plan' })
+  const agent = all.get(input.sessionId)
+  assert.equal((await native.observe(input.sessionId)).permissionMode, 'read-only')
+  assert.equal(agent.session.snapshotEvents().findLast(e => e.type === 'permission/preset').data.preset, 'read-only')
+  assert.equal(ctx.permissionPresets.defaultPreset, 'workspace-write')
+  agent.status = 'running'
+  await assert.rejects(native.setTaskMode(input.sessionId, input.cwd, 'trial'), /完成后切换/)
+  assert.equal((await native.observe(input.sessionId)).permissionMode, 'read-only')
+  agent.status = 'idle'
+  await native.setTaskMode(input.sessionId, input.cwd, 'trial')
+  assert.equal((await native.observe(input.sessionId)).permissionMode, 'workspace-write')
+  const restarted = createComparisonNative(ctx)
+  assert.equal((await restarted.observe(input.sessionId)).permissionMode, 'workspace-write')
+  await restarted.setTaskMode(input.sessionId, input.cwd, 'plan')
+  assert.equal((await restarted.observe(input.sessionId)).permissionMode, 'read-only')
+  assert.equal(ctx.permissionPresets.defaultPreset, 'workspace-write')
+})
+
+test('task planning uses native durable knobs without a named preset and rejects shared source writes', async (t) => {
+  const { ctx, all, input } = await fixture(t)
+  const sourceCwd = all.get(input.sourceSessionId).session.header.cwd
+  const native = createComparisonNative(ctx)
+  await native.createCandidate({ ...input, nativeWorkbench: true, taskMode: 'plan' })
+  const record = all.get(input.sessionId).session
+  assert.equal((await native.observe(input.sessionId)).permissionMode, 'read-only')
+  assert.equal(ctx.approval.effectivePolicy(record), 'never')
+  await native.setTaskMode(input.sessionId, input.cwd, 'trial')
+  await createComparisonNative(ctx).setTaskMode(input.sessionId, input.cwd, 'plan')
+  assert.equal((await native.observe(input.sessionId)).permissionMode, 'read-only')
+  assert.equal(ctx.approval.effectivePolicy(record), 'never')
+  assert.equal(ctx.permissionPresets.defaultPreset, 'workspace-write')
+  const shared = { ...input, sessionId: 'shared-source-task', cwd: sourceCwd, repoRoot: sourceCwd, nativeWorkbench: true, taskMode: 'plan' }
+  await native.createCandidate(shared)
+  await assert.rejects(native.setTaskMode(shared.sessionId, sourceCwd, 'trial'), /独立的 Git 工作树/)
+  assert.equal((await native.observe(input.sessionId)).permissionMode, 'read-only')
+})
+
+
+test('task mode preserves immutable ownership after directory changes and rejects a mismatched native write sandbox', async (t) => {
+  const { ctx, all, input } = await fixture(t)
+  const native = createComparisonNative(ctx)
+  await native.createCandidate({ ...input, nativeWorkbench: true, taskMode: 'plan' })
+  const record = all.get(input.sessionId).session
+  const sourceCwd = all.get(input.sourceSessionId).session.header.cwd
+  record.append('working-directory/change', { cwd: sourceCwd })
+  await native.setTaskMode(input.sessionId, sourceCwd, 'plan', sourceCwd)
+  assert.equal((await native.observe(input.sessionId)).permissionMode, 'read-only')
+  await assert.rejects(native.setTaskMode(input.sessionId, sourceCwd, 'trial', sourceCwd), /写入沙箱仍属于创建窗口时的目录/)
+  assert.equal(ctx.approval.effectivePolicy(record), 'never')
+})
+
+const adoptionType = 'plugin:dsh-multipane/adoption-context'
+function appendNativeRecord(session, type, data) {
+  const seq = session.seq
+  session.append(type, structuredClone(data))
+  session.eventAt(seq).ignorable = true
+  return seq
+}
+
+test('adoption records persist as context without prompting, queueing or impersonating replies', async t => {
+  const {ctx, all, tracked, input} = await fixture(t)
+  const source = all.get(input.sourceSessionId)
+  let flushes = 0
+  ctx.sessions.flush = async () => { flushes += 1 }
+  const native = createComparisonNative(ctx, undefined, appendNativeRecord)
+  const request = {sessionId: input.sourceSessionId, requestId: 'adopt-one', cwd: source.session.header.cwd,
+    text: '用户选择窗口 2。原始回复：修复边界检查；测试 3 项通过。'}
+  const before = source.session.snapshotEvents()
+  await native.prepareAdoptionContext()
+  const receipt = await native.recordAdoptionContext(request)
+  assert.equal(receipt.status, 'recorded')
+  assert.equal(source.status, 'idle')
+  assert.equal(source.inbox.hasPending, false)
+  assert.equal(tracked.prompts.length, 0)
+  assert.deepEqual(source.session.snapshotEvents().slice(0, before.length), before)
+  assert.equal(source.session.snapshotEvents().length, before.length + 1)
+  assert.equal(source.session.eventAt(receipt.seq).type, adoptionType)
+  assert.equal(source.session.eventAt(receipt.seq).surfaceOp, undefined)
+  assert.equal(flushes, 1)
+  assert.deepEqual(await native.recordAdoptionContext(request), receipt)
+  assert.equal(source.session.snapshotEvents().length, before.length + 1)
+  assert.equal(flushes, 2)
+  tracked.contexts.clear()
+  createComparisonNative(ctx, undefined, appendNativeRecord)
+  const context = tracked.contexts.get('qask:adopted-results')
+  assert.equal(context.required, true)
+  assert.equal(context.interpolate, false)
+  assert.ok(context.text({agent: source}).includes(request.text))
+  assert.equal(context.text({agent: {session: {snapshotEvents: () => []}}}), '')
+  await assert.rejects(native.recordAdoptionContext({...request, text: 'different'}), /不同/)
+})
+
+test('adoption flush failure retries the same native record and never sends a message', async t => {
+  const {ctx, all, tracked, input} = await fixture(t)
+  const source = all.get(input.sourceSessionId)
+  const native = createComparisonNative(ctx, undefined, appendNativeRecord)
+  const request = {sessionId: input.sourceSessionId, requestId: 'flush-retry', cwd: source.session.header.cwd, text: '采用的结果'}
+  ctx.sessions.flush = async () => { throw new Error('disk full') }
+  await assert.rejects(native.recordAdoptionContext(request), /disk full/)
+  assert.equal(source.session.snapshotEvents().filter(event => event.type === adoptionType).length, 1)
+  ctx.sessions.flush = async () => {}
+  await native.recordAdoptionContext(request)
+  assert.equal(source.session.snapshotEvents().filter(event => event.type === adoptionType).length, 1)
+  assert.equal(source.inbox.hasPending, false)
+  assert.equal(tracked.prompts.length, 0)
+})
+
+test('adoption removes only a legacy handoff queue item and refuses active or moved sources', async t => {
+  const {ctx, all, tracked, input} = await fixture(t)
+  const source = all.get(input.sourceSessionId)
+  const native = createComparisonNative(ctx, undefined, appendNativeRecord)
+  const request = {sessionId: input.sourceSessionId, requestId: 'old-handoff', cwd: source.session.header.cwd, text: '交接结果'}
+  source.inbox.nextTurn.push({id: 'old-item', source: {kind: 'user', rpcId: request.requestId}})
+  source.inbox.nextTurn.push({id: 'user-item', source: {kind: 'user', rpcId: 'user-request'}})
+  await assert.rejects(native.recordAdoptionContext(request), /还有待发消息/)
+  assert.deepEqual(tracked.cancelled, ['old-item'])
+  assert.deepEqual(source.inbox.nextTurn.map(item => item.id), ['user-item'])
+  source.inbox.nextTurn.length = 0
+  source.status = 'running'
+  await assert.rejects(native.recordAdoptionContext(request), /仍在运行/)
+  source.status = 'idle'
+  source.session.append('working-directory/change', {cwd: input.cwd})
+  await assert.rejects(native.recordAdoptionContext(request), /目录已变化/)
+  assert.equal(source.session.snapshotEvents().some(event => event.type === adoptionType), false)
+  assert.equal(tracked.prompts.length, 0)
+})
+
+test('silent adoption fails closed if context assembly is unavailable or an old handoff was consumed', async t => {
+  const {ctx, all, tracked, input} = await fixture(t)
+  const source = all.get(input.sourceSessionId)
+  const request = {sessionId: input.sourceSessionId, requestId: 'old-consumed', cwd: source.session.header.cwd, text: '交接结果'}
+  const native = createComparisonNative(ctx, undefined, appendNativeRecord)
+  source.session.append('user/message', {source: {kind: 'user', rpcId: request.requestId}, content: [{type: 'text', text: request.text}]})
+  await assert.rejects(native.recordAdoptionContext(request), /旧版交接已进入/)
+  ctx.systemPrompt = undefined
+  const unavailable = createComparisonNative(ctx, undefined, appendNativeRecord)
+  await assert.rejects(unavailable.prepareAdoptionContext(), /无法持久保存/)
+  assert.equal(tracked.prompts.length, 0)
+})
+
+test('desktop adoption reuses the loaded host Session module and rejects another Session implementation', async t => {
+  const {ctx, all, input} = await fixture(t)
+  const source = all.get(input.sourceSessionId)
+  class HostSession {}
+  Object.setPrototypeOf(source.session, HostSession.prototype)
+  ctx.loader = {internal: {loadCache: new Map([['host-session-module', {javascript: {
+    module: {getNamespace: () => ({Session: HostSession, appendPluginRecord: appendNativeRecord})},
+  }}]])}}
+  const native = createComparisonNative(ctx)
+  const request = {sessionId: input.sourceSessionId, requestId: 'native-module', cwd: source.session.header.cwd, text: '原生接口上下文'}
+  await native.prepareAdoptionContext()
+  assert.equal((await native.recordAdoptionContext(request)).status, 'recorded')
+  Object.setPrototypeOf(source.session, Object.prototype)
+  await assert.rejects(native.prepareAdoptionContext(input.sourceSessionId), /版本不一致/)
+  await assert.rejects(native.recordAdoptionContext({...request, requestId: 'wrong-module'}), /版本不一致/)
+})
+
+
+function nativeLifecycleFixture() {
+  const id = 'session-restored-candidate'
+  const session = {header: {id}}
+  const agent = {id, session, status: 'idle', inbox: {hasPending: false}}
+  const live = {agent, session, disposed: 0}
+  const effect = async () => { live.disposed++; live.agent = live.session = undefined }
+  effect[Symbol.for('cordis.effect')] = {label: `agentLoop.lifecycle(${id})`, children: []}
+  const owner = {_disposables: new Set([effect]), getEffects() {
+    return [...this._disposables].map(dispose => dispose[Symbol.for('cordis.effect')])
+  }}
+  const ctx = {agents: {get: () => live.agent}, sessions: {get: () => live.session},
+    sessionController: {agents: {ctx: {fiber: owner}}}}
+  return {ctx, id, agent, session, live, effect, owner}
+}
+
+test('restored native candidates release only their unique original controller lifecycle effect', async () => {
+  const f = nativeLifecycleFixture()
+  const disposer = nativeCandidateLifecycleDisposer(f.ctx, f.id)
+  assert.equal(typeof disposer, 'function')
+  assert.equal(f.live.disposed, 0)
+  await disposer()
+  assert.equal(f.live.disposed, 1)
+  assert.equal(f.live.agent, undefined)
+  assert.equal(f.live.session, undefined)
+})
+
+test('native lifecycle compatibility refuses duplicate, foreign, and mismatched Agent effects', async () => {
+  const f = nativeLifecycleFixture()
+  const duplicate = () => {}
+  duplicate[Symbol.for('cordis.effect')] = f.effect[Symbol.for('cordis.effect')]
+  f.owner._disposables.add(duplicate)
+  assert.equal(nativeCandidateLifecycleDisposer(f.ctx, f.id), undefined)
+  f.owner._disposables.delete(duplicate)
+  f.effect[Symbol.for('cordis.effect')].label = 'agentLoop.lifecycle(other-session)'
+  assert.equal(nativeCandidateLifecycleDisposer(f.ctx, f.id), undefined)
+  f.effect[Symbol.for('cordis.effect')].label = `agentLoop.lifecycle(${f.id})`
+  f.live.session = {header: {id: f.id}}
+  assert.equal(nativeCandidateLifecycleDisposer(f.ctx, f.id), undefined)
+  f.live.session = f.session
+  const dispose = nativeCandidateLifecycleDisposer(f.ctx, f.id)
+  f.live.agent = {...f.agent}
+  await assert.rejects(dispose(), /生命周期已变化/)
+  assert.equal(f.live.disposed, 0)
+})
+
+test('native lifecycle disposal refuses activity and stale metadata before invoking host teardown', async () => {
+  const f = nativeLifecycleFixture()
+  const dispose = nativeCandidateLifecycleDisposer(f.ctx, f.id)
+  f.agent.inbox.hasPending = true
+  await assert.rejects(dispose(), /生命周期已变化/)
+  f.agent.inbox.hasPending = false
+  f.owner._disposables.delete(f.effect)
+  await assert.rejects(dispose(), /生命周期已变化/)
+  assert.equal(f.live.disposed, 0)
+})

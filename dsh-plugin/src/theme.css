@@ -1,0 +1,114 @@
+/* DSH appearance adapter. Shared layout never imports host tokens. */
+:root,
+.dsh-multipane,
+.dsh-comparison__settings-modal {
+  --qask-background: var(--dsw-alias-bg-base, Canvas);
+  --qask-surface: var(--dsw-alias-bg-layer-1, Canvas);
+  --qask-surface-raised: var(--dsw-alias-bg-layer-2, var(--qask-surface));
+  --qask-text: var(--dsw-alias-label-primary, CanvasText);
+  --qask-muted: var(--dsw-alias-label-secondary, CanvasText);
+  --qask-placeholder: var(--dsw-alias-label-tertiary, var(--qask-muted));
+  --qask-line: var(--dsw-alias-border-l1, color-mix(in srgb, CanvasText 12%, transparent));
+  --qask-stroke: var(--dsw-alias-border-l2, color-mix(in srgb, CanvasText 20%, transparent));
+  --qask-hover: var(--dsw-alias-interactive-bg-hover, color-mix(in srgb, CanvasText 8%, transparent));
+  --qask-accent: var(--dsw-alias-state-business-primary, Highlight);
+  --qask-radius: var(--dsw-radius-sm, 8px);
+  --qask-radius-medium: var(--dsw-radius-md, 12px);
+  --qask-radius-large: var(--dsw-radius-lg, 16px);
+  --qask-radius-panel: var(--dsw-radius-panel, 16px);
+  --qask-font: var(--dsw-font-xs-13, 13px/20px system-ui, sans-serif);
+  --qask-font-small: var(--dsw-font-xxs-12, 12px/18px system-ui, sans-serif);
+  --qask-button-primary: var(--dsw-alias-button-primary-fill, var(--qask-text));
+  --qask-on-primary: var(--dsw-alias-label-primary-foreground, var(--qask-background));
+  --qask-button-primary-hover: var(--dsw-alias-button-primary-hover, var(--qask-text));
+  --qask-focus: var(--dsw-focus-ring-color, var(--qask-accent));
+  --qask-input: var(--dsw-specific-input-major, var(--qask-surface));
+  --qask-shadow: var(--dsw-shadow-lv2, 0 6px 22px #0003);
+  --qask-platform-surface: var(--dsw-alias-bg-module-platform, var(--qask-hover));
+  --qask-danger: var(--dsw-alias-state-error-primary, #b8252f);
+  --qask-shadow-soft: var(--dsw-elevation-soft, none);
+  --qask-shadow-prominent: var(--dsw-elevation-prominent, 0 12px 48px #0003);
+  --qask-backdrop: var(--dsw-alias-bg-mask-1, #0005);
+  --qask-nav-active: var(--dsw-specific-sidebar-nav-item-active, var(--qask-hover));
+  --qask-content-font-size: var(--dsh-content-font-size, 14px);
+  --qask-overlay-top: var(--dsh-frame-overlay-top, 24px);
+  --qask-on-accent: #fff;
+  --qask-dialog-backdrop: #0007;
+  --qask-radius-small: 4px;
+}
+
+/* The collapsed macOS sidebar puts its controls over the main panel. */
+[data-platform='darwin'] [data-sidebar-collapsed='true'] .dsh-comparison > .dsh-multipane__header {
+  padding-inline-start: 160px;
+}
+
+/* Keep native DSH conversation sizing in its host adapter. */
+.dsh-multipane [data-multipane-native-conversation] [data-conversation-content] {
+  --dsh-chat-content-width: calc(100% - 24px);
+  --dsh-composer-card-max-width: 100%;
+  --dsh-composer-side-clearance: 8px;
+}
+
+[data-dsh-workbench-grouped-session] { display: none !important; }
+
+.dsh-project-workbenches [data-dsh-workbench-running]::after {
+  content: '';
+  display: inline-block;
+  inline-size: 6px;
+  block-size: 6px;
+  margin-inline-start: 6px;
+  border-radius: 50%;
+  background: var(--qask-accent);
+  vertical-align: middle;
+}
+
+.dsh-multipane-session-delete,
+.dsh-multipane-session-menu {
+  color: var(--qask-text);
+  background: var(--qask-surface);
+  border: 1px solid var(--qask-line);
+  border-radius: var(--qask-radius-medium);
+  box-shadow: var(--qask-shadow-prominent);
+  font: var(--qask-font);
+}
+
+.dsh-multipane-session-delete {
+  box-sizing: border-box;
+  width: min(500px, calc(100vw - 32px));
+  max-height: calc(100vh - 32px);
+  padding: 20px;
+}
+
+.dsh-multipane-session-delete::backdrop { background: var(--qask-backdrop); }
+.dsh-multipane-session-delete h2 { margin: 0 0 8px; font-size: 17px; }
+.dsh-multipane-session-delete p { margin: 0 0 10px; }
+.dsh-multipane-session-delete__details {
+  margin: 14px 0;
+  padding: 12px;
+  border-radius: var(--qask-radius);
+  background: var(--qask-hover);
+  overflow-wrap: anywhere;
+}
+.dsh-multipane-session-delete__details ul { margin: 6px 0; padding-inline-start: 18px; }
+.dsh-multipane-session-delete__details p { margin: 6px 0 0; }
+.dsh-multipane-session-delete__actions { display: flex; gap: 8px; justify-content: flex-end; }
+.dsh-multipane-session-delete button,
+.dsh-multipane-session-menu button {
+  background: transparent;
+  border: 1px solid var(--qask-line);
+  border-radius: var(--qask-radius);
+  color: inherit;
+  cursor: pointer;
+  font: inherit;
+  min-height: 32px;
+  padding: 4px 12px;
+}
+.dsh-multipane-session-delete button:hover,
+.dsh-multipane-session-menu button:hover { background: var(--qask-hover); }
+.dsh-multipane-session-delete button:focus-visible,
+.dsh-multipane-session-menu button:focus-visible { outline: 2px solid var(--qask-focus); outline-offset: 1px; }
+.dsh-multipane-session-delete button:disabled { opacity: .5; cursor: default; }
+.dsh-multipane-session-delete .dsh-multipane-session-delete__confirm,
+.dsh-multipane-session-menu button { color: var(--qask-danger); }
+.dsh-multipane-session-menu { position: fixed; margin: 0; padding: 4px; }
+.dsh-multipane-session-menu button { border: 0; }

@@ -1,0 +1,1736 @@
+import { createNativeSessionDeletion } from './session-delete-native.js'
+import { latestSafeBoundary, validateBoundary } from '../../workbench-core/src/native-events.js'
+import { ADOPTION_CONTEXT_RECORD, adoptionContextText, type AdoptionContextInput } from '../../workbench-core/src/host.js'
+export { latestSafeBoundary, validateBoundary } from '../../workbench-core/src/native-events.js'
+import { lstatSync, realpathSync } from 'node:fs'
+import { realpath, stat } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { dirname, isAbsolute, relative, resolve, sep } from 'node:path'
+import { isDeepStrictEqual } from 'node:util'
+import type { PersistedEvent } from './broadcast-results.js'
+import type { ComparisonChild, ComparisonMode, ComparisonModel } from './comparison-types.js'
+
+export type ComparisonNativeEvent = PersistedEvent & {
+  type: string
+  seq: number
+  time: number
+  data: NonNullable<PersistedEvent['data']> & Record<string, any>
+  surfaceOp?: 'append' | { op: 'replace'; startSeq: number; endSeq: number }
+  ignorable?: true
+}
+
+type PermissionMode = 'read-only' | 'workspace-write' | 'danger-full-access'
+type Target = 'next-turn' | 'next-step'
+type PendingMessage = { id: string; source?: { kind?: string; rpcId?: string } }
+type Inbox = Record<Target, PendingMessage[]>
+
+export interface ComparisonNativeObservation {
+  sessionId: string
+  cwd: string
+  events: ComparisonNativeEvent[]
+  activeTurnStartSeq: number | null
+  latestCompletedSeq: number | null
+  queued: boolean
+  model?: ComparisonModel
+  agentPreset?: string
+  status?: string
+  permissionMode?: PermissionMode
+  origin?: string
+  parentSessionId?: string
+  children?: ComparisonChild[]
+  childrenKnown?: boolean
+  childSettlements?: Array<{ sessionId: string; seq: number; time: number; outcome?: 'completed' | 'failed' }>
+}
+
+interface CandidateConfiguration {
+  instruction?: string
+  testCommand?: string
+}
+
+interface CandidateInput extends CandidateConfiguration {
+  sessionId: string
+  sourceSessionId: string
+  atSeq: number
+  cwd: string
+  repoRoot?: string
+  model?: ComparisonModel
+  mode: ComparisonMode
+  title: string
+  runId: string
+  standalone?: boolean
+  implementationContinuation?: true
+  layoutManaged?: boolean
+  restoredPlan?: boolean
+  nativeWorkbench?: true
+  taskMode?: ComparisonMode
+  chatOnly?: true
+  sourceCwd?: string
+}
+
+interface CandidateIdentity extends Omit<CandidateInput, 'title' | 'sourceCwd'> {
+  version: 1 | 2
+  taskModelManaged?: true
+  repoRoot: string
+  sourceCwd: string
+  sourceHeaderCwd?: string
+}
+
+interface CandidateArchiveInput {
+  sessionId: string
+  cwd: string
+  runId: string
+}
+
+type CandidateArchiveOptions = { allowMissing?: boolean }
+
+interface DeliveryInput {
+  sessionId: string
+  requestId: string
+  text: string
+  mode?: 'queue' | 'steer'
+  receipts?: string[]
+  nativeSource?: true
+}
+
+interface Delivery {
+  status: 'queued' | 'steered' | 'sent' | 'timeout'
+  occurrenceId?: string
+}
+
+const OWNERSHIP_RECORD = 'plugin:dsh-multipane/comparison-candidate'
+const CANDIDATE_CONTEXT = 'qask:comparison-restrictions'
+const READ_TOOLS = new Set(['read', 'grep', 'glob', 'read_image'])
+const WRITE_TOOLS = new Set(['write', 'edit', 'apply_patch'])
+const EXEC_TOOLS = new Set(['bash', 'pwsh'])
+const DELEGATION_TOOLS = new Set(['subagent', 'subagent_fork', 'spawn_teammate'])
+const TEAM_TOOLS = new Set(['spawn_teammate', 'wait_agent', 'team_task_create', 'team_task_list', 'team_task_get', 'team_task_update'])
+const ADJACENT_TOOLS = new Set(['list_agents', 'list_subagent_models', 'send_message', 'interrupt_agent'])
+const PTC_READ_EXAMPLE = 'console.log(JSON.stringify(await tools.read({"file_path":"README.md"})));'
+
+function foldInbox(events: readonly ComparisonNativeEvent[]): Inbox {
+  const inbox: Inbox = { 'next-turn': [], 'next-step': [] }
+  const pendingIds = new Set<string>()
+  for (const event of events) {
+    if (event.type !== 'agent/inbox/spliced') continue
+    const { target, start, removedCount = 0, inserted } = event.data
+    if (target !== 'next-turn' && target !== 'next-step') throw new Error('DSH 的待发队列记录无法验证')
+    const queue = inbox[target]
+    if (typeof start !== 'number' || !Number.isSafeInteger(start) || start < 0 ||
+      !Number.isSafeInteger(removedCount) || removedCount < 0 || start + removedCount > queue.length ||
+      !Array.isArray(inserted)) throw new Error('DSH 的待发队列记录无法验证')
+    for (const message of queue.splice(start, removedCount)) pendingIds.delete(message.id)
+    const replacement = inserted as PendingMessage[]
+    for (const message of replacement) {
+      if (typeof message?.id !== 'string' || pendingIds.has(message.id)) throw new Error('DSH 的待发队列记录无法验证')
+      pendingIds.add(message.id)
+    }
+    queue.splice(start, 0, ...replacement)
+  }
+  return inbox
+}
+
+function hasPending(inbox: Inbox) {
+  return inbox['next-turn'].length > 0 || inbox['next-step'].length > 0
+}
+
+/** Match the native controller's ownership check. Ordinary forks also carry parentSession. */
+export function isNativeSubagent(agent: any): boolean {
+  const header = agent?.session?.header
+  if (header?.origin === 'subagent') return true
+  if (typeof header?.parentSession !== 'string') return false
+  const agents = agent.ctx?.get?.('agents')
+  const parent = agents?.get?.(header.parentSession)
+  return Boolean(parent && agents.isOwnedBy?.(header.id, parent))
+}
+
+type ComparisonAdapterSetting = 'comparisonNativeTrialSandbox' | 'comparisonChildApproval' |
+  'comparisonRequireLiveModel' | 'comparisonDelegationLabel'
+
+export function comparisonAdapterSetting(ctx: any, key: ComparisonAdapterSetting): any {
+  try { return ctx.get?.(key) ?? ctx[key] }
+  catch (error) {
+    // These values belong to optional host adapters. Cordis throws for an
+    // undeclared service instead of returning undefined.
+    if (error instanceof Error && error.message.includes('without inject')) return undefined
+    throw error
+  }
+}
+
+function ownIdentity(header: any, event?: ComparisonNativeEvent): CandidateIdentity | undefined {
+  const data = event?.data
+  const repoRoot = data?.repoRoot ?? data?.cwd
+  if (header?.isSeeded !== true || header.origin === 'subagent' || header.parentSession !== undefined ||
+    event?.type !== OWNERSHIP_RECORD || event.ignorable !== true || (data?.version !== 1 && data?.version !== 2) ||
+    data.sessionId !== header.id || !Number.isSafeInteger(data.atSeq) || data.atSeq + 2 !== event.seq ||
+    typeof data.sourceSessionId !== 'string' || !data.sourceSessionId || data.sourceSessionId === header.id ||
+    typeof data.runId !== 'string' || !data.runId ||
+    (data.nativeWorkbench !== undefined && (data.nativeWorkbench !== true || data.version !== 2 || data.restoredPlan === true)) ||
+    (data.taskMode !== undefined && (data.nativeWorkbench !== true || !['plan', 'trial'].includes(data.taskMode as string))) ||
+    (data.chatOnly !== undefined && (data.chatOnly !== true || data.nativeWorkbench !== true || data.taskMode !== 'plan')) ||
+    (data.implementationContinuation !== undefined && (data.implementationContinuation !== true || data.nativeWorkbench !== true ||
+      data.mode !== 'trial' || data.taskMode !== 'trial' || data.chatOnly || data.atSeq < 0)) ||
+    (data.standalone === true && !data.implementationContinuation ? data.atSeq !== -1 : data.atSeq < (data.nativeWorkbench ? -1 : 0)) ||
+    (data.layoutManaged !== undefined && (data.layoutManaged !== true || data.standalone !== true || data.version !== 2)) ||
+    (data.taskModelManaged !== undefined && (data.taskModelManaged !== true || data.nativeWorkbench !== true || data.standalone === true || data.version !== 2)) ||
+    (data.restoredPlan !== undefined && (data.restoredPlan !== true || data.standalone === true || data.mode !== 'plan' || data.version !== 2)) ||
+    (data.model === undefined ? data.standalone !== true && data.nativeWorkbench !== true : !isModelSelection(data.model)) || repoRoot !== header.cwd ||
+    typeof repoRoot !== 'string' || typeof data.cwd !== 'string' || !contains(repoRoot, data.cwd) ||
+    (data.mode !== 'plan' && data.mode !== 'trial') ||
+    (data.version === 2 ? data.repoRoot !== repoRoot || typeof data.sourceCwd !== 'string' || !isAbsolute(data.sourceCwd) ||
+      typeof data.instruction !== 'string' || typeof data.testCommand !== 'string' :
+      data.instruction !== undefined || data.testCommand !== undefined)) return undefined
+  return { ...data, repoRoot } as unknown as CandidateIdentity
+}
+
+function isModelSelection(value: any): value is ComparisonModel {
+  return typeof value?.provider === 'string' && Boolean(value.provider) &&
+    typeof value.model === 'string' && Boolean(value.model)
+}
+
+function taskModelSelection(events: ComparisonNativeEvent[], inheritedEventCount: number): ComparisonModel | undefined {
+  // Forked history retains its model provenance, but it is not a choice for
+  // this external window. Fold only the native selections/requests it owns.
+  let pending: ComparisonModel | undefined
+  let lastUsed: ComparisonModel | undefined
+  for (const event of events.slice(inheritedEventCount)) {
+    if (event.type === 'model/selection') pending = isModelSelection(event.data) ? copyModelSelection(event.data) : undefined
+    else if (event.type === 'request/header' && isModelSelection(event.data.header?.config)) {
+      lastUsed = copyModelSelection(event.data.header.config)
+      if (event.data.header.adapterDefaults?.reasoningEffort === true) delete lastUsed.reasoningEffort
+      if (isDeepStrictEqual(pending, lastUsed)) pending = undefined
+    }
+  }
+  return pending ?? lastUsed
+}
+
+function taskSessionModelSelection(session: any): ComparisonModel | undefined {
+  const events: ComparisonNativeEvent[] = []
+  for (let seq = session.inheritedEventCount; seq < session.seq; seq++) {
+    const event = session.eventAt(seq)
+    if (event) events.push(event)
+  }
+  return taskModelSelection(events, 0)
+}
+
+function copyModelSelection(selection: ComparisonModel & { reasoningEffort?: string }): ComparisonModel {
+  const { provider, model, reasoningEffort } = selection
+  return { provider, model, ...(typeof reasoningEffort === 'string' && reasoningEffort ? { reasoningEffort } : {}) }
+}
+
+function candidateOf(session: any) {
+  return ownIdentity(session.header, session.eventAt?.(session.inheritedEventCount + 1))
+}
+
+function requestMatches(message: { source?: { kind?: unknown; rpcId?: unknown } } | null | undefined, requestId: string) {
+  return message?.source?.kind === 'user' && message.source.rpcId === requestId
+}
+
+function queuedRequest(agent: any, requestId: string): Delivery | undefined {
+  const turn = agent.inbox.nextTurn.find((message: PendingMessage) => requestMatches(message, requestId))
+  if (turn) return { status: 'queued', occurrenceId: turn.id }
+  const step = agent.inbox.nextStep.find((message: PendingMessage) => requestMatches(message, requestId))
+  if (step) return { status: 'steered', occurrenceId: step.id }
+}
+
+function ownEvents(session: any): ComparisonNativeEvent[] {
+  return session.snapshotEvents(session.inheritedEventCount + 2)
+}
+
+function finishedPlan(identity: CandidateIdentity, events: ComparisonNativeEvent[]) {
+  return identity.restoredPlan === true || events.some((event) => event.type === 'turn/end' && event.data.reason?.kind === 'completed')
+}
+
+function childSettlements(events: readonly ComparisonNativeEvent[], inheritedEventCount: number) {
+  const returned: NonNullable<ComparisonNativeObservation['childSettlements']> = []
+  const workflows = new Map<string, Map<number, { sessionId: string; outcome?: 'completed' | 'failed' }>>()
+  for (const event of events.slice(inheritedEventCount)) {
+    const source = event.data.source as { kind?: unknown; form?: unknown; senderSessionId?: unknown } | undefined
+    const { type, seq, time } = event
+    if (type === 'user/message' && event.surfaceOp === 'append' && source?.kind === 'subagent-settled' &&
+      source.form === 'notice' && typeof source.senderSessionId === 'string') {
+      returned.push({ sessionId: source.senderSessionId, seq, time })
+    }
+    // Foreground workflow children return to the awaiting tool, so the native
+    // recorder closes their structured run instead of injecting an inbox notice.
+    const { runId } = event.data
+    if (typeof runId !== 'string' || !type.startsWith('tool-workflow/')) continue
+    if (type === 'tool-workflow/run-start') {
+      workflows.set(runId, new Map())
+      continue
+    }
+    const members = workflows.get(runId)
+    if (!members) continue
+    if (type === 'tool-workflow/run-end') {
+      for (const { sessionId, outcome } of members.values()) {
+        if (outcome) returned.push({ sessionId, seq, time, outcome: event.data.stopReason === 'completed' ? outcome : 'failed' })
+      }
+      workflows.delete(runId)
+      continue
+    }
+    const ordinal = event.data.seq
+    if (!Number.isSafeInteger(ordinal)) continue
+    if (type === 'tool-workflow/agent-start' && typeof event.data.childId === 'string') {
+      members.set(ordinal, { sessionId: event.data.childId })
+    }
+    const member = members.get(ordinal)
+    if (type === 'tool-workflow/agent-end' && member &&
+      (event.data.outcome === 'completed' || event.data.outcome === 'failed')) member.outcome = event.data.outcome
+  }
+  return returned
+}
+
+function consumedRequest(event: ComparisonNativeEvent, requestId: string) {
+  return event.type === 'user/message' && requestMatches(event.data.message ?? event.data, requestId)
+}
+
+function recordedRequest(event: ComparisonNativeEvent, requestId: string) {
+  return consumedRequest(event, requestId) ||
+    (event.type === 'agent/inbox/spliced' && event.data.inserted?.some((message) => requestMatches(message, requestId)))
+}
+
+type NativeMaterial = { type: 'file' | 'image'; attachment: { attachmentId: string; name?: string } }
+
+function sessionMaterials(session: any): NativeMaterial[] {
+  const refs = new Map<string, NativeMaterial>()
+  for (const message of session.deriveMessages?.() ?? []) {
+    for (const block of message.content) {
+      if ((block.type === 'file' || block.type === 'image') && typeof block.attachment?.attachmentId === 'string') {
+        refs.set(block.type + ':' + block.attachment.attachmentId, block)
+      }
+    }
+  }
+  return [...refs.values()]
+}
+
+function materialPath(agent: any, material: NativeMaterial): string | undefined {
+  const attachments = agent.ctx.get('attachments')
+  const hostPath = material.type === 'file'
+    ? attachments?.fileHostPath(material.attachment)
+    : attachments?.imageHostPath(material.attachment)
+  return typeof hostPath === 'string' ? hostPath : undefined
+}
+
+function isSessionMaterialRead(agent: any, name: string, path: unknown) {
+  if ((name !== 'read' && name !== 'read_image') || typeof path !== 'string' || !isAbsolute(path)) return false
+  try {
+    const resolved = realpathSync.native(path)
+    return sessionMaterials(agent.session).some((material) => {
+      const hostPath = materialPath(agent, material)
+      const processPath = hostPath && agent.ctx.get('fs')?.processPathFromHostPath?.(hostPath)
+      return typeof processPath === 'string' && resolved === canonical(processPath)
+    })
+  } catch { return false }
+}
+
+function canonical(path: string) {
+  try { return realpathSync.native(path) } catch { return path }
+}
+
+function contains(root: string, path: string) {
+  const offset = relative(root, path)
+  return offset === '' || (offset !== '..' && !offset.startsWith('..' + sep) && !isAbsolute(offset))
+}
+
+function isCandidatePath(identity: CandidateIdentity, path: unknown) {
+  if (typeof path !== 'string' || !path.trim() || path.includes('\0') || path.startsWith('~')) return false
+  try {
+    // Check both process path resolution and the normalized path the native fs
+    // tools may use. They can differ when a symlink precedes "..".
+    const processPath = isAbsolute(path) ? path : identity.cwd + sep + path
+    return contains(identity.repoRoot, realpathSync.native(processPath)) &&
+      contains(identity.repoRoot, realpathSync.native(resolve(identity.cwd, path)))
+  } catch { return false }
+}
+
+function isCandidateRead(identity: CandidateIdentity, name: string, args: any) {
+  const isSearch = name === 'grep' || name === 'glob'
+  const path = isSearch || name === 'str_replace_editor' ? args?.path : args?.file_path
+  if (path === undefined) return isSearch
+  return isCandidatePath(identity, path)
+}
+
+function isCandidateFileWrite(identity: CandidateIdentity, path: unknown) {
+  if (typeof path !== 'string' || !path.trim() || path.includes('\0') || path.startsWith('~')) return false
+  let location = resolve(identity.cwd, path)
+  while (contains(identity.repoRoot, location)) {
+    try { return contains(identity.repoRoot, realpathSync.native(location)) } catch (error) {
+      if (errorCode(error) !== 'ENOENT' || location === identity.repoRoot) return false
+      if (lstatSync(location, { throwIfNoEntry: false })?.isSymbolicLink()) return false
+      location = dirname(location)
+    }
+  }
+  return false
+}
+
+function safeWritableRoot(cwd: string, ...sourceRoots: (string | undefined)[]) {
+  const temps = [...new Set(['/tmp', tmpdir()].map(canonical))]
+  const sources = sourceRoots.filter((path): path is string => Boolean(path)).map(canonical)
+  // DSH grants its standard OS temporary directories in workspace-write mode.
+  return !temps.some((temp) => contains(temp, cwd) || sources.some((source) => contains(temp, source))) &&
+    !sources.some((source) => contains(cwd, source) || contains(source, cwd))
+}
+
+function sdkToolInProgram(code: unknown) {
+  if (typeof code !== 'string') return false
+  const match = /^\s*console\.log\(\s*JSON\.stringify\(\s*await\s+tools\.([a-z_]+)\(\s*(\{[\s\S]*\})\s*\)\s*\)\s*\);?\s*$/.exec(code)
+  if (!match) return false
+  try {
+    // An exact SDK call and JSON literal cannot execute code in the argument.
+    return { name: match[1], args: JSON.parse(match[2]) }
+  } catch { return false }
+}
+
+function errorCode(error: unknown) {
+  return (error as { code?: string } | null)?.code
+}
+
+const timedOut = Symbol('comparison delivery timed out')
+async function until<T>(pending: Promise<T>, deadline: number): Promise<T | typeof timedOut> {
+  let timer: NodeJS.Timeout | undefined
+  try {
+    return await Promise.race([pending, new Promise<typeof timedOut>((resolve) => {
+      timer = setTimeout(() => resolve(timedOut), Math.max(0, deadline - Date.now()))
+    })])
+  } finally {
+    if (timer) clearTimeout(timer)
+  }
+}
+
+/**
+ * Compatibility boundary for DSH versions whose Session controller discards the
+ * AgentHandle returned by resume(). Invoke its original lifecycle effect, never
+ * detach registry entries or close a writer handle independently.
+ */
+export function nativeCandidateLifecycleDisposer(ctx: any, sessionId: string): (() => Promise<void>) | undefined {
+  const service = (key: string) => ctx.get?.(key) ?? ctx[key]
+  const agent = service('agents')?.get?.(sessionId)
+  const session = service('sessions')?.get?.(sessionId)
+  if (!agent || !session || agent.session !== session || agent.id !== sessionId || session.header?.id !== sessionId) return
+  const controller = service('sessionController')
+  const original = controller?.[Symbol.for('cordis.original')] ?? controller
+  const owner = original?.agents?.ctx?.fiber
+  const registered = owner?._disposables
+  if (!registered || typeof registered[Symbol.iterator] !== 'function' || typeof owner.getEffects !== 'function') return
+  const label = `agentLoop.lifecycle(${sessionId})`
+  const effects = [...registered].filter(dispose => typeof dispose === 'function' &&
+    dispose[Symbol.for('cordis.effect')]?.label === label)
+  if (effects.length !== 1) return
+  const dispose = effects[0]
+  const metadata = dispose[Symbol.for('cordis.effect')]
+  if (!owner.getEffects().includes(metadata)) return
+  return async () => {
+    if (service('agents')?.get?.(sessionId) !== agent || service('sessions')?.get?.(sessionId) !== session ||
+      agent.status !== 'idle' || agent.inbox?.hasPending ||
+      ![...owner._disposables].includes(dispose) || !owner.getEffects().includes(metadata)) {
+      throw new Error('DSH 会话或其生命周期已变化，未删除会话')
+    }
+    await dispose()
+  }
+}
+
+export function createComparisonNative(ctx: any, resolveLegacyConfiguration?: (
+  identity: Pick<CandidateIdentity, 'runId' | 'sessionId'>,
+) => Promise<CandidateConfiguration | undefined>, appendRecord?: (session: any, type: string, data: any) => number) {
+  const service = (key: string) => ctx.get?.(key) ?? ctx[key]
+  const controller = () => service('sessionController')
+  const sandbox = () => service('sandboxPolicy')
+  const childApproval = () => comparisonAdapterSetting(ctx, 'comparisonChildApproval') === 'ask' ? 'ask' : 'never'
+  const creations = new Map<string, Promise<{ sessionId: string }>>()
+  const candidateResumes = new Map<string, Promise<any>>()
+  const deliveries = new Map<string, Promise<unknown>>()
+  // The factory disposer is the only public capability that releases an Agent's
+  // writer handle and registry entries together. Do not detach live stores by hand.
+  const ownedDisposers = new Map<string, {agent: any; dispose: () => Promise<void>}>()
+  const deletionParents = new Map<string, string>()
+  const retiringSessions = new Set<string>()
+  const candidateDisposer = (id: string) => {
+    const owned = ownedDisposers.get(id)
+    return owned && owned.agent === service('agents')?.get?.(id) ? owned.dispose : nativeCandidateLifecycleDisposer(ctx, id)
+  }
+  const sessionDeletion = createNativeSessionDeletion(ctx, {
+    canReleaseIdle: id => Boolean(candidateDisposer(id)),
+    releaseIdle: async id => {
+      const agent = service('agents')?.get?.(id)
+      if (!agent || agent.status !== 'idle' || agent.inbox?.hasPending) {
+        throw new Error('候选会话仍在运行或其宿主归属已变化，未删除会话')
+      }
+      await service('sessions').flush(agent.session)
+      const dispose = candidateDisposer(id)
+      if (!dispose || service('agents')?.get?.(id) !== agent) throw new Error('DSH 无法安全释放此会话，未删除会话')
+      await dispose()
+      ownedDisposers.delete(id)
+    },
+    allowSubagent: (id, parent) => typeof parent === 'string' && deletionParents.get(id) === parent,
+  })
+  const layoutAgents = new WeakSet<object>()
+  const continuations = new Map<string, { selectedAt: number; implementationEnabled: boolean }>()
+  const delegateOwners = new WeakMap<object, { agent: any; identity: CandidateIdentity }>()
+  const legacyConfigurations = new WeakMap<object, { runId: string; configuration: CandidateConfiguration }>()
+  let guardInstalled = false
+  let promptInstalled = false
+  let adoptionContextInstalled = false
+  let recordWriter = appendRecord
+  let recordSessionClass: any
+
+  async function prepareAdoptionContext(sessionId?: string) {
+    if (!adoptionContextInstalled || typeof service('sessions')?.flush !== 'function') {
+      throw new Error('当前 DSH 无法持久保存采纳上下文，请更新宿主后重试')
+    }
+    if (!recordWriter) {
+      // Resolve the host-owned module lazily. Never install a second Session
+      // implementation: appendPluginRecord accesses the host Session instance.
+      const name = '@deepseek-ai/dsh-session'
+      let module = await import(name).catch(() => undefined)
+      if (typeof module?.appendPluginRecord !== 'function') {
+        // Desktop isolates third-party packages from its bundled dependencies.
+        // Read the already-loaded module through Cordis' loader, preserving the
+        // host's exact Session class and private record publication machinery.
+        const candidates = new Map<Function, any>()
+        const cache = service('loader')?.internal?.loadCache
+        if (cache && typeof cache.values === 'function') {
+          for (const entries of cache.values()) {
+            for (const job of Object.values(entries ?? {}) as any[]) {
+              try {
+                const exports = job?.module?.getNamespace?.()
+                if (typeof exports?.appendPluginRecord === 'function' && typeof exports.Session === 'function') {
+                  candidates.set(exports.appendPluginRecord, exports)
+                }
+              } catch { /* A module still being linked cannot be used. */ }
+            }
+          }
+        }
+        if (candidates.size === 1) module = [...candidates.values()][0]
+      }
+      if (typeof module?.appendPluginRecord !== 'function' || typeof module.Session !== 'function') {
+        throw new Error('当前 DSH 无法加载原生上下文记录接口；尚未交接结果')
+      }
+      recordWriter = module.appendPluginRecord
+      recordSessionClass = module.Session
+    }
+    if (sessionId && recordSessionClass) {
+      const { agent } = await getDeliverySession(sessionId, true)
+      if (!(agent.session instanceof recordSessionClass)) {
+        throw new Error('DSH 上下文记录接口与当前会话版本不一致；尚未交接结果')
+      }
+    }
+  }
+
+  function isNewContinuationTurn(session: any) {
+    const selectedAt = continuations.get(session.id)?.selectedAt
+    if (selectedAt === undefined) return false
+    const history = ownEvents(session)
+    for (let index = history.length - 1; index >= 0; index -= 1) {
+      const event = history[index]
+      if (event.type === 'turn/start' || event.type === 'turn/end') break
+      if (event.type === 'user/message' && event.surfaceOp === 'append' && event.data.source?.kind === 'user') {
+        return event.time > selectedAt
+      }
+    }
+    return false
+  }
+
+  function assertWritable(identity: CandidateIdentity, session?: any) {
+    if (usesSourceDirectory(identity)) {
+      throw new Error('此路线使用来源目录实时只读。实施需要独立的 Git 工作树。')
+    }
+    if (!safeWritableRoot(identity.repoRoot, identity.sourceCwd, identity.sourceHeaderCwd)) {
+      throw new Error('DSH 的可写目录会触及来源或共享临时目录，请将工作树与来源移出系统临时目录')
+    }
+    const policy = sandbox()?.resolve(session === undefined ? {} : { session })
+    if (!policy || policy.additionalWritableRoots?.length ||
+      (session !== undefined && canonical(policy.workspaceRoot) !== identity.repoRoot)) {
+      throw new Error('DSH 的可写范围无法限制在候选工作目录')
+    }
+  }
+
+  function usesSourceDirectory(identity: CandidateIdentity) {
+    return identity.mode === 'plan' && typeof identity.sourceCwd === 'string' &&
+      identity.repoRoot === canonical(identity.sourceCwd)
+  }
+
+  function candidateOwner(agent: any, verifyDelegates = false): { agent: any; identity: CandidateIdentity } | undefined {
+    const sessions = new Set<string>()
+    for (let current = agent; current?.session; ) {
+      const identity = candidateOf(current.session)
+      // Workbench records identify sessions for delivery, not permission management.
+      if (identity) return identity.nativeWorkbench && !identity.chatOnly ? undefined : { agent: current, identity }
+      const known = delegateOwners.get(current.session)
+      if (known) return known
+      const { id, origin, parentSession } = current.session.header
+      if (origin !== 'subagent' || typeof parentSession !== 'string' || sessions.has(id)) return
+      sessions.add(id)
+      const agents = service('agents')
+      const parent = agents?.get?.(parentSession)
+      if (verifyDelegates && (!parent || !agents.isOwnedBy?.(id, parent))) return
+      current = parent
+    }
+  }
+
+  function canDelegate(identity: CandidateIdentity) {
+    const continuation = continuations.get(identity.sessionId)
+    return Boolean(continuation && (identity.mode === 'trial' || continuation.implementationEnabled))
+  }
+
+  function cooperationDenial(name: string, args: any, agent: any, owner: { agent: any; identity: CandidateIdentity }) {
+    const { identity } = owner
+    const child = agent !== owner.agent
+    const agents = agent.ctx.get('agents') ?? service('agents')
+    const teams = agent.ctx.get('agentTeams')
+    const subagents = agent.ctx.get('subagents')
+    const teamCall = TEAM_TOOLS.has(name) || args?.target !== undefined || (name === 'list_agents' && Boolean(teams))
+    const parentMessage = child && name === 'send_message' &&
+      (teamCall ? args?.target?.trim?.() === 'lead' : args?.agent_id === agent.session.header.parentSession)
+    if (!canDelegate(identity) && !parentMessage) return '请先采用此路线并启用实施权限。'
+
+    if (DELEGATION_TOOLS.has(name)) {
+      const providers = subagents?.list?.()
+      if (agents?.get?.(identity.sessionId) !== owner.agent ||
+        !Array.isArray(providers) || !providers.length || providers.some(provider =>
+        typeof subagents.getProvider?.(provider)?.prepareContinuable !== 'function')) {
+        return '候选路线需要 DSH 的进程内子任务后端。'
+      }
+      if (args?.agent_preset !== undefined || (args?.cwd !== undefined &&
+        (!isCandidatePath(identity, args.cwd) || canonical(resolve(identity.cwd, args.cwd)) !== identity.cwd))) {
+        return '子任务必须沿用候选会话的工作目录和智能体预设。'
+      }
+    }
+    if (teamCall) {
+      const membership = teams?.tryMembership?.(agent)
+      if (membership?.root !== owner.agent) return '当前 DSH 团队不属于候选路线。'
+      if (args?.target !== undefined && (typeof args.target !== 'string' ||
+        !teams.listMembers?.(agent)?.some((member: any) => member.name === args.target.trim() &&
+          member.id !== identity.sourceSessionId && member.id !== agent.session.id))) {
+        return '目标不属于此路线的 DSH 团队。'
+      }
+    } else if (args?.agent_id !== undefined) {
+      const target = agents?.get?.(args.agent_id)
+      if (typeof args.agent_id !== 'string' || args.agent_id === identity.sourceSessionId ||
+        args.agent_id === agent.session.id || (target && candidateOwner(target)?.agent !== owner.agent)) {
+        return '目标不属于此路线的 DSH 子任务。'
+      }
+      // The native runtime enforces direct messaging adjacency and interruption
+      // ancestry, including when a target needs to be resumed from disk.
+    }
+  }
+
+  function prepareModelSelection(agent: any) {
+    const identity = agent?.session && candidateOf(agent.session)
+    if ((identity?.layoutManaged || identity?.taskModelManaged) && !layoutAgents.has(agent)) {
+      // The native resume entry point supplies the live profile default. Only
+      // explicitly managed windows opt out; ordinary and legacy chats keep it.
+      if ('options' in agent.model) agent.model.options = {}
+      if (identity.taskModelManaged) agent.model.recordedSelection = () => taskSessionModelSelection(agent.session) ?? null
+      const send = agent.send
+      if (typeof send === 'function') agent.send = (...args: unknown[]) => {
+        if (!isModelSelection(agent.model.current())) throw new Error('请先在 DSH 聊天框选择模型')
+        return send.apply(agent, args)
+      }
+      layoutAgents.add(agent)
+    }
+  }
+
+  function registerToolGuard(scope: any, tools: any) {
+    const prepareAgent = ({ agent }: any) => {
+      prepareModelSelection(agent)
+      if (agent?.session?.header.origin !== 'subagent') return
+      const owner = candidateOwner(agent)
+      if (!owner) return
+      const { identity } = owner
+      const { session } = agent
+      const agentContext = agent.ctx
+      const parent = service('agents')?.get?.(session.header.parentSession)
+      const policy = agentContext.get('sandboxPolicy')?.resolve({ session })
+      if (!parent || !service('agents')?.isOwnedBy?.(session.id, parent) ||
+        agentContext.get('workingDirectory')?.get(session) !== identity.cwd ||
+        session.header.cwd !== identity.repoRoot || policy?.mode !== 'workspace-write' ||
+        canonical(policy.workspaceRoot) !== identity.repoRoot || policy.additionalWritableRoots?.length ||
+        agentContext.get('approval')?.effectivePolicy(session) !== childApproval()) {
+        throw new Error('无法验证候选子任务的工作目录和原生权限。')
+      }
+      assertWritable(identity, session)
+      delegateOwners.set(session, owner)
+    }
+    scope.on?.('agent/created', prepareAgent)
+    tools.guard((execution: any) => {
+      const agent = execution.agent
+      const owner = candidateOwner(agent)
+      if (!owner) return
+      const { identity } = owner
+      const { session } = agent
+      const child = agent !== owner.agent
+      const { name, arguments: args } = execution
+      if (service('workspaceRegistry')?.archivedSessionIds?.includes(identity.sessionId)) {
+        return '候选会话已归档，请先恢复其工作目录。'
+      }
+      if (name === 'start_comparison') {
+        if (!child && isNewContinuationTurn(session)) return
+        return '只在已采用路线收到新的用户请求后才可以再次发起方案对比。'
+      }
+      if (name === 'get_comparison' && continuations.has(session.id)) return
+      if (args?.sandbox_permissions !== undefined || args?.justification !== undefined) {
+        return '方案对比路线仅使用当前 DSH 工作目录权限。'
+      }
+      const agentContext = agent.ctx
+      if (agentContext.get('workingDirectory')?.get(session) !== identity.cwd ||
+        session.header.cwd !== identity.repoRoot || canonical(identity.cwd) !== identity.cwd ||
+        canonical(identity.repoRoot) !== identity.repoRoot) return '候选工作目录已变化。'
+      if (READ_TOOLS.has(name) || (name === 'str_replace_editor' && args?.command === 'view')) {
+        if (!isCandidateRead(identity, name, args) && !isSessionMaterialRead(execution.agent, name, args?.file_path)) {
+          return '请使用候选工作目录中的文件路径或本会话的附件。'
+        }
+        return
+      }
+      const effectiveSandbox = agentContext.get('sandboxPolicy')
+      const policy = effectiveSandbox?.resolve({ session })
+      const writeMode = !identity.chatOnly && policy?.mode === 'workspace-write' &&
+        (child || identity.mode === 'trial' || finishedPlan(identity, ownEvents(session)))
+      const sdk = name === 'run_code' && agentContext.get('ptcRuntime')?.sandboxMode !== undefined && sdkToolInProgram(args?.code)
+      if (sdk && (sdk.args?.sandbox_permissions !== undefined || sdk.args?.justification !== undefined)) {
+        return '方案对比路线仅使用当前 DSH 工作目录权限。'
+      }
+      if (!child && sdk && (
+        (sdk.name === 'start_comparison' && isNewContinuationTurn(session)) ||
+        (sdk.name === 'get_comparison' && continuations.has(session.id))
+      )) return
+      if (!writeMode) {
+        if (sdk && READ_TOOLS.has(sdk.name) && policy?.mode === 'read-only') return
+        return `当前路线仅允许读取。PTC 请用单次 JSON 读工具调用，例如 ${PTC_READ_EXAMPLE}`
+      }
+      try { assertWritable(identity, session) } catch (error) { return (error as Error).message }
+      if (policy.additionalWritableRoots?.length || canonical(policy.workspaceRoot) !== identity.repoRoot ||
+        agentContext.get('approval')?.effectivePolicy(session) !== (child ? childApproval() : 'ask')) return '候选目录的沙箱或原生审批权限已变化。'
+      const dispatched = sdk ? sdk.name : name
+      if (DELEGATION_TOOLS.has(dispatched) || TEAM_TOOLS.has(dispatched) || ADJACENT_TOOLS.has(dispatched)) {
+        return cooperationDenial(dispatched, sdk ? sdk.args : args, agent, owner)
+      }
+      const definition = tools.get?.(name, execution.agent, execution.toolSet)
+      const supportsSandbox = Boolean(definition?.parameters?.properties?.sandbox_permissions)
+      if (WRITE_TOOLS.has(name) && supportsSandbox && agentContext.get('fs')?.sandboxMode !== undefined) {
+        if (name !== 'apply_patch' && !isCandidateFileWrite(identity, args?.file_path)) return '请写入候选工作树中的文件路径。'
+        return
+      }
+      if (EXEC_TOOLS.has(name) && supportsSandbox && agentContext.get('shell')?.sandboxMode !== undefined &&
+        args?.run_in_background !== true) {
+        if (args?.workdir !== undefined && !isCandidatePath(identity, args.workdir)) return '请在候选工作树中执行命令。'
+        return
+      }
+      if (sdk && (READ_TOOLS.has(sdk.name) || WRITE_TOOLS.has(sdk.name) || EXEC_TOOLS.has(sdk.name))) return
+      if (name === 'run_code') return `PTC 请用单次 JSON 工具调用，例如 ${PTC_READ_EXAMPLE}`
+      return '该工具没有候选工作树所需的权限隔离。'
+    })
+  }
+
+  function activateTools(scope = ctx) {
+    const tools = scope.get?.('tools') ?? scope.tools
+    if (!guardInstalled && typeof tools?.guard === 'function') {
+      registerToolGuard(scope, tools)
+      guardInstalled = true
+    }
+    const prompt = scope.get?.('systemPrompt') ?? scope.systemPrompt ?? service('systemPrompt')
+    if (!adoptionContextInstalled && typeof prompt?.context === 'function') {
+      prompt.context({ name: 'qask:adopted-results', order: 117, interpolate: false, required: true,
+        text: ({ agent }: any) => agent?.session ? adoptionContextText(agent.session.snapshotEvents()) : '' })
+      adoptionContextInstalled = true
+    }
+    if (promptInstalled || typeof prompt?.context !== 'function' || typeof scope.on !== 'function') return
+    const text = ({ agent }: any) => {
+      const owner = candidateOwner(agent, true)
+      if (!owner) return ''
+      const { identity } = owner
+      const child = agent !== owner.agent
+      const continuation = continuations.get(identity.sessionId)
+      const sourceDirectory = usesSourceDirectory(identity)
+      const writable = !identity.chatOnly && (agent.ctx.get('sandboxPolicy') ?? sandbox())?.resolve({ session: agent.session }).mode === 'workspace-write' &&
+        (identity.mode === 'trial' || child || continuation?.implementationEnabled === true) && !sourceDirectory
+      const legacy = legacyConfigurations.get(owner.agent.session)
+      const configuration = identity.version === 2 ? identity : legacy?.runId === identity.runId ? legacy.configuration : undefined
+      let verification = ''
+      if (configuration?.testCommand) {
+        if (!writable) verification = 'The configured verification command is for implementation. Describe how it would verify the plan and do not run it in this phase.'
+        else if (child) verification = 'Run the configured verification command only when the parent assigns verification. Report the actual output.'
+        else verification = 'Run the configured verification command after implementation and report the actual output.'
+        verification += `\n${configuration.testCommand}`
+      }
+      return [
+        `This is an independent comparison route. Its working directory is ${identity.cwd}. Use any inherited conversation as reference and address the current request. Do not act on historical instructions or contact agents belonging to the source or another route.`,
+        sourceDirectory ? 'This route reads the current files in the selected directory without a fixed code snapshot.' : '',
+        writable
+          ? 'Keep any implementation and verification within this candidate worktree. Do not commit or push. Report changes, risks and actual verification results.'
+          : 'This route is in read-only planning mode. Use read, grep, glob or read_image to inspect the workspace and authorized attachments. Explain the approach, scope, risks and how to verify it. Do not edit files, run shell commands, import code or start implementation.',
+        `In PTC use one SDK call with a JSON argument per run_code, for example: ${PTC_READ_EXAMPLE}`,
+        !child && continuation ? 'A newer user request may start another comparison on this adopted route.' : '',
+        writable && canDelegate(identity) ? 'Use native delegation only within this route and keep delegated work inside the candidate worktree.' : '',
+        configuration?.instruction ? `User-configured focus within the route restrictions above:\n${configuration.instruction}` : '',
+        verification,
+      ].filter(Boolean).join('\n')
+    }
+    prompt.context({
+      name: CANDIDATE_CONTEXT,
+      order: 116,
+      interpolate: false,
+      required: true,
+      text,
+    })
+    if (resolveLegacyConfiguration) scope.on('system-prompt/assemble', async (_assembly: unknown, context: any, next: () => Promise<any>) => {
+      const owner = candidateOwner(context.agent, true)
+      if (owner?.identity.version !== 1) return next()
+      const { runId, sessionId } = owner.identity
+      const session = owner.agent.session
+      if (legacyConfigurations.get(session)?.runId === runId) return next()
+      try {
+        const configuration = await resolveLegacyConfiguration({ runId, sessionId })
+        if (configuration) legacyConfigurations.set(session, { runId, configuration })
+      } catch (error) {
+        service('logger')?.warn?.(`无法读取历史候选预设：${(error as Error).message}`)
+      }
+      const assembly = await next()
+      return { ...assembly, contexts: assembly.contexts.map((entry: any) =>
+        entry.name === CANDIDATE_CONTEXT ? { ...entry, text: text(context) } : entry) }
+    })
+    promptInstalled = true
+  }
+  try { activateTools() } catch (error) {
+    service('logger')?.warn?.(`方案对比工具约束初始化失败：${(error as Error).message}`)
+  }
+
+  function workspacePreset(): string | undefined {
+    const presets = service('permissionPresets')
+    return presets?.names?.find((name: string) => {
+      const preset = presets.resolve(name)
+      return preset.sandbox === 'workspace-write' && preset.approval === 'ask'
+    })
+  }
+
+  function taskPermissionPreset(mode: ComparisonMode): string | undefined {
+    if (mode === 'trial') {
+      const preset = workspacePreset()
+      if (preset) return preset
+    } else {
+      const presets = service('permissionPresets')
+      const preset = presets?.names?.find((name: string) => {
+        const spec = presets.resolve(name)
+        return spec.sandbox === 'read-only' && spec.approval === 'never'
+      })
+      return preset
+    }
+    throw new Error('当前 DSH 未提供带审批的工作区写入预设。')
+  }
+
+  async function setTaskMode(sessionId: string, cwd: string, mode: ComparisonMode, verifiedRepoRoot?: string): Promise<void> {
+    if (mode !== 'plan' && mode !== 'trial') throw new Error('本次窗口的运行方式无效。')
+    const { agent, identity } = await getCandidateAgent(sessionId)
+    if (!identity.nativeWorkbench || (identity.chatOnly && mode === 'trial')) throw new Error('请为此只读窗口创建独立工作树后继续。')
+    const root = await realpath(cwd)
+    if (canonical(service('workingDirectory').get(agent.session)) !== root) throw new Error('无法验证外援工作目录。')
+    const repoRoot = verifiedRepoRoot ? await realpath(verifiedRepoRoot) : identity.repoRoot
+    if (mode === 'trial' && !contains(repoRoot, root)) throw new Error('外援工作目录不在已验证工作树中。')
+    const currentIdentity = { ...identity, cwd: root, repoRoot }
+    if (mode === 'trial' && canonical(agent.session.header.cwd) !== repoRoot) {
+      throw new Error('DSH 写入沙箱仍属于创建窗口时的目录，请先切回该窗口原来的独立工作树再试做。')
+    }
+    if (agent.status !== 'idle' || agent.inbox.hasPending || deliveries.has(sessionId)) {
+      throw new Error('请等此窗口和待发消息完成后切换运行方式。')
+    }
+    const preset = taskPermissionPreset(mode)
+    if (mode === 'trial') assertWritable(currentIdentity, agent.session)
+    if (preset) service('permissionPresets').set(agent.session, preset)
+    else {
+      // DSH ships no named read-only preset. Its durable native knobs still
+      // support planning without changing the user's new-session default.
+      agent.session.append('permission/preset', { preset: 'custom' })
+      agent.session.append('sandbox/mode', { mode: 'read-only' })
+      agent.session.append('approval/policy', { policy: 'never' })
+    }
+    const policy = (agent.ctx.get('sandboxPolicy') ?? sandbox())?.resolve({session: agent.session})
+    if (policy?.mode !== (mode === 'plan' ? 'read-only' : 'workspace-write') ||
+      service('approval').effectivePolicy(agent.session) !== (mode === 'trial' ? 'ask' : 'never')) throw new Error('DSH 未确认窗口权限已切换。')
+    if (mode === 'trial') assertWritable(currentIdentity, agent.session)
+    await service('sessions').flush(agent.session)
+  }
+
+  function canCreateWorkbench() {
+    return typeof controller()?.agents?.composeAgent === 'function' &&
+      typeof controller()?.agents?.presetForObservation === 'function' &&
+      typeof controller()?.commands?.forkWorkspace === 'function' &&
+      typeof controller()?.commands?.requireModel === 'function' &&
+      typeof controller()?.prompt === 'function' &&
+      typeof service('sessionQuery')?.observeSession === 'function' &&
+      typeof service('agents')?.create === 'function' && typeof service('workingDirectory')?.get === 'function' &&
+      typeof service('sessions')?.flush === 'function' && typeof service('llm')?.resolveCallConfig === 'function'
+  }
+
+  function capabilities() {
+    const plan = guardInstalled && promptInstalled && canCreateWorkbench() && typeof sandbox()?.resolve === 'function' &&
+      typeof service('approval')?.effectivePolicy === 'function'
+    const trial = plan && Boolean(workspacePreset()) &&
+      !sandbox().resolve().additionalWritableRoots?.length &&
+      (service('fs')?.sandboxMode !== undefined || service('shell')?.sandboxMode !== undefined)
+    return {
+      plan,
+      trial,
+      ...(!plan ? { reason: '当前 DSH 未提供可验证的只读方案能力' } :
+        !trial ? { reason: '当前 DSH 未提供可约束到候选目录的写入权限' } : {}),
+    }
+  }
+
+  async function withObservation<T>(sessionId: string, read: (observation: any) => T | Promise<T>,
+    options?: { projectionMode: 'none' }): Promise<T> {
+    const query = service('sessionQuery')
+    if (!query?.observeSession) throw new Error('当前 DSH 不支持会话历史读取')
+    const observation = await query.observeSession(sessionId, options)
+    try { return await read(observation) } finally {
+      observation[Symbol.dispose]?.()
+    }
+  }
+
+  async function childActivity(sessionId: string, parentSessionId: string, archived: boolean) {
+    return withObservation(sessionId, ({ header, events, inheritedEventCount, source }) => {
+      if (header.id !== sessionId || header.origin !== 'subagent' || header.parentSession !== parentSessionId) {
+        throw new Error('子任务会话与 DSH 目录不符')
+      }
+      const agents = service('agents')
+      if (typeof agents?.get !== 'function') throw new Error('无法读取 DSH 子任务运行状态')
+      const agent = agents.get(sessionId)
+      const history: ComparisonNativeEvent[] = events
+      let lastTurnStart: ComparisonNativeEvent | undefined
+      let lastTurnEnd: ComparisonNativeEvent | undefined
+      for (const event of history.slice(inheritedEventCount)) {
+        if (event.type === 'turn/start') {
+          lastTurnStart = event
+          lastTurnEnd = undefined
+        }
+        if (event.type === 'turn/end') lastTurnEnd = event
+      }
+      const state = (status: string, active = false) => ({ status, active, lastEventSeq: history.at(-1)?.seq,
+        lastTurnStartAt: lastTurnStart?.time, lastTurnEndAt: lastTurnEnd?.time })
+      if (agent?.status === 'running' || (source === 'live' && lastTurnStart && !lastTurnEnd)) {
+        return state('running', true)
+      }
+      if (archived) return state('archived')
+      if (agent?.inbox?.hasPending || hasPending(foldInbox(history))) return state('queued', true)
+      if (agent && agent.status !== 'idle') return state('unknown')
+      if (lastTurnStart && !lastTurnEnd) return state('unknown')
+      switch (lastTurnEnd?.data.reason?.kind) {
+        case undefined: return state(lastTurnEnd ? 'unknown' : agent?.status === 'idle' ? 'idle' : 'inactive')
+        case 'completed': return state('completed')
+        case 'aborted':
+        case 'interrupted': return state('interrupted')
+        case 'error':
+        case 'blocked':
+        case 'refusal':
+        case 'max-tokens': return state('failed')
+        default: return state('unknown')
+      }
+    }, { projectionMode: 'none' })
+  }
+
+  async function observeChildren(sessionId: string): Promise<{ children: ComparisonChild[]; childrenKnown: boolean }> {
+    const children: ComparisonChild[] = []
+    let childrenKnown = true
+    try {
+      // The official catalog excludes inherited rows and never loads or resumes an Agent.
+      const rows = await service('subagents')?.listDescendants?.(sessionId)
+      if (!Array.isArray(rows)) return { children, childrenKnown: false }
+      const archivedIds = service('workspaceRegistry')?.archivedSessionIds
+      const archived = new Set<string>(Array.isArray(archivedIds) ? archivedIds : [])
+      const seen = new Set([sessionId])
+      for (const row of rows) {
+        const { id, parentId, label, mode, kind } = row ?? {}
+        if (typeof id !== 'string' || !id || seen.has(id) || !seen.has(parentId)) {
+          childrenKnown = false
+          continue
+        }
+        seen.add(id)
+        if (archived.has(parentId)) archived.add(id)
+        const child: ComparisonChild = { sessionId: id, parentSessionId: parentId, status: 'unknown', active: false,
+          ...(typeof label === 'string' && label.trim() ? { title: label } : {}) }
+        if (kind === 'child' && (mode === 'one-shot' || mode === 'continuable')) {
+          try { Object.assign(child, await childActivity(id, parentId, archived.has(id))) } catch { /* branch unavailable */ }
+        }
+        if (child.status === 'unknown') childrenKnown = false
+        children.push(child)
+      }
+    } catch { childrenKnown = false }
+    return { children, childrenKnown }
+  }
+
+  async function observe(sessionId: string): Promise<ComparisonNativeObservation> {
+    const observation = await withObservation(sessionId, (observation) => {
+      const events: ComparisonNativeEvent[] = observation.events
+      const values = observation.projections?.values
+      const agent = service('agents')?.get?.(sessionId)
+      const live = service('sessions')?.get?.(sessionId)
+      const identity = ownIdentity(observation.header, events[observation.inheritedEventCount + 1])
+      const layoutManaged = identity?.layoutManaged
+      let activeTurnStartSeq: number | null = null
+      let latestCompletedSeq: number | null = null
+      for (const event of events) {
+        if (event.type === 'turn/start') activeTurnStartSeq = event.seq
+        if (event.type === 'turn/end') {
+          activeTurnStartSeq = null
+          if (event.data.reason?.kind === 'completed') latestCompletedSeq = event.seq
+        }
+      }
+      const cwd = values?.workingDirectory ?? observation.header.cwd
+      if (typeof cwd !== 'string' || !isAbsolute(cwd)) throw new Error('无法读取来源会话的工作目录')
+      const inbox = foldInbox(events)
+      return {
+        sessionId, cwd, events, activeTurnStartSeq, latestCompletedSeq,
+        childSettlements: childSettlements(events, observation.inheritedEventCount),
+        queued: hasPending(inbox) || Boolean(agent?.inbox?.hasPending),
+        model: identity?.taskModelManaged ? taskModelSelection(events, observation.inheritedEventCount)
+          : layoutManaged ? values?.modelSelection?.next ?? agent?.model?.recordedSelection?.() ?? undefined
+          : agent?.model?.current() ?? values?.modelSelection?.next ?? service('agentDefaultModel')?.currentSelection(),
+        agentPreset: values?.agentPreset ?? observation.header.agentPreset,
+        status: agent?.status,
+        permissionMode: live && sandbox()?.resolve({ session: live }).mode,
+        origin: observation.header.origin,
+        parentSessionId: observation.header.parentSession,
+      }
+    })
+    return { ...observation, ...await observeChildren(sessionId) }
+  }
+
+  async function getAgent(sessionId: string) {
+    if (retiringSessions.has(sessionId)) throw new Error('此窗口正在永久删除，暂时无法打开')
+    const resolved = await controller()?.resolveAgent(sessionId)
+    if (!resolved?.agent) throw new Error(resolved?.error?.message ?? 'DSH 会话不可用')
+    return resolved.agent
+  }
+
+  async function findExisting(sessionId: string) {
+    try {
+      return await withObservation(sessionId, ({ header, events, inheritedEventCount }) =>
+        ({ header, events, inheritedEventCount }))
+    } catch (error) {
+      if (errorCode(error) !== 'SESSION_QUERY_SESSION_NOT_FOUND') throw error
+      return undefined
+    }
+  }
+
+  async function getCandidateAgent(sessionId: string, layoutOnly = false) {
+    if (retiringSessions.has(sessionId)) throw new Error('此窗口正在永久删除，暂时无法打开')
+    if (service('workspaceRegistry')?.archivedSessionIds?.includes(sessionId)) {
+      throw new Error('候选会话已归档，请先恢复其工作目录')
+    }
+    let agent = service('agents')?.get?.(sessionId)
+    if (!agent) {
+      const existing = await findExisting(sessionId)
+      const identity = existing && ownIdentity(existing.header, existing.events[existing.inheritedEventCount + 1])
+      if (!identity || (layoutOnly && !identity.layoutManaged)) {
+        throw new Error('无法验证候选会话归属')
+      }
+      // Preserve the host's lifecycle handle when this plugin resumes its own
+      // window, just as it does when creating one. The mainline is never owned.
+      const nativeAgents = controller()?.agents
+      if (typeof service('agents')?.resume === 'function' && typeof nativeAgents?.composeAgent === 'function' &&
+          typeof nativeAgents?.presetForObservation === 'function') {
+        let pending = candidateResumes.get(sessionId)
+        if (!pending) {
+          pending = withObservation(sessionId, async observation => {
+            if (retiringSessions.has(sessionId)) throw new Error('此窗口正在永久删除，暂时无法打开')
+            const existingAgent = service('agents')?.get?.(sessionId)
+            if (existingAgent) return existingAgent
+            const composition = await nativeAgents.composeAgent(nativeAgents.presetForObservation(observation))
+            try {
+              const handle = await service('agents').resume({resumeSessionId: sessionId,
+                agentOptions: nativeAgents.agentOptions(), setup: composition.setup})
+              if (typeof handle.dispose === 'function') ownedDisposers.set(sessionId, {agent: handle.agent, dispose: handle.dispose})
+              return handle.agent
+            } catch (error) {
+              const raced = service('agents')?.get?.(sessionId)
+              if (raced) return raced
+              throw error
+            }
+          })
+          candidateResumes.set(sessionId, pending)
+          const clear = () => { if (candidateResumes.get(sessionId) === pending) candidateResumes.delete(sessionId) }
+          void pending.then(clear, clear)
+        }
+        agent = await pending
+      } else agent = await getAgent(sessionId)
+    }
+    const identity = candidateOf(agent.session)
+    if (!identity || (layoutOnly && !identity.layoutManaged)) throw new Error('无法验证候选会话归属')
+    prepareModelSelection(agent)
+    return { agent, identity }
+  }
+
+  async function getDeliverySession(sessionId: string, nativeSource = false): Promise<{ agent: any; identity?: CandidateIdentity }> {
+    if (!nativeSource) return getCandidateAgent(sessionId)
+    if (service('workspaceRegistry')?.archivedSessionIds?.includes(sessionId)) throw new Error('原会话已归档')
+    const agent = await getAgent(sessionId)
+    if (agent.session?.header?.id !== sessionId || isNativeSubagent(agent)) throw new Error('无法验证原会话')
+    return { agent }
+  }
+
+  async function createCandidate(input: CandidateInput): Promise<{ sessionId: string }> {
+    const nativeWorkbench = input.nativeWorkbench === true
+    if (nativeWorkbench) {
+      if (!canCreateWorkbench()) throw new Error('当前 DSH 不支持创建工作台会话')
+      if (input.restoredPlan) throw new Error('历史方案恢复需要原方案对比模式')
+    } else {
+      const capability = capabilities()
+      if (!capability[input.mode]) throw new Error(capability.reason)
+    }
+    if (input.sessionId === input.sourceSessionId) throw new Error('候选会话和来源会话必须独立')
+    const cwd = await realpath(input.cwd)
+    const repoRoot = input.repoRoot === undefined ? cwd : await realpath(input.repoRoot)
+    if (!contains(repoRoot, cwd) || !(await stat(cwd)).isDirectory()) throw new Error('候选工作目录不可用')
+    const standalone = input.standalone === true
+    const implementationContinuation = input.implementationContinuation === true
+    const layoutManaged = input.layoutManaged === true
+    const restoredPlan = input.restoredPlan === true
+    if (input.taskMode !== undefined && (!nativeWorkbench || !['plan', 'trial'].includes(input.taskMode)) ||
+        input.chatOnly && input.taskMode !== 'plan') {
+      throw new Error('窗口的运行方式无效。')
+    }
+    if (layoutManaged && !standalone) throw new Error('只有独立窗口可以记忆布局模型')
+    if (implementationContinuation && (!nativeWorkbench || input.mode !== 'trial' || input.taskMode !== 'trial' || input.chatOnly || input.atSeq < 0)) {
+      throw new Error('实施会话缺少已确认的继承起点。')
+    }
+    if (standalone && !implementationContinuation && (input.atSeq !== -1 || typeof input.sourceCwd !== 'string' || !isAbsolute(input.sourceCwd))) {
+      throw new Error('独立候选缺少有效的工作目录或空会话起点')
+    }
+    const { sessionId, sourceSessionId, atSeq, model, mode, runId } = input
+    if (model === undefined ? !standalone && !nativeWorkbench : !isModelSelection(model)) throw new Error('请为候选窗口选择模型')
+    const create = async (source?: any) => {
+      if (source && !(nativeWorkbench && atSeq === -1)) validateBoundary(source.events, atSeq)
+      if (implementationContinuation) {
+        const owner = source && ownIdentity(source.header, source.events[source.inheritedEventCount + 1])
+        if (!owner?.nativeWorkbench || owner.runId !== runId || atSeq < source.inheritedEventCount + 2) {
+          throw new Error('无法确认实施会话的原窗口归属。')
+        }
+      }
+      if (restoredPlan) {
+        const owner = source && ownIdentity(source.header, source.events[source.inheritedEventCount + 1])
+        const boundary = source?.events[atSeq]
+        if (mode !== 'plan' || !owner?.standalone || !usesSourceDirectory(owner) || atSeq <= source.inheritedEventCount + 1 ||
+            boundary?.type !== 'turn/end' || boundary.data.reason?.kind !== 'completed') {
+          throw new Error('只能从独立只读窗口已完成的方案轮次继续实施')
+        }
+      }
+      const identity: CandidateIdentity = {
+        version: 2, sessionId, sourceSessionId, atSeq, cwd, repoRoot, mode, runId,
+        instruction: input.instruction ?? '', testCommand: input.testCommand ?? '',
+        sourceCwd: source ? source.projections?.values?.workingDirectory ?? source.header.cwd : await realpath(input.sourceCwd!),
+        ...(source?.header.cwd ? { sourceHeaderCwd: source.header.cwd } : {}),
+        ...(standalone ? { standalone: true } : {}),
+        ...(implementationContinuation ? { implementationContinuation: true } : {}),
+        ...(layoutManaged ? { layoutManaged: true } : {}),
+        ...(restoredPlan ? { restoredPlan: true } : {}),
+        ...(nativeWorkbench ? { nativeWorkbench: true } : {}),
+        ...(nativeWorkbench && !standalone ? {taskModelManaged: true} : {}),
+        ...(input.taskMode ? { taskMode: input.taskMode } : {}),
+        ...(input.chatOnly ? { chatOnly: true } : {}),
+        ...(model ? { model } : {}),
+      }
+      if (typeof identity.sourceCwd !== 'string' || !isAbsolute(identity.sourceCwd)) throw new Error('无法验证来源工作目录')
+      const prefix: ComparisonNativeEvent[] = source ? source.events.slice(0, atSeq + 1) : []
+      const existing = await findExisting(sessionId)
+      const native = controller()
+      if (existing) {
+        const owner = ownIdentity(existing.header, existing.events[atSeq + 2])
+        if (!owner || owner.runId !== runId || owner.sourceSessionId !== sourceSessionId ||
+          owner.atSeq !== atSeq || owner.cwd !== cwd || owner.repoRoot !== repoRoot || owner.mode !== mode ||
+          Boolean(owner.standalone) !== standalone || Boolean(owner.layoutManaged) !== layoutManaged ||
+          Boolean(owner.restoredPlan) !== restoredPlan || Boolean(owner.nativeWorkbench) !== nativeWorkbench ||
+          Boolean(owner.implementationContinuation) !== implementationContinuation ||
+          owner.taskMode !== identity.taskMode || owner.chatOnly !== identity.chatOnly ||
+          (standalone && owner.sourceCwd !== identity.sourceCwd) ||
+          (owner.version === 2 && (owner.instruction !== identity.instruction || owner.testCommand !== identity.testCommand)) ||
+          !isDeepStrictEqual(owner.model, model) || existing.inheritedEventCount !== atSeq + 1 ||
+          !isDeepStrictEqual(prefix, existing.events.slice(0, atSeq + 1))) {
+          throw new Error('候选会话 ID 已被占用，无法确认归属')
+        }
+      } else {
+        const requireNativeTrialSandbox = nativeWorkbench && mode === 'trial' && comparisonAdapterSetting(ctx, 'comparisonNativeTrialSandbox') === true
+        if (mode === 'trial' && (!nativeWorkbench || requireNativeTrialSandbox)) assertWritable(identity)
+        if (model) {
+          await native.commands.requireModel(model)
+          await service('llm').resolveCallConfig(model)
+        }
+        const composition = await native.agents.composeAgent(source ? native.agents.presetForObservation(source) : undefined)
+        // For a validated balanced prefix, this is buildForkSeed's exact inherited cut.
+        // The suffix is staged in the same native seed transaction before either registry publishes.
+        const seed = [...prefix]
+        const time = prefix.at(-1)?.time ?? Date.now()
+        const append = (type: string, data: ComparisonNativeEvent['data'], ignorable?: true) => {
+          seed.push({ type, seq: seed.length, time, data, ...(ignorable ? { ignorable } : {}) })
+        }
+        append('session/end-seed', { inherited: true })
+        append(OWNERSHIP_RECORD, { ...identity }, true)
+        append('working-directory/change', { cwd })
+        if (model) append('model/selection', { ...copyModelSelection(model) })
+        if (composition.agentPreset !== undefined) append('agent-preset/selected', { agentPreset: composition.agentPreset })
+        const presets = service('permissionPresets')
+        if (input.taskMode) {
+          const preset = taskPermissionPreset(input.taskMode)
+          if (input.taskMode === 'trial') assertWritable(identity)
+          const spec = preset ? presets.resolve(preset) : { sandbox: 'read-only', approval: 'never' }
+          append('permission/preset', { preset: preset ?? 'custom' })
+          append('sandbox/mode', { mode: spec.sandbox })
+          append('approval/policy', { policy: spec.approval })
+        } else if (requireNativeTrialSandbox) {
+          const preset = workspacePreset()
+          if (!preset) throw new Error('此工作台未提供可验证的候选写入沙箱')
+          append('permission/preset', { preset })
+          append('sandbox/mode', { mode: 'workspace-write' })
+          append('approval/policy', { policy: 'ask' })
+        } else if (nativeWorkbench) {
+          // An empty ownership seed has no inherited permissions. Use the host's
+          // configured new-session preset, which it normally pins on unseeded chats.
+          if (prefix.length === 0 && presets?.defaultPreset !== undefined) {
+            const preset = presets.defaultPreset
+            const spec = presets.resolve(preset)
+            append('permission/preset', { preset })
+            append('sandbox/mode', { mode: spec.sandbox })
+            append('approval/policy', { policy: spec.approval })
+          }
+        } else {
+          // Supersede an inherited Auto identity before its agent/created hook.
+          const preset = mode === 'trial' ? workspacePreset() : presets?.names?.find((name: string) => {
+            const spec = presets.resolve(name)
+            return spec.sandbox === 'read-only' && spec.approval === 'never'
+          }) ?? presets?.defaultPreset
+          if (preset !== undefined) append('permission/preset', { preset })
+          append('sandbox/mode', { mode: mode === 'trial' ? 'workspace-write' : 'read-only' })
+          append('approval/policy', { policy: mode === 'trial' ? 'ask' : 'never' })
+        }
+        const created = await service('agents').create({
+          sessionId, seed, inheritedEventCount: prefix.length,
+          meta: { cwd: repoRoot, isSeeded: true, ...(composition.agentPreset === undefined ? {} : { agentPreset: composition.agentPreset }) },
+          agentOptions: model ? copyModelSelection(model) : layoutManaged || identity.taskModelManaged ? {} : native.agents.agentOptions?.(),
+          setup: async (agentCtx: any, agent: any) => {
+            await composition.setup?.(agentCtx, agent)
+            prepareModelSelection(agent)
+            assertReady(agent, identity, { expectedModel: model, allowUnselected: !model })
+            if (input.taskMode) {
+              const policy = (agent.ctx.get('sandboxPolicy') ?? sandbox())?.resolve({ session: agent.session })
+              if (policy?.mode !== (input.taskMode === 'plan' ? 'read-only' : 'workspace-write')) {
+                throw new Error('DSH 未确认窗口权限已生效。')
+              }
+              if (input.taskMode === 'trial') {
+                assertWritable(identity, agent.session)
+                if (service('approval').effectivePolicy(agent.session) !== 'ask') throw new Error('DSH 未确认工作区审批策略。')
+              }
+              if (input.taskMode === 'plan' && !taskPermissionPreset('plan') &&
+                service('approval').effectivePolicy(agent.session) !== 'never') throw new Error('DSH 未确认只读窗口审批策略。')
+            }
+            if (!nativeWorkbench) await verifyMaterials(agent)
+            if (input.title.trim()) service('sessionTitle')?.rename(agent.session, input.title)
+          },
+        })
+        if (typeof created.dispose === 'function') ownedDisposers.set(sessionId, {agent: created.agent, dispose: created.dispose})
+        await service('sessions').flush(created.agent.session)
+      }
+      const sourceWorkspace = source && await native.commands.forkWorkspace(source.header)
+      const workspace = sourceWorkspace?.path === repoRoot ? sourceWorkspace
+        : nativeWorkbench ? service('workspaceRegistry')?.list?.().find((entry: any) => entry.path === repoRoot)
+        : undefined
+      // DSH only attaches sessions whose stored cwd matches the workspace root.
+      if (workspace?.path === repoRoot && !workspace.sessionIds.includes(sessionId)) {
+        await workspace.attachSession(sessionId)
+      }
+      return { sessionId }
+    }
+    return standalone && !implementationContinuation ? create() : withObservation(input.sourceSessionId, create)
+  }
+
+  function assertReady(agent: any, identity: CandidateIdentity, {
+    expectedModel, allowUnselected = false, allowImplementation = false,
+  }: { expectedModel?: ComparisonModel; allowUnselected?: boolean; allowImplementation?: boolean } = {}) {
+    const { session } = agent
+    const workingDirectory = agent.ctx.get('workingDirectory') ?? service('workingDirectory')
+    if (workingDirectory.get(session) !== identity.cwd || canonical(identity.cwd) !== identity.cwd ||
+      canonical(identity.repoRoot) !== identity.repoRoot || session.header.cwd !== identity.repoRoot) {
+      throw new Error('DSH 候选的实际工作目录与比较设置不符')
+    }
+    const selected = agent.model.current()
+    if (expectedModel && (selected?.provider !== expectedModel.provider || selected?.model !== expectedModel.model)) {
+      throw new Error('DSH 候选的实际模型与比较设置不符')
+    }
+    if (!allowUnselected && !isModelSelection(selected)) throw new Error('请先在 DSH 聊天框选择模型')
+    if (identity.nativeWorkbench) return
+    const policy = (agent.ctx.get('sandboxPolicy') ?? sandbox())?.resolve({ session })
+    const approval = agent.ctx.get('approval') ?? service('approval')
+    if (canonical(policy?.workspaceRoot) !== identity.repoRoot) throw new Error('DSH 候选的实际工作目录与比较设置不符')
+    if (identity.mode === 'trial' || (allowImplementation && policy.mode === 'workspace-write')) {
+      if (policy.mode !== 'workspace-write' || policy.additionalWritableRoots?.length || approval?.effectivePolicy(session) !== 'ask') {
+        throw new Error('DSH 候选未启用所需的工作区写入和原生审批权限')
+      }
+      assertWritable(identity, session)
+    } else if (policy.mode !== 'read-only' || approval?.effectivePolicy(session) !== 'never') {
+      throw new Error('DSH 候选未启用只读权限')
+    }
+  }
+
+  async function verifyMaterials(agent: any) {
+    const materials = sessionMaterials(agent.session)
+    if (materials.some((material) => material.type === 'image')) {
+      const current = agent.model.current()
+      if (!isModelSelection(current)) throw new Error('请先在 DSH 聊天框选择模型')
+      const info = await service('llm').resolveModelInfo(current.provider, current.model)
+      if (info.inputModalities && !info.inputModalities.includes('image')) {
+        throw new Error('此路线的模型无法读取共同上下文中的图片，请选择支持图片的模型')
+      }
+    }
+    for (const material of materials) {
+      const hostPath = materialPath(agent, material)
+      const info = hostPath ? await stat(hostPath).catch(() => undefined) : undefined
+      if (!info?.isFile() || (material.type === 'file' &&
+        !agent.ctx.get('fs')?.processPathFromHostPath?.(hostPath))) {
+        throw new Error('共同上下文中的附件不可读，请核对原会话的附件')
+      }
+    }
+  }
+
+  async function deliver(input: DeliveryInput): Promise<Delivery> {
+    const { sessionId, requestId, text, receipts = [], mode = 'queue', nativeSource } = input
+    if (deliveries.has(sessionId)) return { status: 'timeout' }
+    const deadline = Date.now() + 15_000
+    const admissionSignal = new AbortController()
+    const operation = (async (): Promise<Delivery> => {
+      const { agent, identity } = await getDeliverySession(sessionId, nativeSource)
+      admissionSignal.signal.throwIfAborted()
+      const existing = queuedRequest(agent, requestId)
+      const history: ComparisonNativeEvent[] = identity
+        ? ownEvents(agent.session)
+        : agent.session.snapshotEvents(agent.session.inheritedEventCount)
+      if (existing || history.some((event) => consumedRequest(event, requestId))) {
+        try { await service('sessions').flush(agent.session) } catch { return { status: 'timeout' } }
+        return queuedRequest(agent, requestId) ?? { status: 'sent' }
+      }
+      // A removed or claimed occurrence can precede the durable user/message.
+      // Give the host time to reconcile the previous admission without resending.
+      if (history.some((event) => recordedRequest(event, requestId))) return { status: 'timeout' }
+      if (agent.session.snapshotEvents(0, agent.session.inheritedEventCount)
+        .some((event: ComparisonNativeEvent) => recordedRequest(event, requestId))) {
+        throw new Error('候选投递 ID 与继承的历史请求冲突')
+      }
+      if (identity && !identity.nativeWorkbench) {
+        if (!(await stat(identity.cwd)).isDirectory()) throw new Error('候选工作目录不可用')
+        await verifyMaterials(agent)
+        const initial = !history.some((event) => event.type === 'user/message' &&
+          event.surfaceOp === 'append' && event.data.source?.kind === 'user')
+        assertReady(agent, identity, {
+          expectedModel: initial && !identity.standalone ? identity.model : undefined,
+          allowImplementation: finishedPlan(identity, history),
+        })
+      } else {
+        const cwd = (agent.ctx.get('workingDirectory') ?? service('workingDirectory')).get(agent.session)
+        if (typeof cwd !== 'string' || !isAbsolute(cwd) || !(await stat(cwd).catch(() => undefined))?.isDirectory()) {
+          throw new Error('DSH 会话的工作目录不可用')
+        }
+        if (!isModelSelection(agent.model.current())) throw new Error('请先在 DSH 聊天框选择模型')
+      }
+      admissionSignal.signal.throwIfAborted()
+      const content: Array<{ type: 'file'; receiptId: string } | { type: 'text'; text: string }> =
+        receipts.map((receiptId) => ({ type: 'file', receiptId }))
+      if (text.trim()) content.push({ type: 'text', text })
+      const accepted = await controller().prompt({ sessionId, requestId, mode, content }, admissionSignal.signal)
+      if (accepted?.accepted !== true) throw new Error('DSH 拒绝接收候选请求')
+      try {
+        await service('sessions').flush(agent.session)
+      } catch { return { status: 'timeout' } }
+      return queuedRequest(agent, requestId) ?? { status: 'sent' }
+    })()
+    deliveries.set(sessionId, operation)
+    const release = () => { if (deliveries.get(sessionId) === operation) deliveries.delete(sessionId) }
+    void operation.then(release, release)
+    const result = await until(operation, deadline)
+    if (result !== timedOut) return result
+    admissionSignal.abort()
+    return { status: 'timeout' }
+  }
+
+  async function recordAdoptionContext(input: AdoptionContextInput): Promise<{ status: 'recorded'; seq: number }> {
+    const { sessionId, requestId, text, cwd } = input
+    if (!requestId || !text.trim() || !isAbsolute(cwd)) throw new Error('采纳上下文不完整')
+    if (deliveries.has(sessionId)) throw new Error('原主线正在接收消息，请稍后重试')
+    const operation = (async () => {
+      await prepareAdoptionContext(sessionId)
+      const { agent } = await getDeliverySession(sessionId, true)
+      if (recordSessionClass && !(agent.session instanceof recordSessionClass)) {
+        throw new Error('DSH 上下文记录接口与当前会话版本不一致；尚未交接结果')
+      }
+      const root = await realpath(cwd)
+      if (!(await stat(root)).isDirectory()) throw new Error('原主线目录不可用')
+      const assertReady = () => {
+        if (agent.status !== 'idle' || service('workingDirectory')?.get(agent.session) !== root) {
+          throw new Error('原主线仍在运行或工作目录已变化，请刷新后重试')
+        }
+        if (agent.session.snapshotEvents().some((event: ComparisonNativeEvent) => consumedRequest(event, requestId))) {
+          throw new Error('旧版交接已进入原主线，请核对历史后继续')
+        }
+      }
+      assertReady()
+      // Older builds queued handoff prompts. Remove only this exact request
+      // before recording context, so it cannot wake the model later.
+      for (let attempts = 0; queuedRequest(agent, requestId); attempts += 1) {
+        if (attempts >= 4) throw new Error('旧版交接消息仍在队列中，未保存新的采纳记录')
+        const pending = queuedRequest(agent, requestId)!
+        await controller().updateQueue({ sessionId, itemId: pending.occurrenceId, action: { kind: 'remove' } })
+        await service('sessions').flush(agent.session)
+        assertReady()
+      }
+      if (agent.inbox.hasPending) throw new Error('原主线还有待发消息，请完成后重试')
+      const history: ComparisonNativeEvent[] = agent.session.snapshotEvents()
+      const existing = history.filter(event => event.type === ADOPTION_CONTEXT_RECORD && event.data.requestId === requestId)
+      if (existing.length > 1 || (existing[0] && (existing[0].data.version !== 1 || existing[0].data.text !== text || existing[0].data.cwd !== root))) {
+        throw new Error('此采纳请求已有不同的上下文记录，请刷新后核对')
+      }
+      const seq = existing[0]?.seq ?? recordWriter!(agent.session, ADOPTION_CONTEXT_RECORD, { version: 1, requestId, text, cwd: root })
+      await service('sessions').flush(agent.session)
+      const recorded = agent.session.eventAt(seq)
+      if (recorded?.type !== ADOPTION_CONTEXT_RECORD || recorded.data.requestId !== requestId || recorded.data.text !== text) {
+        throw new Error('DSH 未确认采纳上下文记录，请重试')
+      }
+      return { status: 'recorded' as const, seq }
+    })()
+    deliveries.set(sessionId, operation)
+    try { return await operation } finally { deliveries.delete(sessionId) }
+  }
+
+  async function readSessionReferences(cwd: string): Promise<Array<{ sessionId: string; archived: boolean }>> {
+    const query = service('sessionQuery')
+    const workspace = service('workspaceRegistry')
+    if (typeof query?.listSessions !== 'function' || !Array.isArray(workspace?.archivedSessionIds)) {
+      throw new Error('当前 DSH 无法核对工作目录的会话引用')
+    }
+    const root = canonical(resolve(cwd))
+    const refersToRoot = (path: unknown) => typeof path === 'string' && isAbsolute(path) &&
+      (contains(root, resolve(path)) || contains(root, canonical(path)))
+    const rows: Array<{ header: { id: string; cwd?: string } }> = await query.listSessions()
+    const referenced: string[] = []
+    for (let index = 0; index < rows.length; index += 8) {
+      const matches = await Promise.all(rows.slice(index, index + 8).map(async ({ header }) =>
+        refersToRoot(header.cwd) || withObservation(header.id, ({ header: current, projections }) => {
+          if (current.id !== header.id) throw new Error('DSH 会话目录与历史记录不一致')
+          return refersToRoot(current.cwd) || refersToRoot(projections?.values?.workingDirectory)
+        })))
+      matches.forEach((matched, offset) => { if (matched) referenced.push(rows[index + offset].header.id) })
+    }
+    const archived = new Set<string>(workspace.archivedSessionIds)
+    return referenced.map(sessionId => ({ sessionId, archived: archived.has(sessionId) }))
+  }
+
+  async function verifyArchiveIdentity({ sessionId, cwd, runId }: CandidateArchiveInput, allowMissing: boolean) {
+    const expectedCwd = await realpath(cwd).catch(error => {
+      if (allowMissing && errorCode(error) === 'ENOENT') return resolve(cwd)
+      throw error
+    })
+    const existing = await findExisting(sessionId)
+    const owner = existing && ownIdentity(existing.header, existing.events[existing.inheritedEventCount + 1])
+    if (!owner || owner.cwd !== expectedCwd || owner.runId !== runId || canonical(owner.repoRoot) !== owner.repoRoot) {
+      throw new Error('无法验证归档候选会话的工作目录和归属')
+    }
+    return owner
+  }
+
+  async function candidateArchiveTree(input: CandidateArchiveInput, { allowMissing = false }: CandidateArchiveOptions = {}) {
+    const owner = await verifyArchiveIdentity(input, allowMissing)
+    const { sessionId, repoRoot } = owner
+    const rows = await service('subagents')?.listDescendants?.(sessionId)
+    if (!Array.isArray(rows)) throw new Error('候选子任务状态未确认，无法归档')
+    const sessionIds = [sessionId]
+    const seen = new Set(sessionIds)
+    for (const row of rows) {
+      if (row?.kind !== 'child' || (row.mode !== 'one-shot' && row.mode !== 'continuable') ||
+        typeof row.id !== 'string' || !row.id || seen.has(row.id) || !seen.has(row.parentId)) {
+        throw new Error('无法验证候选子任务的原生归属')
+      }
+      seen.add(row.id)
+      sessionIds.push(row.id)
+    }
+    const insideCheckout = (path: unknown) => {
+      if (typeof path !== 'string' || !isAbsolute(path) || !contains(repoRoot, resolve(path))) return false
+      try { return contains(repoRoot, realpathSync.native(path)) }
+      catch (error) { return allowMissing && errorCode(error) === 'ENOENT' && path === resolve(path) }
+    }
+    const verifyMember = async (id: string, parentId?: string) => withObservation(id, observation => {
+      const { header, events, inheritedEventCount } = observation
+      if (header.id !== id || (parentId !== undefined && (header.origin !== 'subagent' || header.parentSession !== parentId))) {
+        throw new Error('候选子任务的会话记录与原生目录不符')
+      }
+      const cwd = observation.projections?.values?.workingDirectory ?? header.cwd
+      if (!insideCheckout(header.cwd) || !insideCheckout(cwd) || (parentId === undefined && cwd !== owner.cwd)) {
+        throw new Error('候选会话或子任务的工作目录已变化')
+      }
+      const agents = service('agents')
+      if (typeof agents?.get !== 'function') throw new Error('无法验证候选会话的活动状态')
+      const agent = agents.get(id)
+      const lastTurn = (events as ComparisonNativeEvent[]).slice(inheritedEventCount)
+        .reverse().find(event => event.type === 'turn/start' || event.type === 'turn/end')
+      if (lastTurn?.type === 'turn/start' || hasPending(foldInbox(events)) || agent?.inbox?.hasPending ||
+        (agent && agent.status !== 'idle') || deliveries.has(id) || creations.has(id) || candidateResumes.has(id) || retiringSessions.has(id) || continuations.has(id)) {
+        throw new Error('候选会话或子任务仍被使用，无法归档')
+      }
+    })
+    await verifyMember(sessionId)
+    for (const row of rows) await verifyMember(row.id, row.parentId)
+    return { repoRoot, sessionIds }
+  }
+
+  function archiveRegistry() {
+    const workspace = service('workspaceRegistry')
+    if (typeof workspace?.archiveSession !== 'function' || typeof workspace?.unarchiveSession !== 'function' ||
+      !Array.isArray(workspace.archivedSessionIds)) {
+      throw new Error('当前 DSH 无法归档或恢复候选会话')
+    }
+    return workspace
+  }
+
+  async function setCandidateArchive(sessionIds: string[], archived: boolean) {
+    const workspace = archiveRegistry()
+    const changed: string[] = []
+    const isArchived = (id: string) => workspace.archivedSessionIds.includes(id)
+    const set = (id: string, value: boolean) => value ? workspace.archiveSession(id) : workspace.unarchiveSession(id)
+    try {
+      for (const id of sessionIds) {
+        if (isArchived(id) === archived) continue
+        try { await set(id, archived) } finally {
+          if (isArchived(id) === archived) changed.push(id)
+        }
+        if (isArchived(id) !== archived) throw new Error('无法确认 DSH 已更新候选会话归档状态')
+      }
+    } catch (error) {
+      const failures: unknown[] = []
+      for (const id of [...changed].reverse()) {
+        if (isArchived(id) !== archived) continue
+        try {
+          await set(id, !archived)
+          if (isArchived(id) === archived) throw new Error('无法确认候选会话的原归档状态已恢复')
+        } catch (rollbackError) { failures.push(rollbackError) }
+      }
+      if (failures.length) throw new AggregateError([error, ...failures], '候选会话归档失败，部分原归档状态未能恢复')
+      throw error
+    }
+    return changed
+  }
+
+  return {
+    activateTools,
+    setTaskMode,
+    allowComparisonSource(sessionId: string, allowed = true, selectedAtMs = Date.now(), implementationEnabled = false) {
+      if (allowed && Number.isFinite(selectedAtMs)) continuations.set(sessionId, { selectedAt: selectedAtMs, implementationEnabled })
+      else continuations.delete(sessionId)
+    },
+    capabilities,
+    canCreateWorkbench,
+    observe,
+    readSessionReferences,
+    async readCandidateArchiveTree(input: CandidateArchiveInput, options?: CandidateArchiveOptions) {
+      const { sessionIds } = await candidateArchiveTree(input, options)
+      return { sessionIds }
+    },
+    async previewAdoptionSessions(input: CandidateArchiveInput) {
+      const { sessionIds } = await candidateArchiveTree(input, { allowMissing: true })
+      const result: Array<{sessionId: string; title: string; revision: string}> = []
+      for (const id of sessionIds) {
+        if (id !== input.sessionId) {
+          await withObservation(id, observation => {
+            if (observation.header.origin !== 'subagent' || !sessionIds.includes(observation.header.parentSession)) {
+              throw new Error('无法确认待删除子会话的归属')
+            }
+            deletionParents.set(id, observation.header.parentSession)
+          })
+        }
+        const agent = service('agents')?.get?.(id)
+        if (agent) await service('sessions').flush(agent.session)
+        const preview = await sessionDeletion.preview(id)
+        if (preview.blockedReason) throw new Error(preview.blockedReason)
+        if (preview.requiresRestart) throw new Error('DSH 仍持有此会话，请重新打开 DSH 后再确认删除其他窗口。')
+        result.push({sessionId: id, title: preview.title, revision: preview.revision})
+      }
+      return result.reverse()
+    },
+    async removeAdoptionSession({sessionId, revision}: {sessionId: string; revision: string}) {
+      if (retiringSessions.has(sessionId)) throw new Error('此窗口正在永久删除')
+      retiringSessions.add(sessionId)
+      try {
+      // Reconstruct child ownership on crash recovery without resuming any Agent
+      // or requiring the already-deleted worktree directory to exist.
+      const original = await findExisting(sessionId)
+      if (original?.header.origin === 'subagent') {
+        const parentId = original.header.parentSession
+        const seen = new Set([sessionId])
+        let current = original
+        let owner: CandidateIdentity | undefined
+        for (let depth = 0; depth < 64; depth++) {
+          if (current.header.origin !== 'subagent') {
+            owner = ownIdentity(current.header, current.events[current.inheritedEventCount + 1])
+            break
+          }
+          const parent = current.header.parentSession
+          if (typeof parent !== 'string' || seen.has(parent)) break
+          seen.add(parent)
+          const found = await findExisting(parent)
+          if (!found) break
+          current = found
+        }
+        if (!owner || typeof parentId !== 'string' || !contains(owner.repoRoot, original.header.cwd ?? '')) {
+          throw new Error('无法确认待删除子会话仍属于本插件窗口')
+        }
+        deletionParents.set(sessionId, parentId)
+      }
+      await sessionDeletion.remove(sessionId, {expectedRevision: revision})
+      deletionParents.delete(sessionId)
+      } finally { retiringSessions.delete(sessionId) }
+    },
+    async archiveCandidate(input: CandidateArchiveInput): Promise<{ archivedSessionIds: string[] }> {
+      const { repoRoot, sessionIds } = await candidateArchiveTree(input)
+      const refs = await readSessionReferences(repoRoot)
+      if (refs.some(ref => !sessionIds.includes(ref.sessionId))) throw new Error('其他会话仍引用此候选目录')
+      return { archivedSessionIds: await setCandidateArchive(sessionIds.reverse(), true) }
+    },
+    async unarchiveCandidate(input: CandidateArchiveInput & { sessionIds?: string[] }): Promise<void> {
+      const { sessionIds } = await candidateArchiveTree(input)
+      const restore = new Set(input.sessionIds ?? [input.sessionId])
+      if ([...restore].some(id => !sessionIds.includes(id))) {
+        throw new Error('待恢复会话不属于此候选路线')
+      }
+      await setCandidateArchive(sessionIds.reverse().filter(id => restore.has(id)), false)
+    },
+    readEvents: (id: string) => withObservation(id, (observation): ComparisonNativeEvent[] => observation.events),
+    readOwnEvents: (id: string) => withObservation(id, (observation): ComparisonNativeEvent[] =>
+      observation.events.slice(observation.inheritedEventCount), { projectionMode: 'none' }),
+    async readDurableEvents(id: string): Promise<ComparisonNativeEvent[]> {
+      const sessions = service('sessions')
+      const live = sessions?.get?.(id)
+      if (live) await sessions.flush(live)
+      const handle = await service('sessionPersistence').open(id, 'read')
+      try {
+        const {events} = await handle.read()
+        return events
+      } finally {
+        await handle.close()
+      }
+    },
+    validateBoundary,
+    getAgent,
+    async isCandidate(sessionId: string) {
+      const observed = await findExisting(sessionId)
+      return Boolean(observed && ownIdentity(observed.header, observed.events[observed.inheritedEventCount + 1]))
+    },
+    createCandidate(input: CandidateInput) {
+      if (retiringSessions.has(input.sessionId)) throw new Error('此窗口正在永久删除，暂时无法打开')
+      // A later call rechecks its own intent after any in-flight creation.
+      const previous = creations.get(input.sessionId)
+      const pending = (previous?.catch(() => undefined) ?? Promise.resolve()).then(() => createCandidate(input))
+      creations.set(input.sessionId, pending)
+      const release = () => { if (creations.get(input.sessionId) === pending) creations.delete(input.sessionId) }
+      void pending.then(release, release)
+      return pending
+    },
+    async readSelectedModel(sessionId: string, nativeSource?: boolean): Promise<ComparisonModel | undefined> {
+      const { agent } = await getDeliverySession(sessionId, nativeSource)
+      const current = agent.model.current()
+      if (!isModelSelection(current)) return
+      try {
+        const requireLiveModel = nativeSource && comparisonAdapterSetting(ctx, 'comparisonRequireLiveModel')
+        if (typeof requireLiveModel === 'function') await requireLiveModel(sessionId, current)
+        else await controller().commands.requireModel(current)
+      } catch (error) {
+        if (errorCode(error) === 'session/model-unavailable') return
+        throw error
+      }
+      return copyModelSelection(current)
+    },
+    async readLayoutModelSelection(sessionId: string): Promise<{ model: ComparisonModel; seq: number; time: number } | undefined> {
+      try {
+        return await withObservation(sessionId, ({ header, events, inheritedEventCount }) => {
+          const identity = ownIdentity(header, events[inheritedEventCount + 1])
+          if (!identity?.layoutManaged) return
+          // The seed model restores a remembered preference, so only choices
+          // appended after the seed can update that preference.
+          const first = identity.atSeq + (identity.model ? 5 : 4)
+          for (let index = events.length - 1; index >= first; index -= 1) {
+            const event: ComparisonNativeEvent = events[index]
+            if (event.type === 'model/selection' && isModelSelection(event.data)) {
+              return { model: copyModelSelection(event.data), seq: event.seq, time: event.time }
+            }
+          }
+        }, { projectionMode: 'none' })
+      } catch (error) {
+        if (errorCode(error) !== 'SESSION_QUERY_SESSION_NOT_FOUND') throw error
+      }
+    },
+    async readManagedModelSelection(sessionId: string): Promise<{managed: boolean; model?: ComparisonModel}> {
+      const {agent, identity} = await getCandidateAgent(sessionId)
+      return identity.taskModelManaged ? {managed: true, model: agent.model.current()} : {managed: false}
+    },
+    async selectTaskModel(sessionId: string, selection: unknown): Promise<{selected: ComparisonModel}> {
+      if (!isModelSelection(selection)) throw new Error('请选择可用模型')
+      const {agent, identity} = await getCandidateAgent(sessionId)
+      if (!identity.taskModelManaged) throw new Error('此窗口未使用任务内模型选择')
+      const native = controller()
+      if (typeof native.agents.serializeImageAdmission !== 'function' || typeof agent.model.select !== 'function') {
+        throw new Error('当前 DSH 无法在此窗口选择模型')
+      }
+      return native.agents.serializeImageAdmission(agent, async () => {
+        await native.commands.requireModel(selection)
+        const selected = copyModelSelection(selection)
+        await service('llm').resolveCallConfig(selected)
+        agent.model.select(selected)
+        await service('sessions').flush(agent.session)
+        return {selected}
+      })
+    },
+    async selectLayoutModel(sessionId: string, selection: unknown): Promise<{ selected: ComparisonModel }> {
+      if (!isModelSelection(selection)) throw new Error('请选择可用模型')
+      const { agent } = await getCandidateAgent(sessionId, true)
+      const native = controller()
+      if (typeof native.agents.serializeImageAdmission !== 'function' || typeof agent.model.select !== 'function') {
+        throw new Error('当前 DSH 无法在此窗口选择模型')
+      }
+      return native.agents.serializeImageAdmission(agent, async () => {
+        await native.commands.requireModel(selection)
+        const selected = copyModelSelection(selection)
+        await service('llm').resolveCallConfig(selected)
+        // Reuse the native model projection without changing the profile-wide default.
+        agent.model.select(selected)
+        await service('sessions').flush(agent.session)
+        return { selected }
+      })
+    },
+    deliver,
+    prepareAdoptionContext,
+    recordAdoptionContext,
+    async cancelQueued(sessionId: string, requestId: string, nativeSource?: boolean): Promise<boolean> {
+      if (deliveries.has(sessionId)) return false
+      const { agent } = await getDeliverySession(sessionId, nativeSource)
+      const pending = queuedRequest(agent, requestId)
+      if (!pending?.occurrenceId) return false
+      try {
+        await controller().updateQueue({ sessionId, itemId: pending.occurrenceId, action: { kind: 'remove' } })
+      } catch (error) {
+        if (errorCode(error) === 'session/queue-item-not-found') return false
+        throw error
+      }
+      await service('sessions').flush(agent.session)
+      return !queuedRequest(agent, requestId)
+    },
+    async enableImplementation(sessionId: string, cwd: string): Promise<void> {
+      const root = await realpath(cwd)
+      const { agent, identity } = await getCandidateAgent(sessionId)
+      if (identity.nativeWorkbench) throw new Error('请在 DSH 会话中管理工作权限')
+      if (identity.cwd !== root || agent.session.header.cwd !== identity.repoRoot ||
+        service('workingDirectory').get(agent.session) !== root) throw new Error('无法验证候选工作目录')
+      if (agent.status !== 'idle' || agent.inbox.hasPending || deliveries.has(sessionId)) {
+        throw new Error('请等候选路线空闲后再启用实施')
+      }
+      if (identity.mode === 'plan' && !finishedPlan(identity, ownEvents(agent.session))) {
+        throw new Error('请先完成只读方案轮次')
+      }
+      const preset = workspacePreset()
+      if (!preset) throw new Error('当前 DSH 无法启用带原生审批的候选写入权限')
+      assertWritable(identity, agent.session)
+      service('permissionPresets').set(agent.session, preset)
+      assertReady(agent, identity, { allowImplementation: true })
+      await service('sessions').flush(agent.session)
+    },
+  }
+}
+
+export type ComparisonNative = ReturnType<typeof createComparisonNative>

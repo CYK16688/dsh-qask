@@ -1,0 +1,44 @@
+import { build } from 'esbuild'
+import { access, copyFile, cp, mkdir, readFile, writeFile } from 'node:fs/promises'
+import { fileURLToPath } from 'node:url'
+import { join } from 'node:path'
+
+const root = fileURLToPath(new URL('.', import.meta.url))
+// Portability: resolve the platform-agnostic shared sources by env override first, so a ported
+// or vendored copy of this plugin can point at its own shared sources without editing this file.
+async function resolveShared(name) {
+  const candidates = [process.env.QASK_WORKBENCH_SRC && join(process.env.QASK_WORKBENCH_SRC, name),
+    join(root, '..', name), join(root, 'vendor', name)].filter(Boolean)
+  for (const dir of candidates) { if (await access(dir).then(() => true, () => false)) return dir }
+  throw new Error('Cannot locate shared package "' + name + '". Set QASK_WORKBENCH_SRC or vendor it next to the plugin.')
+}
+const workbenchCoreSrc = await resolveShared('workbench-core/src')
+const sharedUI = await resolveShared('workbench-ui/src')
+const styles = ['workbench', 'broadcast', 'pane-worktree', 'broadcast-results', 'comparison', 'workbench-groups', 'web-chat']
+const sharedStyles = await Promise.all(styles.map((name) => readFile(join(sharedUI, name + '.css'), 'utf8')))
+const theme = await readFile(join(root, 'theme.css'), 'utf8')
+const localStyles = await readFile(join(root, 'src/app.css'), 'utf8')
+const directory = process.env.QASK_ADAPTERS_DIST ? join(process.env.QASK_ADAPTERS_DIST, 'pi') : join(root, '../workbench-adapters/dist/pi')
+const output = join(root, 'dist')
+const web = join(output, 'web')
+await mkdir(web, { recursive: true })
+await mkdir(directory, {recursive: true})
+for (const name of ['package.json', 'extension.mjs', 'README.md']) await copyFile(join(root, name), join(directory, name))
+await Promise.all([
+  build({
+    absWorkingDir: root, entryPoints: ['src/server.ts'], outfile: join(output, 'server.mjs'),
+    platform: 'node', format: 'esm', bundle: true, packages: 'external', target: 'node22',
+  }),
+  build({
+    absWorkingDir: root, entryPoints: ['src/app.tsx'], outfile: join(web, 'app.js'),
+    platform: 'browser', format: 'iife', bundle: true, target: 'es2022', minify: true,
+    define: { 'process.env.NODE_ENV': '"production"' },
+  }),
+  writeFile(join(web, 'app.css'), [...sharedStyles, theme, localStyles].join('\n')),
+  copyFile(join(root, 'src/index.html'), join(web, 'index.html')),
+  writeFile(join(web, 'icon.svg'), (await import(join(workbenchCoreSrc, 'brand.ts'))).BRAND_ICON_SVG),
+  ...['desktop.cjs', 'web-guest.cjs', 'web-guest-preload.cjs'].map((name) => copyFile(join(root, 'src', name), join(output, name))),
+])
+
+// Preserve the old artifact location for existing installation scripts.
+await cp(output, join(directory, 'dist'), {recursive: true})

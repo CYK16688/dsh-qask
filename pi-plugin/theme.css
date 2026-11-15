@@ -1,0 +1,40 @@
+/* Pi owns its appearance independently of the DSH theme. */
+:root {
+  color-scheme: light dark;
+  color: var(--qask-text);
+  background: var(--qask-background);
+  font: var(--qask-font);
+  --qask-background: Canvas;
+  --qask-surface: color-mix(in srgb, CanvasText 3%, Canvas);
+  --qask-surface-raised: var(--qask-surface);
+  --qask-text: CanvasText;
+  --qask-muted: CanvasText;
+  --qask-placeholder: var(--qask-muted);
+  --qask-line: color-mix(in srgb, CanvasText 13%, transparent);
+  --qask-stroke: color-mix(in srgb, CanvasText 20%, transparent);
+  --qask-hover: color-mix(in srgb, CanvasText 8%, transparent);
+  --qask-accent: Highlight;
+  --qask-radius: 8px;
+  --qask-radius-medium: 12px;
+  --qask-radius-large: 16px;
+  --qask-radius-panel: 16px;
+  --qask-font: 13px/20px system-ui, sans-serif;
+  --qask-font-small: 12px/18px system-ui, sans-serif;
+  --qask-button-primary: var(--qask-text);
+  --qask-on-primary: var(--qask-background);
+  --qask-button-primary-hover: var(--qask-text);
+  --qask-focus: var(--qask-accent);
+  --qask-input: var(--qask-surface);
+  --qask-shadow: 0 6px 22px #0003;
+  --qask-platform-surface: var(--qask-hover);
+  --qask-danger: #b8252f;
+  --qask-shadow-soft: none;
+  --qask-shadow-prominent: 0 12px 48px #0003;
+  --qask-backdrop: #0005;
+  --qask-nav-active: var(--qask-hover);
+  --qask-content-font-size: 14px;
+  --qask-overlay-top: 24px;
+  --qask-on-accent: #fff;
+  --qask-dialog-backdrop: #0007;
+  --qask-radius-small: 4px;
+}

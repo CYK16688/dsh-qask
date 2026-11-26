@@ -185,7 +185,9 @@ export const emptyDraft = { text: '', files: [] as BroadcastFile[] }
 export interface AttemptIdentity { sessionId: string; cwd?: string; cleanedAt?: string; purgedAt?: string }
 interface Evidence extends AttemptIdentity { result: ComparisonResult; question?: string; mode?: BroadcastMode }
 export interface ResultTarget { runId: string; routeId: string; resultId: string }
-export interface BroadcastAttempt { runId: string; input: ComparisonBroadcastSubmission & { clientRequestId: string }; files: BroadcastFile[] }
+export interface BroadcastAttempt {
+  runId: string; input: ComparisonBroadcastSubmission & { clientRequestId: string }; files: BroadcastFile[]; uncertainSince?: number
+}
 export interface ApplicationDestination { sessionId: string; route?: ComparisonRoute }
 export interface ApplicationPreview {
   fingerprint: string

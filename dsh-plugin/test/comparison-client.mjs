@@ -104,6 +104,7 @@ async function exerciseComparisonClient({ mergeOnly = false, orderOnly = false, 
   let command, projectMenu, paneMenu, openedPaneMenu, projectRun, responseGate, notice, run = makeRun({ mainline, contextPartial: true, snapshotCapturedAt: date, snapshotId: 'baseline', routes: [
     routeA, { ...routeB, dispatches: [{ question: 'Compare this', phase: 'failed' }] },
   ] })
+  let workbenchReadGate
   let startResponseLost = true
   let initialPreviewFailure = false
   let initialPreviewGate
@@ -196,6 +197,13 @@ async function exerciseComparisonClient({ mergeOnly = false, orderOnly = false, 
   let windowOneDraft = '窗口已有草稿'
   const intervals = new Map()
   const gitStatusIntervals = new Map()
+  const intervalPeriods = new Map()
+  const notificationTimer = () => [...intervals].find(([, callback]) => callback.name === 'pollNotifications')
+  const notificationPollPeriod = () => intervalPeriods.get(notificationTimer()?.[0])
+  const pollNotifications = () => notificationTimer()?.[1]()
+  const workbenchTimer = () => [...intervals].findLast(([, callback]) => callback.name !== 'pollNotifications')
+  const workbenchPollPeriod = () => intervalPeriods.get(workbenchTimer()?.[0])
+  const pollWorkbench = () => workbenchTimer()[1]()
   const document = Object.assign(new EventTarget(), {
     visibilityState: 'visible', head: { appendChild() {} }, createElement: () => ({ dataset: {}, remove() {} }),
   })
@@ -228,9 +236,19 @@ async function exerciseComparisonClient({ mergeOnly = false, orderOnly = false, 
     },
     selectPanel(id) { selectedPanel = id; panelListeners.forEach((listener) => listener()) },
   }
+  const sessionActivity = new Map()
+  const nativeInputQueue = new Map()
+  const nativeSessionStatus = new Map()
+  const nativeStatusListeners = new Set()
+  const notificationChildren = new Map()
   const list = {
     getSnapshot: () => ({ current: activeSession, ids: ['A', 'B', 'C'],
-      byId: { A: { title: 'Source A' }, B: { title: 'Source B' }, C: { title: 'Source C' } } }),
+      byId: { A: { title: 'Source A', running: sessionActivity.get('A') },
+        B: { title: 'Source B', running: sessionActivity.get('B') },
+        C: { title: 'Source C', running: sessionActivity.get('C') } },
+      projectionsBySession: Object.fromEntries([...notificationChildren].map(([id, children]) =>
+        [id, { values: { subagentCatalog: children.map(child => ({ id: child })) } }])),
+    }),
     subscribe: (listener) => { sessionListeners.add(listener); return () => sessionListeners.delete(listener) },
   }
   const React = {
@@ -438,11 +456,12 @@ async function exerciseComparisonClient({ mergeOnly = false, orderOnly = false, 
     localStorage: { getItem: (key) => storage.get(key), setItem: (key, value) => storage.set(key, value), removeItem: (key) => storage.delete(key) },
     setInterval: (fn, ms) => {
       const id = Symbol()
-      if (ms === 2000) intervals.set(id, fn)
-      if (ms === 4000) gitStatusIntervals.set(id, fn)
+      if (ms === 2000 || ms === 10000) intervals.set(id, fn)
+      if (ms === 12000) gitStatusIntervals.set(id, fn)
+      intervalPeriods.set(id, ms)
       return id
     },
-    clearInterval: (id) => { intervals.delete(id); gitStatusIntervals.delete(id) },
+    clearInterval: (id) => { intervals.delete(id); gitStatusIntervals.delete(id); intervalPeriods.delete(id) },
     async fetch(path, init) {
       const method = path.split('/').at(-1)
       const payload = JSON.parse(init.body)
@@ -600,6 +619,7 @@ async function exerciseComparisonClient({ mergeOnly = false, orderOnly = false, 
           break
         case 'comparison.get':
           value = projectRuns.get(payload.runId) ?? (payload.runId === standaloneRun.id ? standaloneRun : run)
+          if (workbenchReadGate) await workbenchReadGate
           break
         case 'comparison.mode':
           run = { ...run, routes: run.routes.map(route => route.id === payload.routeId ? { ...route, taskMode: payload.mode } : route) }
@@ -1298,10 +1318,12 @@ async function exerciseComparisonClient({ mergeOnly = false, orderOnly = false, 
           value = { run, sessionId: 'newer-continuation' }
           break
         }
-        case 'comparison.notifications':
+        case 'comparison.notifications': {
+          const notification = notice
           await responseGate
-          value = { run: notice?.id === payload.since ? undefined : notice, cursor: notice?.id }
+          value = { run: notification?.id === payload.since ? undefined : notification, cursor: notification?.id }
           break
+        }
         default: throw new Error('Unexpected API ' + method)
       }
       return { status: 200, text: async () => JSON.stringify({ ok: true, value }) }
@@ -1317,7 +1339,14 @@ async function exerciseComparisonClient({ mergeOnly = false, orderOnly = false, 
         mounted: { getSnapshot: () => mountedSession, subscribe: () => () => {} } }
       if (name === 'uiWorkspace') return { openSession(sessionId) { mountedSession = sessionId; openedSessions.push(sessionId); layout.selectPanel(null) } }
       if (name !== 'conversation') return
-      return { input: { requestDraftInitialization(binding, { prompt, whenDraftExists }) {
+      return { input: {
+        for(binding) {
+          if (!nativeInputQueue.has(binding.sessionId)) return undefined
+          return { state: { getSnapshot: () => ({
+            draft: '', attachmentIds: [], phase: 'plain', queue: nativeInputQueue.get(binding.sessionId),
+          }) } }
+        },
+        requestDraftInitialization(binding, { prompt, whenDraftExists }) {
         assert.equal(whenDraftExists, 'append')
         if (binding.sessionId === 'candidate-a') candidateDraft += '\n\n' + prompt
         else if (binding.sessionId === 'paired-first') windowOneDraft += '\n\n' + prompt
@@ -1332,12 +1361,22 @@ async function exerciseComparisonClient({ mergeOnly = false, orderOnly = false, 
       uploads.push({ sessionId, name: file.name })
       return { ok: true, value: { receiptId: 'uploaded-file' } }
     } },
-    sessions: { list, binding(sessionId) { return { sessionId } }, retain(sessionId) {
+    sessions: { list, binding(sessionId) { return { sessionId, ctx: { sessionId } } }, retain(sessionId) {
       retained.push(sessionId)
       return { sessionId, ready: Promise.resolve(), release() {} }
     } },
     effect(effect) { const dispose = effect(); if (dispose) disposers.push(dispose) },
     inject(names, register) {
+      if (names[0] === 'uiSession') {
+        register({ get: () => ({ sessionStatus: {
+          getSnapshot: () => nativeSessionStatus,
+          subscribe(listener) {
+            nativeStatusListeners.add(listener)
+            return () => nativeStatusListeners.delete(listener)
+          },
+        } }), effect(fn) { disposers.push(fn()) } })
+        return
+      }
       if (names[0] === 'inputTriggers') {
         assert.equal(names.length, 1)
         return
@@ -1405,14 +1444,14 @@ async function exerciseComparisonClient({ mergeOnly = false, orderOnly = false, 
       const singleRequest = { id: 'followup', origin: 'native', createdAt: '2026-11-10T12:02:00Z', phase: 'queued' }
       saveProjectRun({ ...fixture, routes: fixture.routes.map(route => route.id === 'c'
         ? { ...route, phase: 'queued', dispatches: [...route.dispatches, singleRequest] } : route) })
-      await [...intervals.values()].at(-1)()
+      await pollWorkbench()
       await settle()
       assert.deepEqual(status(3)?.children, ['已排队'])
       assert.deepEqual(status(2)?.children, ['回答中'], 'a newer send in another pane must not hide an active reply')
 
       const settledRun = saveProjectRun({ ...fixture, routes: fixture.routes.map(route =>
         route.id === 'b' ? { ...route, phase: 'completed', result: bOld, dispatches: [forRound('b', 'completed', bOld)] } : route) })
-      await [...intervals.values()].at(-1)()
+      await pollWorkbench()
       await settle()
       assert.equal(adoption(1).props['aria-haspopup'], 'dialog')
       assert.equal(adoption(2).props['aria-haspopup'], 'dialog')
@@ -1420,13 +1459,13 @@ async function exerciseComparisonClient({ mergeOnly = false, orderOnly = false, 
       assert.equal(status(2), undefined, 'the running label goes away once that pane finishes')
       saveProjectRun({ ...settledRun, routes: settledRun.routes.map(route => route.id === 'c'
         ? { ...route, phase: 'queued', dispatches: [...route.dispatches, singleRequest] } : route) })
-      await [...intervals.values()].at(-1)()
+      await pollWorkbench()
       await settle()
       assert.equal(status(1), undefined)
       assert.ok(adoption(1), 'a newer native send does not hide a completed reply in another pane')
       assert.deepEqual(status(3)?.children, ['已排队'])
       saveProjectRun(settledRun)
-      await [...intervals.values()].at(-1)()
+      await pollWorkbench()
       await settle()
       assert.equal(byName('窗口操作 · 窗口 1'), undefined)
       assert.ok(byName('移出此窗口 · 窗口 1'))
@@ -1576,7 +1615,7 @@ async function exerciseComparisonClient({ mergeOnly = false, orderOnly = false, 
         saveProjectRun({ ...current, routes: current.routes.map(route => route.id === routeId
           ? { ...route, phase, result: result ?? route.result,
             dispatches: [...route.dispatches.filter(item => item.id !== dispatch.id), { ...dispatch, phase, result }] } : route) })
-        await [...intervals.values()].at(-1)()
+        await pollWorkbench()
         await settle()
       }
       const newRequest = { id: 'new-request-b', origin: 'native', createdAt: '2026-11-10T12:04:00Z', question: '继续细化 B' }
@@ -1656,12 +1695,12 @@ async function exerciseComparisonClient({ mergeOnly = false, orderOnly = false, 
       const latestRun = projectRuns.get(id)
       const afterSwitch = saveProjectRun({ ...latestRun, routes: latestRun.routes.map(route => route.id === 'd'
         ? { ...switchedWindow, inheritedThroughSeq: latest.endSeq - 1 } : route) })
-      await [...intervals.values()].at(-1)()
+      await pollWorkbench()
       await settle()
       assert.equal(adoption(4), undefined, 'an old reply outside the inherited history cannot be adopted')
 
       saveProjectRun({ ...afterSwitch, routes: afterSwitch.routes.map(route => route.id === 'd' ? switchedWindow : route) })
-      await [...intervals.values()].at(-1)()
+      await pollWorkbench()
       await settle()
       assert.equal(adoption(4), undefined)
       assert.equal(selectCalls().length, 3, 'switching worktrees cannot re-enable adoption of an inherited old reply')
@@ -2207,8 +2246,12 @@ async function exerciseComparisonClient({ mergeOnly = false, orderOnly = false, 
       assert.ok(buttonIn(decisionRow, '采纳'))
       assert.equal(byName('合入主线并继续 · 窗口 1'), undefined)
       assert.ok(mergeWindow())
+      const beforeSinglePreview = requests.length
       mergeWindow().props.onClick()
       await settle()
+      assert.deepEqual(requests.slice(beforeSinglePreview, requests.findIndex(({ method }, index) =>
+        index >= beforeSinglePreview && method === 'comparison.git.integration.preview') + 1).map(({ method }) => method),
+      ['comparison.get', 'comparison.git.status', 'comparison.git.integration.preview'])
       const preview = calls('comparison.git.integration.preview').at(-1).payload
       assert.deepEqual(preview.routeIds, ['a'])
       assert.equal(preview.continuationResultId, undefined)
@@ -2558,26 +2601,46 @@ async function exerciseComparisonClient({ mergeOnly = false, orderOnly = false, 
     assert.equal(requests.find(({ method }) => method === 'comparison.standalone.open').payload.slots, undefined)
     const pollRequests = () => requests.filter(({ method, payload }) => payload.runId === standaloneRun.id &&
       (method === 'comparison.get' || method === 'comparison.git.status'))
+    assert.equal(workbenchPollPeriod(), 10000, 'an idle workbench polls every ten seconds')
+    assert.equal(intervalPeriods.get([...gitStatusIntervals.keys()].at(-1)), 12000, 'Git uses its own slower polling interval')
     const beforeHide = pollRequests().length
     document.visibilityState = 'hidden'
     document.dispatchEvent(new Event('visibilitychange'))
-    await [...intervals.values()].at(-1)()
+    workbenchEvents.dispatchEvent(new Event('focus'))
+    await pollWorkbench()
     await [...gitStatusIntervals.values()].at(-1)()
     await settle()
     assert.equal(pollRequests().length, beforeHide, 'a hidden page skips both workbench polls')
     document.visibilityState = 'visible'
     document.dispatchEvent(new Event('visibilitychange'))
+    workbenchEvents.dispatchEvent(new Event('focus'))
     await settle()
     assert.deepEqual(pollRequests().slice(beforeHide).map(request => request.method).sort(), ['comparison.get', 'comparison.git.status'],
-      'both reads resume without waiting for their timers')
+      'visibility and focus for the same return only trigger one read each')
+    advanceTime(200)
+    const beforeFocus = pollRequests().length
+    workbenchEvents.dispatchEvent(new Event('blur'))
+    await pollWorkbench()
+    await [...gitStatusIntervals.values()].at(-1)()
+    await settle()
+    assert.equal(pollRequests().length, beforeFocus, 'a visible but unfocused window pauses workbench and Git reads')
+    workbenchEvents.dispatchEvent(new Event('focus'))
+    await settle()
+    assert.deepEqual(pollRequests().slice(beforeFocus).map(request => request.method).sort(), ['comparison.get', 'comparison.git.status'],
+      'switching back to an already visible window refreshes without a visibility change')
     assertLaunchWarning(true)
-    advanceTime(6000)
-    standaloneRun = { ...standaloneRun, phase: 'running' }
+    advanceTime(5800)
+    standaloneRun = { ...standaloneRun, routes: [
+      { ...standaloneRun.routes[0], phase: 'running' }, standaloneRun.routes[1],
+    ] }
     const readsBeforeWarningPoll = requests.length
-    await [...intervals.values()].at(-1)()
+    await pollWorkbench()
     await settle()
     assert.ok(requests.slice(readsBeforeWarningPoll).some(({ method, payload }) =>
       method === 'comparison.get' && payload.runId === standaloneRun.id))
+    assert.equal(workbenchPollPeriod(), 2000, 'a running window keeps the fast interval even when the run phase is ready')
+    assert.equal(requests.slice(readsBeforeWarningPoll).filter(({ method, payload }) =>
+      method === 'comparison.get' && payload.runId === standaloneRun.id).length, 1, 'changing cadence does not read the same workbench twice')
     assertLaunchWarning(true)
     advanceTime(999)
     render()
@@ -2585,8 +2648,52 @@ async function exerciseComparisonClient({ mergeOnly = false, orderOnly = false, 
     advanceTime(1)
     render()
     assertLaunchWarning(false)
-    standaloneRun = { ...standaloneRun, phase: 'ready' }
-    await [...intervals.values()].at(-1)()
+    standaloneRun = { ...standaloneRun, routes: [
+      { ...standaloneRun.routes[0], phase: 'idle' }, standaloneRun.routes[1],
+    ] }
+    await pollWorkbench()
+    await settle()
+    assert.equal(workbenchPollPeriod(), 10000, 'settling the last active window restores the slower interval')
+    const idleStandalone = standaloneRun
+    const unconfirmed = { ...idleStandalone, phase: 'running', routes: [
+      idleStandalone.routes[0],
+      { ...idleStandalone.routes[1], phase: 'uncertain', dispatches: [{ id: 'unconfirmed-send', requestId: 'unconfirmed-send',
+        createdAt: date, uncertainSince: new Date(time).toISOString(),
+        question: 'Confirm delivery', text: 'Confirm delivery', mode: 'queue', phase: 'uncertain' }] },
+    ] }
+    standaloneRun = unconfirmed
+    await pollWorkbench()
+    await settle()
+    assert.equal(workbenchPollPeriod(), 2000, 'an unsettled delivery keeps the fast interval')
+    advanceTime(89_999)
+    assert.equal(workbenchPollPeriod(), 2000)
+    advanceTime(1)
+    assert.equal(workbenchPollPeriod(), 10000, 'an unconfirmed-only workbench slows down even if the run is still marked running')
+    standaloneRun = { ...unconfirmed, routes: [{ ...unconfirmed.routes[0], phase: 'running' }, unconfirmed.routes[1]] }
+    await pollWorkbench()
+    await settle()
+    assert.equal(workbenchPollPeriod(), 2000, 'another active window keeps the fast interval')
+    standaloneRun = { ...idleStandalone, phase: 'running', routes: [
+      { ...idleStandalone.routes[0], phase: 'needs-attachments', dispatches: [] },
+      { ...idleStandalone.routes[1], phase: 'not-sent', dispatches: [] },
+    ] }
+    await pollWorkbench()
+    await settle()
+    assert.equal(workbenchPollPeriod(), 10000, 'waiting for user attachments or send does not keep the fast interval')
+    standaloneRun = { ...standaloneRun, routes: [
+      standaloneRun.routes[0], { ...standaloneRun.routes[1], phase: 'uncertain' },
+    ] }
+    await pollWorkbench()
+    await settle()
+    assert.equal(workbenchPollPeriod(), 2000, 'an unconfirmed route without its dispatch gets a recovery window')
+    advanceTime(45_000)
+    standaloneRun = { ...standaloneRun, updatedAt: new Date(time).toISOString() }
+    await pollWorkbench()
+    await settle()
+    advanceTime(45_000)
+    assert.equal(workbenchPollPeriod(), 10000, 'rereading the same incomplete record does not extend its recovery window')
+    standaloneRun = idleStandalone
+    await pollWorkbench()
     await settle()
     assertLaunchWarning(false)
     assert.deepEqual(retained, ['standalone-a', 'standalone-b'])
@@ -2608,7 +2715,8 @@ async function exerciseComparisonClient({ mergeOnly = false, orderOnly = false, 
     assert.equal(byName('新建时使用'), undefined)
     byName('关闭设置').props.onClick()
     render()
-    assert.deepEqual(requests.slice(requestsBeforeWorktree).map(({ method }) => method), ['comparison.worktree.list', 'comparison.settings.get'],
+    assert.deepEqual(requests.slice(requestsBeforeWorktree).map(({ method }) => method),
+      ['comparison.worktree.list', 'comparison.git.status', 'comparison.settings.get'],
       'directory inspection must not change session or workspace')
     byName('窗口 2 的工作树').props.onClick()
     await settle()
@@ -2633,8 +2741,6 @@ async function exerciseComparisonClient({ mergeOnly = false, orderOnly = false, 
       worktrees: [{path: '/standalone', branch: 'main'}, {path: '/existing-feature', branch: 'feature/review'}],
       branches: ['main', 'feature/review', 'release', 'reserved-continuation'], resumableBranches: ['reserved-continuation']}
     worktreeGitStatus = { 'standalone-b-worktree-2': { branch: 'feature/review', changed: 1, conflicts: 0, files: [] } }
-    await [...gitStatusIntervals.values()].at(-1)()
-    await settle()
     const beforeBranch = requests.length
     byName('窗口 2 的工作树').props.onClick()
     await settle()
@@ -2651,9 +2757,9 @@ async function exerciseComparisonClient({ mergeOnly = false, orderOnly = false, 
     assert.deepEqual(localBranchRows().map(row => row.props.key), ['release', 'reserved-continuation'],
       'branches checked out in worktrees stay in the worktree list')
     assert.equal(find(byName('在当前目录切换 Git 分支'), node => String(node.props['aria-label']).startsWith('删除工作树目录 ')), undefined)
-    assert.equal(releaseBranch().props.disabled, true)
-    assert.deepEqual(requests.slice(beforeBranch).map(({method}) => method), ['comparison.worktree.list'],
-      'opening the combined chooser only reads the list')
+    assert.equal(releaseBranch().props.disabled, true, 'the chooser sees fresh uncommitted changes without waiting for the Git timer')
+    assert.deepEqual(requests.slice(beforeBranch).map(({method}) => method), ['comparison.worktree.list', 'comparison.git.status'],
+      'opening the combined chooser reads the list and the current Git status')
     worktreeGitStatus = {}
     await [...gitStatusIntervals.values()].at(-1)()
     await settle()
@@ -2668,7 +2774,7 @@ async function exerciseComparisonClient({ mergeOnly = false, orderOnly = false, 
     assert.match(byName('窗口 2 的工作树').props.title, /feature\/review.*\/existing-feature/)
     releaseBranch().props.onClick()
     await settle()
-    assert.equal(requests.at(-1).method, 'comparison.worktree.branch')
+    assert.equal(requests.filter(({ method }) => method !== 'comparison.git.status').at(-1).method, 'comparison.worktree.branch')
     assert.equal(byName('窗口 2 的工作树详情'), undefined)
     assert.match(byName('窗口 2 的工作树').props.title, /release.*\/existing-feature/)
     assert.equal(standaloneRun.routes[1].sessionId, 'standalone-b-worktree-2')
@@ -2705,8 +2811,24 @@ async function exerciseComparisonClient({ mergeOnly = false, orderOnly = false, 
     assert.deepEqual(standaloneAttachments, [])
     assert.deepEqual(standalonePayload,
       { runId: standaloneRun.id, routeIds: ['a', 'b'], text: 'First standalone question', mode: 'queue' })
+    const readsBeforeResults = pollRequests().filter(({ method }) => method === 'comparison.get').length
+    let releaseResultsRead
+    workbenchReadGate = new Promise(resolve => { releaseResultsRead = resolve })
     openLatestWindowResults()
     render()
+    assert.equal(pollRequests().filter(({ method }) => method === 'comparison.get').length, readsBeforeResults + 1,
+      'opening the results reads the latest workbench without waiting for its timer')
+    for (const visibilityState of ['hidden', 'visible', 'hidden', 'visible']) {
+      document.visibilityState = visibilityState
+      document.dispatchEvent(new Event('visibilitychange'))
+    }
+    assert.equal(pollRequests().filter(({ method }) => method === 'comparison.get').length, readsBeforeResults + 1,
+      'visibility changes do not add concurrent reads')
+    workbenchReadGate = undefined
+    releaseResultsRead()
+    await settle()
+    assert.equal(pollRequests().filter(({ method }) => method === 'comparison.get').length, readsBeforeResults + 2,
+      'visibility changes during a read trigger one follow-up')
     assert.ok(byText('独立工作台', 'span'))
     assert.ok(byText('abcdef0123', 'code'))
     // Cleanup needs an adopted or dismissed run; this run has neither, so the
@@ -2864,7 +2986,7 @@ async function exerciseComparisonClient({ mergeOnly = false, orderOnly = false, 
     run = notice = makeRun({ id: 'agent-dirty-start', entry: 'task', trigger: 'tool', nativeWorkbench: true,
       sourceSessionId: activeSession, phase: 'waiting_layout', pendingLayout: 'dual', routes: [],
       gitWarning: 'dirty', createdAt: new Date(time).toISOString() })
-    await [...intervals.values()][0]()
+    await pollNotifications()
     await settle()
     assert.equal(selectedPanel, 'multipane')
     assert.equal(byName('请外援工作台').props['data-comparison-run'], 'agent-dirty-start')
@@ -2880,22 +3002,87 @@ async function exerciseComparisonClient({ mergeOnly = false, orderOnly = false, 
     layout.selectPanel(null)
     render()
     advanceTime(1)
+    nativeSessionStatus.set(activeSession, { running: true, completionUnread: false })
+    nativeStatusListeners.forEach(listener => listener())
+    assert.equal(notificationPollPeriod(), 2000)
     run = notice = makeRun({ id: 'agent-dirty-ready', entry: 'task', trigger: 'tool', nativeWorkbench: true,
       sourceSessionId: activeSession, phase: 'ready', sourceAtSeq: 1, gitWarning: 'dirty', createdAt: new Date(time).toISOString() })
-    await [...intervals.values()][0]()
+    nativeSessionStatus.set(activeSession, { running: false, completionUnread: true })
+    nativeStatusListeners.forEach(listener => listener())
     await settle()
     assert.equal(byName('请外援工作台').props['data-comparison-run'], 'agent-dirty-ready')
     assertLaunchWarning(true)
     byName('关闭未提交改动提示').props.onClick()
     render()
     assertLaunchWarning(false)
-    await [...intervals.values()].at(-1)()
+    await pollWorkbench()
     await settle()
     assertLaunchWarning(false)
     notice = undefined
     run = previousTaskRun
     layout.selectPanel(null)
     render()
+    assert.equal(notificationPollPeriod(), 10000, 'an explicitly idle source uses the slow notification interval')
+    const notificationCount = () => requests.filter(({ method }) => method === 'comparison.notifications').length
+    const beforeNotificationHide = notificationCount()
+    document.visibilityState = 'hidden'
+    document.dispatchEvent(new Event('visibilitychange'))
+    workbenchEvents.dispatchEvent(new Event('focus'))
+    await pollNotifications()
+    assert.equal(notificationCount(), beforeNotificationHide)
+    assert.equal(notificationPollPeriod(), undefined, 'a hidden page stops the notification timer')
+    document.visibilityState = 'visible'
+    document.dispatchEvent(new Event('visibilitychange'))
+    workbenchEvents.dispatchEvent(new Event('focus'))
+    await settle()
+    assert.equal(notificationCount(), beforeNotificationHide + 1, 'foreground events coalesce while refreshing notifications')
+    advanceTime(200)
+    workbenchEvents.dispatchEvent(new Event('focus'))
+    await settle()
+    assert.equal(notificationCount(), beforeNotificationHide + 2, 'window focus wakes idle notification polling')
+    const beforeNotificationBlur = notificationCount()
+    workbenchEvents.dispatchEvent(new Event('blur'))
+    await pollNotifications()
+    await settle()
+    assert.equal(document.visibilityState, 'visible')
+    assert.equal(notificationPollPeriod(), undefined, 'losing window focus stops notifications even when visible')
+    assert.equal(notificationCount(), beforeNotificationBlur)
+    workbenchEvents.dispatchEvent(new Event('focus'))
+    document.dispatchEvent(new Event('visibilitychange'))
+    await settle()
+    assert.equal(notificationCount(), beforeNotificationBlur + 1, 'returning to the window makes one notification check')
+    nativeInputQueue.set(activeSession, ['queued-prompt'])
+    sessionListeners.forEach(listener => listener())
+    assert.equal(notificationPollPeriod(), 2000, 'an admitted native queue stays on the fast interval')
+    nativeInputQueue.clear()
+    sessionListeners.forEach(listener => listener())
+    await settle()
+    assert.equal(notificationCount(), beforeNotificationBlur + 2)
+    const childId = activeSession === 'A' ? 'C' : 'A'
+    notificationChildren.set(activeSession, [childId])
+    sessionActivity.set(childId, true)
+    sessionListeners.forEach(listener => listener())
+    assert.equal(notificationPollPeriod(), 2000, 'a running child keeps polling fast')
+    sessionActivity.set(childId, false)
+    sessionListeners.forEach(listener => listener())
+    await settle()
+    assert.equal(notificationCount(), beforeNotificationBlur + 3, 'a settling child triggers a notification read')
+    assert.equal(notificationPollPeriod(), 10000)
+    notificationChildren.clear()
+    sessionActivity.clear()
+    nativeSessionStatus.clear()
+    sessionListeners.forEach(listener => listener())
+    assert.equal(notificationPollPeriod(), 2000, 'unknown native activity starts on the fast fallback')
+    advanceTime(59_999)
+    assert.equal(notificationPollPeriod(), 2000)
+    advanceTime(1)
+    assert.equal(notificationPollPeriod(), 10000, 'persistent unknown activity falls back to the slow interval')
+    sessionActivity.set(activeSession, true)
+    sessionListeners.forEach(listener => listener())
+    advanceTime(60_000)
+    assert.equal(notificationPollPeriod(), 2000, 'confirmed activity has no grace period limit')
+    sessionActivity.clear()
+    sessionListeners.forEach(listener => listener())
 
     assert.equal(command.label(), '请外援')
     command.ui.run({ sessionId: 'B' })
@@ -2977,7 +3164,7 @@ async function exerciseComparisonClient({ mergeOnly = false, orderOnly = false, 
 
     const adoptedPane = projectRun.routes[1]
     saveProjectRun({ ...projectRun, selection: { routeId: adoptedPane.id, sessionId: adoptedPane.sessionId } })
-    await [...intervals.values()].at(-1)()
+    await pollWorkbench()
     await settle()
     const workbenchHeader = () => find(byName('请外援工作台'), node =>
       node.type === 'header' && node.props.className === 'dsh-multipane__header')
@@ -3026,7 +3213,7 @@ async function exerciseComparisonClient({ mergeOnly = false, orderOnly = false, 
       standaloneRun = { ...standaloneRun, routes: standaloneRun.routes.map(route => route.id === id ? update(route) : route) }
     }
     async function refreshStandalone() {
-      await [...intervals.values()].at(-1)()
+      await pollWorkbench()
       await settle()
     }
     // Attach the broadcast history to the run the panel actually displays.
@@ -3043,7 +3230,6 @@ async function exerciseComparisonClient({ mergeOnly = false, orderOnly = false, 
         result: discussion('earlier-c', 'Earlier standalone reply C'), dispatches: [dispatch(newestBatch, 'c', 'running')] },
     ] }
     run = standaloneRun
-    await [...intervals.values()].at(-1)()
     layout.selectPanel(null)
     render()
     layout.selectPanel('multipane')
@@ -3130,7 +3316,7 @@ async function exerciseComparisonClient({ mergeOnly = false, orderOnly = false, 
     }))
     await refreshStandalone()
     compareRecent().props.onClick()
-    render()
+    await settle()
     assert.equal(broadcastPicker().props.value, newestBatch.id)
     assert.ok(byText('Newest batch', 'h2'))
     assert.ok(byText('Newest discussion A', 'div'))
@@ -3165,7 +3351,7 @@ async function exerciseComparisonClient({ mergeOnly = false, orderOnly = false, 
     assert.ok(byText('各窗口最新结果', 'h2'))
     assert.ok(byName('窗口 1 的结果版本'), 'per-window view preserves direct conversation results')
     // The panel keeps showing the same run; its direct conversation results remain.
-    await [...intervals.values()].at(-1)()
+    await pollWorkbench()
     await settle()
     assert.equal(byName('窗口 1 的结果版本').props.value, directReply.id)
     const latestReply = rawReply(byName('窗口 1 的结果'))
@@ -3205,7 +3391,7 @@ async function exerciseComparisonClient({ mergeOnly = false, orderOnly = false, 
     updateStandaloneRoute('a', route => ({ ...route, result: latest, dispatches: [] }))
     await refreshStandalone()
     openLatestWindowResults()
-    render()
+    await settle()
     // A single saved version offers no picker. This earlier completed reply is still readable.
     assert.equal(byName('窗口 1 的结果版本'), undefined, 'one stored version needs no picker')
     const firstWindowCard = byName('窗口 1 的结果')
@@ -3224,7 +3410,7 @@ async function exerciseComparisonClient({ mergeOnly = false, orderOnly = false, 
         priorAttempts: [{ sessionId: 'standalone-a-prior', cwd: originalAttempt.cwd, result: latest }] },
       standaloneRun.routes[1],
     ] }
-    await [...intervals.values()].at(-1)()
+    await pollWorkbench()
     await settle()
     assert.equal(byName('请外援工作台').props['data-comparison-run'], standaloneRun.id)
     const versionPicker = byName('窗口 1 的结果版本')
@@ -3256,39 +3442,65 @@ async function exerciseComparisonClient({ mergeOnly = false, orderOnly = false, 
     activeSession = 'B'
     time += 10
     sessionListeners.forEach((listener) => listener())
-    render()
+    await settle()
     time += 10
     notice = makeRun({ trigger: 'tool', id: 'tool-run', sourceAtSeq: 38, createdAt: new Date(time).toISOString() })
     let resolveNotice
     responseGate = new Promise((resolve) => { resolveNotice = resolve })
-    const [poll] = intervals.values()
+    const poll = pollNotifications
     const inflight = poll()
+    const cNotifications = () => requests.filter(({method, payload}) =>
+      method === 'comparison.notifications' && payload.sourceSessionId === 'C')
+    const beforeSourceChange = cNotifications().length
+    const unseenC = makeRun({ trigger: 'tool', id: 'older-tool-run-c', sourceSessionId: 'C', sourceAtSeq: 38,
+      createdAt: new Date(time).toISOString() })
     activeSession = 'C'
+    sessionActivity.set('C', false)
     time += 10
+    notice = unseenC
     sessionListeners.forEach((listener) => listener())
+    assert.equal(cNotifications().length, beforeSourceChange, 'source change waits for the previous read to settle')
     resolveNotice()
     await inflight
-    assert.equal(selectedPanel, null)
+    await settle()
+    assert.equal(cNotifications().length, beforeSourceChange + 1, 'switching to a known idle source checks it immediately')
+    assert.equal(selectedPanel, null, 'neither a previous source reply nor an older current source notification may open')
 
     // Wait for the source turn, then open the Git choice without requiring a frozen context yet.
+    assert.equal(notificationPollPeriod(), 10000)
     time += 10
     notice = makeRun({ id: 'tool-run-c', trigger: 'tool', sourceSessionId: 'C', phase: 'waiting_source',
       createdAt: new Date(time).toISOString() })
     await poll()
     assert.equal(selectedPanel, null)
+    assert.equal(notificationPollPeriod(), 2000, 'a known notification waiting on the source keeps the fast interval')
+    advanceTime(60_000)
+    assert.equal(notificationPollPeriod(), 2000, 'waiting for the source boundary does not fall back')
     layout.selectPanel(null)
     notice = { ...notice, phase: 'preparing' }
     await poll()
     assert.equal(selectedPanel, null)
     notice = { ...notice, phase: 'preparing', gitSetupRequired: true }
     run = notice
-    await poll()
+    let finishBlurredRead
+    responseGate = new Promise(resolve => { finishBlurredRead = resolve })
+    const blurredRead = poll()
+    workbenchEvents.dispatchEvent(new Event('blur'))
+    assert.equal(notificationPollPeriod(), undefined)
+    finishBlurredRead()
+    await blurredRead
+    assert.equal(selectedPanel, null, 'a completed request may not open a workbench while the window is unfocused')
+    const beforeSourceFocus = cNotifications().length
+    workbenchEvents.dispatchEvent(new Event('focus'))
     await settle()
-    assert.deepEqual(requests.filter(({ method, payload }) => method === 'comparison.notifications' && payload.sourceSessionId === 'C')
-      .map(({ payload }) => payload), [{ sourceSessionId: 'C' }, { sourceSessionId: 'C' }, { sourceSessionId: 'C' }])
+    assert.equal(cNotifications().length, beforeSourceFocus + 1)
+    assert.deepEqual(cNotifications().slice(beforeSourceChange + 1).map(({payload}) => payload),
+      Array.from({length: 4}, () => ({sourceSessionId: 'C', since: unseenC.id})),
+      'a stale reply never consumes an unseen notification cursor')
     assert.equal(selectedPanel, 'multipane')
     assert.equal(byName('请外援工作台').props['data-source-session-id'], 'C')
     assert.equal(byName('请外援工作台').props['data-comparison-run'], 'tool-run-c')
+    sessionActivity.delete('C')
     // If Git was prepared while the source was running, resume the same task with worktrees.
     gitStates.set(run.sourceCwd, { status: 'ready', cwd: run.sourceCwd, root: run.sourceCwd, head: 'abcdef012345', branch: 'main' })
     byText('准备工作树').props.onClick()
@@ -3518,12 +3730,20 @@ async function exerciseComparisonClient({ mergeOnly = false, orderOnly = false, 
     assert.equal(byName('广播消息').props.value, '保留这条草稿')
     assert.equal(byName('广播消息').props.readOnly, true)
     assert.deepEqual(uploads, [])
+    assert.equal(workbenchPollPeriod(), 2000, 'unconfirmed registration starts on the fast interval')
+    advanceTime(90_000)
+    assert.equal(workbenchPollPeriod(), 10000, 'unconfirmed registration also slows down')
+    reserveFailures.push('network')
+    byText('核对并继续本次广播').props.onClick()
+    await settle()
+    assert.equal(workbenchPollPeriod(), 2000, 'retrying the same unconfirmed registration reopens the fast window')
     byText('核对并继续本次广播').props.onClick()
     await settle()
     assert.deepEqual(uploads, [{ sessionId: pairSession(1), name: 'context.txt' }])
     const reservations = requests.filter(({ method, payload }) => method === 'comparison.followup.reserve' && payload.runId === pairRunId)
-    assert.equal(reservations.length, 2)
+    assert.equal(reservations.length, 3)
     assert.deepEqual(reservations[1].payload, reservations[0].payload)
+    assert.deepEqual(reservations[2].payload, reservations[0].payload)
     assert.deepEqual(requests.filter(({ method }) => method === 'comparison.followup').at(-1).payload,
       { ...reservations[0].payload, attachmentReceipts: { b: ['uploaded-file'] }, uploadErrors: {} })
     assert.equal(byName('广播消息').props.value, '')
@@ -3627,8 +3847,18 @@ async function exerciseComparisonClient({ mergeOnly = false, orderOnly = false, 
         dispatches: [{ id: route.id, broadcastId: autoBatch.id, phase: 'completed', createdAt: autoBatch.createdAt, result }],
         result,
       }))] }
-    await [...intervals.values()].at(-1)()
+    await pollWorkbench()
     await settle()
+    assert.equal(workbenchPollPeriod(), 10000)
+    const settledTask = run
+    run = { ...settledTask, mainline: { ...settledTask.mainline, phase: 'running', children: [nativeChild] } }
+    await pollWorkbench()
+    await settle()
+    assert.equal(workbenchPollPeriod(), 2000, 'the native mainline can keep polling fast when all route results are settled')
+    run = settledTask
+    await pollWorkbench()
+    await settle()
+    assert.equal(workbenchPollPeriod(), 10000)
     assert.equal(byName('选中 主线 作为广播对象').props.checked, false)
     assert.equal(byName('选中 窗口 2 作为广播对象').props.checked, true)
     assert.equal(byName('选中 窗口 3 作为广播对象').props.checked, true)
@@ -3667,26 +3897,26 @@ async function exerciseComparisonClient({ mergeOnly = false, orderOnly = false, 
     const missingDispatch = { id: 'missing-model', broadcastId: `initial-${run.id}`, phase: 'not-sent', error: modelError }
     run = { ...run, routes: run.routes.map(route => route.id === 'a'
       ? { ...route, phase: 'idle', error: modelError, result: undefined, dispatches: [missingDispatch] } : route) }
-    await [...intervals.values()].at(-1)()
+    await pollWorkbench()
     await settle()
     assert.equal(byText('请选择模型', 'span').props.title, modelError)
     assert.ok(byName('继续本次请求 · 窗口 2'))
     assert.equal(find(byName('窗口 2'), node => node.type === 'button' && node.children.includes('查看本次广播')), undefined)
     run = { ...run, routes: run.routes.map(route => route.id === 'a'
       ? { ...route, error: undefined, dispatches: [{ ...missingDispatch, error: undefined }] } : route) }
-    await [...intervals.values()].at(-1)()
+    await pollWorkbench()
     await settle()
     assert.equal(byText('请选择模型', 'span'), undefined)
     assert.ok(byName('继续本次请求 · 窗口 2'))
     assert.equal(find(byName('窗口 2'), node => node.type === 'button' && node.children.includes('查看本次广播')), undefined)
     run = { ...run, routes: run.routes.map(route => route.id === 'a'
       ? { ...route, error: '连接中断', dispatches: [{ ...missingDispatch, error: '连接中断' }] } : route) }
-    await [...intervals.values()].at(-1)()
+    await pollWorkbench()
     await settle()
     assert.ok(find(byName('窗口 2'), node => node.type === 'button' && node.children.includes('查看本次广播')))
     assert.ok(byText('连接中断', 'span'))
     run = beforeMissingModel
-    await [...intervals.values()].at(-1)()
+    await pollWorkbench()
     await settle()
     byName('窗口 2 的工作树').props.onClick()
     await settle()
@@ -3815,7 +4045,7 @@ async function exerciseComparisonClient({ mergeOnly = false, orderOnly = false, 
     run = {...run, mainline: undefined, routes: [], selection: undefined, appliedResult: undefined, taskAdoption: undefined,
       retainedWorktrees: [{id: 'old-only', routeId: 'removed-window', title: '已移走的窗口', sessionId: 'old-archive',
         path: '/old-worktree', cwd: '/old-worktree', quarantinePath: '/recycle/old-only'}]}
-    await [...intervals.values()].at(-1)()
+    await pollWorkbench()
     await settle()
     byName('清理工作树').props.onClick()
     await settle()
@@ -3826,7 +4056,7 @@ async function exerciseComparisonClient({ mergeOnly = false, orderOnly = false, 
     assert.equal(run.retainedWorktrees[0].quarantinePath, '/recycle/old-only')
     byText('关闭清理预览').props.onClick()
     run = {...run, retainedWorktrees: [{...run.retainedWorktrees[0], purgePending: true}]}
-    await [...intervals.values()].at(-1)()
+    await pollWorkbench()
     await settle()
     byName('清理工作树').props.onClick()
     await settle()
@@ -3838,7 +4068,7 @@ async function exerciseComparisonClient({ mergeOnly = false, orderOnly = false, 
     assert.equal(run.retainedWorktrees[0].purgedAt, date)
     byText('关闭清理预览').props.onClick()
     run = beforeRetainedOnly
-    await [...intervals.values()].at(-1)()
+    await pollWorkbench()
     await settle()
 
     const paired = saveProjectRun(makeRun({ entry: 'standalone', nativeWorkbench: true, id: 'saved-pair',
@@ -3991,7 +4221,7 @@ async function exerciseComparisonClient({ mergeOnly = false, orderOnly = false, 
     saveProjectRun({...paired, sourceCwd: '/standalone/src', routes: paired.routes.map((route, index) => index === 0
       ? {...route, phase: 'running', cwd: '/standalone/src/pkg'}
       : route)})
-    await [...intervals.values()].at(-1)()
+    await pollWorkbench()
     await settle()
     assert.equal(oldWorktreeSignal.aborted, true)
     assert.notEqual(worktreeListSignal, oldWorktreeSignal)
@@ -4021,7 +4251,7 @@ async function exerciseComparisonClient({ mergeOnly = false, orderOnly = false, 
     assert.ok(byText('分支名已存在。', 'p'))
     assert.ok(byName('窗口 1 的工作树详情'), 'a failed create keeps the selector open')
     assert.equal(find(byName('窗口 1 的工作树详情'), node => node.type === 'input'), undefined)
-    assert.deepEqual(requests.slice(beforeBoundWorktree).map(({method}) => method),
+    assert.deepEqual(requests.slice(beforeBoundWorktree).map(({method}) => method).filter(method => method !== 'comparison.git.status'),
       ['comparison.worktree.list', 'comparison.worktree.create'], 'a rapid double click sends only one create request')
     byText('新建工作树').props.onClick()
     await settle()
@@ -4032,7 +4262,7 @@ async function exerciseComparisonClient({ mergeOnly = false, orderOnly = false, 
     assert.ok(find(updatedTrees.children[2], node => node.type === 'small' && node.children.includes('刚创建')))
     assert.deepEqual(byName('工作目录路径').children, ['…/src/pkg'])
     assert.equal(byName('工作目录路径').props.title, '/standalone/src/pkg')
-    assert.deepEqual(requests.slice(beforeBoundWorktree).map(({method}) => method),
+    assert.deepEqual(requests.slice(beforeBoundWorktree).map(({method}) => method).filter(method => method !== 'comparison.git.status'),
       ['comparison.worktree.list', 'comparison.worktree.create', 'comparison.worktree.create'])
     byName('窗口 1 的工作树').props.onClick()
 
@@ -4063,16 +4293,20 @@ async function exerciseComparisonClient({ mergeOnly = false, orderOnly = false, 
     assert.equal(branchInput.props.placeholder, '留空自动生成')
     change(branchInput, ' feature/named-third ')
     render()
+    const beforeNamedWorktree = requests.length
     byText('新建并使用').props.onClick()
     await settle()
-    assert.deepEqual(requests.at(-1).payload, {runId: 'saved-pair', routeId: 'c',
-      workspace: {mode: 'create', branch: 'feature/named-third'}})
+    assert.deepEqual(requests.slice(beforeNamedWorktree), [
+      { method: 'comparison.worktree.set', payload: {runId: 'saved-pair', routeId: 'c',
+        workspace: {mode: 'create', branch: 'feature/named-third'}} },
+      { method: 'comparison.git.status', payload: {runId: 'saved-pair'} },
+    ])
     assert.equal(byName('窗口 3 的工作树详情'), undefined)
     assert.match(byName('窗口 3 的工作树').props.title, /feature\/named-third.*\/trees\/named-third/)
 
     worktreeOptions = undefined
     saveProjectRun(paired)
-    await [...intervals.values()].at(-1)()
+    await pollWorkbench()
     await settle()
 
     openLatestWindowResults()
@@ -4098,12 +4332,12 @@ async function exerciseComparisonClient({ mergeOnly = false, orderOnly = false, 
     assert.equal(byText(project, 'code').props.title, '窗口 1的目录')
     assert.equal(byText('确认带回窗口 1').props.disabled, false)
     saveProjectRun({ ...paired, routes: [{ ...paired.routes[0], sessionId: 'new-first', cwd: '/moved' }, ...paired.routes.slice(1)] })
-    await [...intervals.values()].at(-1)()
+    await pollWorkbench()
     await settle()
     assert.equal(byText('确认带回窗口 1').props.disabled, true)
     assert.ok(byText('目标会话或目录已变化，请重新预览。', 'p'))
     saveProjectRun(paired)
-    await [...intervals.values()].at(-1)()
+    await pollWorkbench()
     await settle()
     byText('重新预览').props.onClick()
     await settle()
@@ -4120,7 +4354,7 @@ async function exerciseComparisonClient({ mergeOnly = false, orderOnly = false, 
     assert.match(windowOneDraft, /已将「窗口 2」的结果带回窗口 1。/)
     assert.equal(windowOneDraft.split('\n').at(-1), 'npm test')
     projectRuns.get(paired.id).appliedResult.verification.status = 'passed'
-    await [...intervals.values()].at(-1)()
+    await pollWorkbench()
     await settle()
     assert.ok(byText('验证通过', 'strong'))
     openLatestWindowResults()
@@ -4183,7 +4417,7 @@ async function exerciseComparisonClient({ mergeOnly = false, orderOnly = false, 
       { result: { ...latest, replies: [] } },
     ]) {
       saveProjectRun({ ...continuationRun, routes: [{ ...continuationRun.routes[0], ...unavailable }, continuationRun.routes[1]] })
-      await [...intervals.values()].at(-1)()
+      await pollWorkbench()
       await settle()
       const unavailableAdoption = byName('采纳 · 窗口 1')
       assert.ok(!unavailableAdoption || unavailableAdoption.props.disabled, 'only a complete idle reply can be adopted')
@@ -4195,7 +4429,7 @@ async function exerciseComparisonClient({ mergeOnly = false, orderOnly = false, 
     }
     assert.equal(requests.filter(({ method }) => method === 'comparison.select').length, adoptionCallsBefore)
     saveProjectRun(continuationRun)
-    await [...intervals.values()].at(-1)()
+    await pollWorkbench()
     await settle()
     const retainedBefore = structuredClone(projectRuns.get(continuationRun.id).routes[1])
     const cleanupRequestsBefore = requests.filter(({ method }) => /comparison\.(selection\.cleanup|cleanup\.)/.test(method)).length
@@ -4222,7 +4456,7 @@ async function exerciseComparisonClient({ mergeOnly = false, orderOnly = false, 
     saveProjectRun({ ...selectedRun, routes: selectedRun.routes.map((route, index) => index ? route : {
       ...route, result: { ...route.result, id: 'continued-after-adoption' },
     }) })
-    await [...intervals.values()].at(-1)()
+    await pollWorkbench()
     await settle()
     assert.ok(adoptedIndicator('窗口 1'))
     assert.equal(byName('合入主线 · 窗口 1'), undefined)
@@ -4538,17 +4772,17 @@ async function exerciseComparisonClient({ mergeOnly = false, orderOnly = false, 
       source: { cwd: routeA.cwd, branch: 'candidate-a', head: 'abc12345' }, target: { ...release, head: 'abc12345' },
       startedAt: date, appliedAt: date, status: 'applied', verification: { status: 'pending', sourceAtSeq: 10 } }
     saveProjectRun({ ...projectRuns.get(mergeRun.id), merges: [mergeReceipt] })
-    await [...intervals.values()].at(-1)()
+    await pollWorkbench()
     await settle()
     render()
     assert.ok(byText('目标分支待复测', 'span'))
     saveProjectRun({ ...projectRuns.get(mergeRun.id), merges: [{ ...mergeReceipt, verification: { status: 'passed', sourceAtSeq: 10 } }] })
-    await [...intervals.values()].at(-1)()
+    await pollWorkbench()
     await settle()
     assert.ok(byText('目标分支复测通过', 'span'))
     saveProjectRun({ ...projectRuns.get(mergeRun.id), merges: [{ ...mergeReceipt, targetChanged: true,
       verification: { status: 'passed', sourceAtSeq: 10 } }] })
-    await [...intervals.values()].at(-1)()
+    await pollWorkbench()
     await settle()
     assert.ok(byText('目标代码已变化，需重新复测', 'span'))
     assert.equal(byText('目标分支复测通过', 'span'), undefined)
@@ -4644,16 +4878,33 @@ async function exerciseComparisonClient({ mergeOnly = false, orderOnly = false, 
     byText('完成').props.onClick()
     render()
     worktreeGitStatus = {
-      [routeA.sessionId]: { branch: 'work/a', commit: 'next-commit-a', includedInTarget: false, changed: 0, conflicts: 0, files: [] },
+      [routeA.sessionId]: { branch: 'work/a', commit: 'abc12345', includedInTarget: true, changed: 0, conflicts: 0, files: [] },
       [routeB.sessionId]: { branch: 'work/b', commit: 'abc12345', includedInTarget: true, changed: 0, conflicts: 0, files: [] },
       'candidate-c': { branch: 'work/c', commit: 'abc12345', includedInTarget: true, changed: 0, conflicts: 0, files: [] },
     }
     await [...gitStatusIntervals.values()].at(-1)()
     await settle()
-    byName('合入提交到目标分支').props.onClick()
+    const openFreshMerge = byName('合入提交到目标分支')
+    assert.ok(openFreshMerge, 'a cached all-merged state must still allow a fresh check')
+    worktreeGitStatus[routeA.sessionId] = { ...worktreeGitStatus[routeA.sessionId], commit: 'next-commit-a', includedInTarget: false }
+    const beforeFreshMerge = requests.length
+    openFreshMerge.props.onClick()
     await settle()
-    assert.deepEqual(integrationCalls('preview').at(-1).payload.routeIds, ['a'],
-      'new commits on an already merged window branch become eligible again without recreating its worktree')
+    const freshReads = requests.slice(beforeFreshMerge)
+      .filter(({ method }) => method === 'comparison.git.status' || method === 'comparison.git.integration.preview')
+    assert.deepEqual(freshReads.slice(0, 2).map(({ method }) => method), ['comparison.git.status', 'comparison.git.integration.preview'])
+    assert.deepEqual(freshReads[1].payload.routeIds, ['a'],
+      'the first preview includes new commits before the next periodic refresh')
+    assert.ok(byName('合入 窗口 2').props.checked)
+    assert.equal(byName('合入 窗口 3'), undefined)
+    worktreeGitStatus[routeB.sessionId] = { ...worktreeGitStatus[routeB.sessionId], commit: 'next-commit-b', includedInTarget: false }
+    await [...gitStatusIntervals.values()].at(-1)()
+    await settle()
+    assert.ok(byName('合入 窗口 2').props.checked)
+    assert.equal(byName('合入 窗口 3').props.checked, false, 'refreshed candidates do not change the open selection')
+    byName('合入 窗口 3').props.onChange()
+    await settle()
+    assert.deepEqual(integrationCalls('preview').at(-1).payload.routeIds, ['a', 'b'])
     byText('取消').props.onClick()
     await settle()
     layout.selectPanel(null)
@@ -5066,7 +5317,7 @@ async function exerciseComparisonClient({ mergeOnly = false, orderOnly = false, 
         const expanded = projectRuns.get(id)
         saveProjectRun({...expanded, routes: expanded.routes.map(route => route.phase === 'pending'
           ? {...route, phase: 'idle', cwd: expanded.sourceCwd + '/' + route.id} : route)})
-        await [...intervals.values()].at(-1)()
+        await pollWorkbench()
         await settle()
         assert.equal(byName('广播给 窗口 1').props.checked, false)
         for (const index of [2, 3, 4, 5, 6]) assert.equal(byName(`广播给 窗口 ${index}`).props.checked, true)

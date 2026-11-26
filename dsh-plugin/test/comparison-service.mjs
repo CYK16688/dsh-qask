@@ -3442,15 +3442,38 @@ test('resumes an uncertain target on its original request id when the original a
   const run = await settledStart(service, input)
   const first = run.routes[0]
   const submission = { clientRequestId: 'unknown-admission', routeIds: [first.id], text: 'Keep the original native request' }
+  const reserved = await service.reserveFollowup(run.id, submission)
+  assert.equal(reserved.routes[0].dispatches.at(-1).uncertainSince, undefined)
   fake.admission.set(first.title, 'timeout')
   const timedOut = await service.followup(run.id, submission)
   const dispatch = timedOut.routes[0].dispatches.at(-1)
   assert.equal(dispatch.phase, 'uncertain')
-  fake.admission.delete(first.title)
+  assert.ok(Date.parse(dispatch.uncertainSince) >= Date.parse(dispatch.createdAt))
+
+  const oldUncertainty = new Date(Date.now() - 120_000).toISOString()
+  await service.store.update(db => {
+    const saved = db.runs.find(item => item.id === run.id).routes[0].dispatches.at(-1)
+    saved.createdAt = oldUncertainty
+    saved.uncertainSince = oldUncertainty
+  })
   const restarted = new ComparisonService({}, options)
+  const observed = await restarted.get(run.id)
+  assert.equal(observed.routes[0].dispatches.at(-1).uncertainSince, oldUncertainty)
+  const repeatedReceipt = (await restarted.followup(run.id, submission)).routes[0].dispatches.at(-1)
+  assert.equal(repeatedReceipt.phase, 'uncertain')
+  assert.equal(repeatedReceipt.requestId, dispatch.requestId)
+  assert.equal(repeatedReceipt.uncertainSince, oldUncertainty)
+  const stillUncertain = await restarted.retryBroadcastTarget(run.id, submission.clientRequestId, first.id, dispatch.id)
+  const rechecked = stillUncertain.routes[0].dispatches.at(-1)
+  assert.equal(rechecked.phase, 'uncertain')
+  assert.equal(rechecked.requestId, dispatch.requestId)
+  assert.ok(Date.parse(rechecked.uncertainSince) > Date.parse(oldUncertainty))
+
+  fake.admission.delete(first.title)
   const resent = await restarted.retryBroadcastTarget(run.id, submission.clientRequestId, first.id, dispatch.id)
   assert.equal(resent.routes[0].dispatches.at(-1).requestId, dispatch.requestId)
   assert.equal(resent.routes[0].dispatches.at(-1).phase, 'queued')
+  assert.equal(resent.routes[0].dispatches.at(-1).uncertainSince, undefined)
   const sends = fake.deliveries.length
   await restarted.followup(run.id, submission)
   assert.equal(fake.deliveries.length, sends)

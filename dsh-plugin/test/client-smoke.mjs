@@ -149,6 +149,8 @@ if (process.argv[1] === new URL(import.meta.url).pathname) {
     useState: (initial) => [typeof initial === 'function' ? initial() : initial], useEffect() {},
   }, {
     AbortController,
+    setTimeout() { return 1 },
+    clearTimeout() {},
     setInterval(callback) { poll = callback; return 1 },
     clearInterval() {},
     async fetch(url, {body}) {

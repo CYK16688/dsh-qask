@@ -2,6 +2,7 @@
 import { BRAND_NAME } from '../../workbench-core/src/brand.js'
 import { setPlatformName } from '../../workbench-core/src/platform.js'
 import type { ReactHost } from '../../workbench-ui/src/comparison-client-helpers.js'
+import { subscribeToForeground } from '../../workbench-ui/src/foreground.js'
 import { createBroadcastComposer } from './broadcast-composer.js'
 import { createBroadcastSuggestions } from './broadcast-suggestions.js'
 import { createBroadcastVoiceInput } from './broadcast-voice.js'
@@ -21,7 +22,9 @@ declare const require: (id: string) => ReactHost
 declare const __MULTIPANE_CSS__: string
 const G: any = globalThis
 const API_PREFIX = '/multipane/api'
-const POLL_INTERVAL_MS = 2_000
+const ACTIVE_NOTIFICATION_REFRESH_MS = 2_000
+const IDLE_NOTIFICATION_REFRESH_MS = 10_000
+const UNKNOWN_NOTIFICATION_GRACE_MS = 60_000
 const workbenchMutationMethods = new Set([
   'comparison.start', 'comparison.standalone.open', 'comparison.restore',
   'comparison.forget', 'comparison.dismiss', 'comparison.dismiss.cleanup',
@@ -490,19 +493,25 @@ export function apply(ctx: any): void {
 
   const panelInfo = ctx.layout?.panelInfo
   const sessionList = ctx.sessions?.list
-  if (G.document?.body && typeof ctx.effect === 'function') {
+  if (typeof ctx.effect === 'function') {
     ctx.inject?.(['uiSession'], (scope: any) => {
       scope.effect(() => {
+        function onSessionStatus(): void {
+          updateVisibility()
+          refreshWorkbenchCompletionStatus()
+        }
         sessionStatus = scope.get('uiSession')?.sessionStatus
-        const unsubscribe = sessionStatus?.subscribe(refreshWorkbenchCompletionStatus)
-        refreshWorkbenchCompletionStatus()
+        const unsubscribe = sessionStatus?.subscribe(onSessionStatus)
+        onSessionStatus()
         return () => {
           unsubscribe?.()
           sessionStatus = undefined
-          refreshWorkbenchCompletionStatus()
+          onSessionStatus()
         }
       }, 'multipane: sidebar session status')
     })
+  }
+  if (G.document?.body && typeof ctx.effect === 'function') {
     ctx.effect(() => {
       const workspaceList = (ctx.get?.('workspaces') ?? ctx.workspaces)?.list
       const sidebar = mountProjectWorkbenchSidebar({
@@ -620,62 +629,160 @@ export function apply(ctx: any): void {
     ctx.effect(() => {
       const controller = new G.AbortController()
       const cursors = new Map<string, string>()
-      let polling = false
+      let activeRead: AbortController | undefined
+      let requested = false
+      let wakeScheduled = false
       let visible: string | undefined
+      let lastVisibleSource: string | undefined
       let visibleSince = Date.now()
       let visibilityVersion = 0
+      let waitingForSource = false
+      let observation = new Map<string, { running?: boolean; completionUnread?: boolean }>()
+      let unknownSince: number | undefined
+      let unknownTimer: ReturnType<typeof setTimeout> | undefined
+      let interval: ReturnType<typeof setInterval> | undefined
+      let intervalDelay: number | undefined
+
       function visibleSource(): string | undefined {
         if (G.document?.visibilityState === 'hidden') return undefined
         const panel = panelInfo.getSnapshot().activePanelId
         if (panel === null) return activeSession(sessionList.getSnapshot())
         if (panel === PANEL_ID) return visibleWorkbenchSession
       }
-      function trackVisibility(): void {
-        const source = visibleSource()
-        if (source === visible) return
-        visible = source
-        visibleSince = Date.now()
-        visibilityVersion++
+
+      function schedulePoll(): void {
+        const inForeground = Boolean(visible) && foreground.isActive()
+        const statuses = [...observation.values()]
+        const active = waitingForSource || statuses.some(status => status.running === true)
+        const now = Date.now()
+        const unknown = !active && statuses.some(status => status.running === undefined)
+        unknownSince = unknown ? unknownSince ?? now : undefined
+        const remainingGrace = unknownSince === undefined ? 0 : UNKNOWN_NOTIFICATION_GRACE_MS - (now - unknownSince)
+        if (inForeground && remainingGrace > 0) {
+          unknownTimer ??= G.setTimeout(() => {
+            unknownTimer = undefined
+            schedulePoll()
+          }, remainingGrace)
+        } else if (unknownTimer !== undefined) {
+          G.clearTimeout(unknownTimer)
+          unknownTimer = undefined
+        }
+        const fast = active || remainingGrace > 0
+        const delay = inForeground ? fast ? ACTIVE_NOTIFICATION_REFRESH_MS : IDLE_NOTIFICATION_REFRESH_MS : undefined
+        if (delay === intervalDelay) return
+        G.clearInterval(interval)
+        interval = delay === undefined ? undefined : G.setInterval(pollNotifications, delay)
+        intervalDelay = delay
       }
-      updateVisibility = trackVisibility
-      const unsubscribeSessions = sessionList.subscribe?.(trackVisibility)
-      G.document?.addEventListener('visibilitychange', trackVisibility)
-      trackVisibility()
-      async function poll(): Promise<void> {
-        if (polling) return
+
+      function trackVisibility(): boolean {
+        const source = visibleSource()
+        const sameSource = source === visible
+        // The current source can briefly disappear as its workbench opens.
+        const changedSource = Boolean(source && source !== lastVisibleSource)
+        if (source) lastVisibleSource = source
+        if (!sameSource) {
+          visible = source
+          visibleSince = Date.now()
+          visibilityVersion++
+          waitingForSource = false
+          unknownSince = undefined
+          G.clearTimeout(unknownTimer)
+          unknownTimer = undefined
+          requested = false
+          activeRead?.abort()
+        }
+        const previous = observation
+        observation = new Map()
+        if (source) {
+          const list: SessionList = sessionList.getSnapshot()
+          const statuses = sessionStatus?.getSnapshot()
+          const children = list.projectionsBySession?.[source]?.values?.subagentCatalog ?? []
+          for (const id of [source, ...children.map(child => child.id)]) {
+            const status = statuses?.get(id)
+            const running = status?.running ?? list.byId?.[id]?.running
+            observation.set(id, {
+              running: running === false && id === source && nativeDraftActions.readNativeDraft(id) === 'busy' ? true : running,
+              completionUnread: status?.completionUnread,
+            })
+          }
+        }
+        schedulePoll()
+        return changedSource || (sameSource && [...observation].some(([id, status]) => {
+          const before = previous.get(id)
+          return Boolean(before && ((before.running === true && status.running === false) ||
+            (!before.completionUnread && status.completionUnread)))
+        }))
+      }
+
+      function requestPoll(): void {
+        if (!visible || !foreground.isActive() || controller.signal.aborted) return
+        requested = true
+        if (wakeScheduled || activeRead) return
+        wakeScheduled = true
+        void Promise.resolve().then(() => {
+          wakeScheduled = false
+          if (requested) return pollNotifications()
+        })
+      }
+
+      async function pollNotifications(): Promise<void> {
+        if (activeRead || !foreground.isActive() || controller.signal.aborted) return
         trackVisibility()
         const sourceSessionId = visible
         if (!sourceSessionId) return
+        requested = false
         const since = visibleSince
         const version = visibilityVersion
         const panel = panelInfo.getSnapshot().activePanelId
         const priorIntentKey = workbenchIntent?.key
-        polling = true
+        const read = new G.AbortController()
+        activeRead = read
         try {
           const signal = G.AbortSignal?.any
-            ? G.AbortSignal.any([controller.signal, G.AbortSignal.timeout(10_000)]) : controller.signal
+            ? G.AbortSignal.any([read.signal, G.AbortSignal.timeout(10_000)]) : read.signal
           const reply = await callHost('comparison.notifications', { sourceSessionId, since: cursors.get(sourceSessionId) }, signal)
-          if (!reply.ok || signal.aborted) return
+          const stillVisible = foreground.isActive() && visibleSource() === sourceSessionId && visibilityVersion === version &&
+            panelInfo.getSnapshot().activePanelId === panel && workbenchIntent?.key === priorIntentKey
+          if (!reply.ok || signal.aborted || !stillVisible) return
           const notice = reply.value?.run
+          const canOpen = notice?.sourceSessionId === sourceSessionId && notice.phase !== 'cancelled' &&
+            typeof notice.id === 'string' && Date.parse(notice.createdAt) >= since && !handledNotifications.has(notice.id)
           // The source composer can still restore its panel while the tool turn ends.
           // Wait for the source boundary unless there is already a choice or error the user can act on.
-          if (notice && !notice.gitSetupRequired && (notice.phase === 'waiting_source' ||
+          const waitsForBoundary = notice && !notice.gitSetupRequired && (notice.phase === 'waiting_source' ||
             (notice.phase !== 'waiting_layout' && notice.phase !== 'needs_attention' && notice.phase !== 'cancelled'
-              && !Number.isSafeInteger(notice.sourceAtSeq)))) return
+              && !Number.isSafeInteger(notice.sourceAtSeq)))
+          waitingForSource = Boolean(canOpen && waitsForBoundary)
+          schedulePoll()
+          if (waitsForBoundary) return
           if (typeof reply.value?.cursor === 'string') cursors.set(sourceSessionId, reply.value.cursor)
-          if (visibleSource() !== sourceSessionId || visibilityVersion !== version
-            || panelInfo.getSnapshot().activePanelId !== panel || workbenchIntent?.key !== priorIntentKey) return
-          if (notice?.sourceSessionId === sourceSessionId && notice.phase !== 'cancelled' && typeof notice.id === 'string'
-            && Date.parse(notice.createdAt) >= since
-            && !handledNotifications.has(notice.id)) openComparison(sourceSessionId, notice.id, false, true)
-        } finally { polling = false }
+          if (canOpen) openComparison(sourceSessionId, notice.id, false, true)
+        } finally {
+          activeRead = undefined
+          if (requested) requestPoll()
+        }
       }
-      const timer = G.setInterval(poll, POLL_INTERVAL_MS)
+
+      const foreground = subscribeToForeground(() => {
+        trackVisibility()
+        requestPoll()
+      }, () => {
+        visibilityVersion++
+        requested = false
+        activeRead?.abort()
+        trackVisibility()
+      })
+      updateVisibility = () => { if (trackVisibility()) requestPoll() }
+      const unsubscribeSessions = sessionList.subscribe?.(updateVisibility)
+      trackVisibility()
       return () => {
         controller.abort()
-        G.clearInterval(timer)
+        activeRead?.abort()
+        G.clearTimeout(unknownTimer)
+        G.clearInterval(interval)
         unsubscribeSessions?.()
-        G.document?.removeEventListener('visibilitychange', trackVisibility)
+        foreground.dispose()
         updateVisibility = () => {}
       }
     }, 'multipane: comparison notifications')

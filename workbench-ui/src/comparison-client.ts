@@ -3,7 +3,7 @@ import { loadBroadcastAttachments, saveBroadcastAttachments } from './broadcast-
 import { prepareBroadcastAttachments, type BroadcastComposerProps, type BroadcastFile } from './broadcast-composer.js'
 import type { BroadcastMode } from './host-contract.js'
 import { canCancelComparisonDispatch, comparisonAdoptionEligibility, hasRetainedWorktrees, hasWorkbenchCleanupRecovery, hasWorkbenchConversation,
-  inheritedWorkspaceReplyEnds, orderedWorkbenchWindowIds, worktreeDeletionNotice } from '../../workbench-core/src/comparison-types.js'
+  inheritedWorkspaceReplyEnds, orderedWorkbenchWindowIds, unfinishedComparisonPhases, worktreeDeletionNotice } from '../../workbench-core/src/comparison-types.js'
 import type {
   ComparisonMergeRecord, ComparisonIntegrationRecord, ComparisonMergeIntegration, ComparisonChild, ComparisonCleanupItem, ComparisonCleanupPreview, ComparisonDispatch,
   ComparisonDismissCleanupItem, ComparisonDismissCleanupResult,
@@ -25,6 +25,7 @@ import { verifiedTestStatus } from '../../workbench-core/src/test-evidence.js'
 import { canForgetWorkbench, createWorkbenchGroupList, lastViewedWorkbench, rememberWorkbench, WORKBENCHES_CHANGED_EVENT } from './workbench-groups.js'
 import { createSettingsOverlay } from './settings-overlay.js'
 import { createWebChatSitesEditor, normalizeWebChatSites, readWebChatSettings, saveWebChatSettings, type WebChatSite } from './web-chat-settings.js'
+import { subscribeToForeground } from './foreground.js'
 
 // Pure helpers, labels and view-model types now live in comparison-client-helpers.ts.
 import {
@@ -36,6 +37,82 @@ import type {
 import { ComparisonRequestError } from './comparison-client-helpers.js'
 import { currentWindowRound, hasComparableResult, windowReplyLabel } from './comparison-client-helpers.js'
 import type { TaskAdoptionRecovery } from './comparison-client-helpers.js'
+
+const ACTIVE_REFRESH_MS = 2_000
+const IDLE_REFRESH_MS = 10_000
+const GIT_REFRESH_MS = 12_000
+const REFRESH_TIMEOUT_MS = 12_000
+const UNCERTAIN_FAST_REFRESH_MS = 90_000
+
+function createVisibleRefresh(read: (signal: AbortSignal) => Promise<void>, blocked: () => boolean) {
+  const controller = new AbortController()
+  let reading = false
+  let requested = false
+
+  async function poll(): Promise<void> {
+    if (controller.signal.aborted || reading || blocked() || !foreground.isActive()) return
+    reading = true
+    requested = false
+    const signal = AbortSignal.any
+      ? AbortSignal.any([controller.signal, AbortSignal.timeout(REFRESH_TIMEOUT_MS)]) : controller.signal
+    try { await read(signal) }
+    finally { reading = false; resume() }
+  }
+
+  function resume(): void {
+    if (requested) void poll()
+  }
+
+  function request(): void {
+    // Keep one explicit refresh if a read or a mutation is already in progress.
+    requested = true
+    resume()
+  }
+
+  const foreground = subscribeToForeground(request)
+  return { poll, request, resume, signal: controller.signal, dispose() {
+    controller.abort()
+    foreground.dispose()
+  } }
+}
+
+function workbenchFastRefreshUntil(run: ComparisonRun, unconfirmedRoutes: Map<string, number>): number {
+  if (run.archivedAt || run.dismissedAt || run.phase === 'cancelled') {
+    unconfirmedRoutes.clear()
+    return 0
+  }
+  const mainline = run.mainline
+  let active = Boolean((!run.gitSetupRequired && (run.phase === 'preparing' || run.phase === 'waiting_source')) ||
+    mainline?.phase === 'running' || mainline?.phase === 'queued' || mainline?.children.some(child => child.active))
+  const observedRoutes = new Set<string>()
+  let deadline = 0
+  for (const route of run.routes) {
+    if (route.cleanedAt || route.releasedWorktree) continue
+    if (!route.detachedAt && route.phase !== 'uncertain' && route.phase !== 'needs-attachments' &&
+        unfinishedComparisonPhases.has(route.phase)) active = true
+    let hasUnconfirmedDispatch = false
+    for (const dispatch of route.dispatches) {
+      if (dispatch.result || !unfinishedComparisonPhases.has(dispatch.phase) || dispatch.phase === 'needs-attachments') continue
+      if (dispatch.phase === 'uncertain') {
+        hasUnconfirmedDispatch = true
+        const since = Date.parse(dispatch.uncertainSince ?? dispatch.createdAt)
+        if (Number.isFinite(since)) deadline = Math.max(deadline, since + UNCERTAIN_FAST_REFRESH_MS)
+      } else active = true
+    }
+    if (!route.detachedAt && route.phase === 'uncertain' && !hasUnconfirmedDispatch) {
+      // An incomplete record gets one bounded window to recover its dispatch.
+      const key = JSON.stringify([run.id, route.id, route.sessionId, route.attempt])
+      const since = unconfirmedRoutes.get(key) ?? Date.now()
+      observedRoutes.add(key)
+      unconfirmedRoutes.set(key, since)
+      deadline = Math.max(deadline, since + UNCERTAIN_FAST_REFRESH_MS)
+    }
+  }
+  for (const key of unconfirmedRoutes.keys()) {
+    if (!observedRoutes.has(key)) unconfirmedRoutes.delete(key)
+  }
+  return active ? Infinity : deadline
+}
 
 type IntegrationRequest = { ids: string[]; only?: string; merge?: ComparisonMergeIntegration;
   continuationResultId?: string; continueInTarget?: true; adoptionDecisionId?: string }
@@ -509,6 +586,7 @@ export function createComparisonWorkbench(React: ReactHost, {
     })
     const [showUnselected, setShowUnselected] = React.useState(initialPresentation?.showUnselected === true)
     const [gitStatus, setGitStatus] = React.useState<{ runId: string; sessions: Record<string, ComparisonGitStatus> } | null>(null)
+    const [gitStatusRevision, setGitStatusRevision] = React.useState(0)
     const [resizeReview, setResizeReview] = React.useState<ResizeReview | null>(null)
     const [versions, setVersions] = React.useState<Record<string, string>>(intent.webReturnView?.versions ?? {})
     const [broadcastId, setBroadcastId] = React.useState<string | null>(intent.webReturnView?.broadcastId ?? null)
@@ -544,6 +622,9 @@ export function createComparisonWorkbench(React: ReactHost, {
     const [working, setWorking] = React.useState(false)
     const [reload, setReload] = React.useState(0)
     const busy = React.useRef(false)
+    const snapshotRefresh = React.useRef<ReturnType<typeof createVisibleRefresh> | null>(null)
+    const gitRefresh = React.useRef<ReturnType<typeof createVisibleRefresh> | null>(null)
+    const lastTab = React.useRef(tab)
     const paneGrid = React.useRef<HTMLDivElement | null>(null)
     const paneOrderGesture = React.useRef<PaneOrderGesture | null>(null)
     const [paneOrderDrag, setPaneOrderDrag] = React.useState<{ id: string; target?: PaneOrderTarget } | null>(null)
@@ -604,6 +685,19 @@ export function createComparisonWorkbench(React: ReactHost, {
     // removed non-native rendering path with a single constant.
     const nativeWorkbench = true
     const mainline = currentRun?.mainline
+    const unconfirmedRoutes = React.useRef(new Map<string, number>())
+    const routeRefreshDeadline = currentRun ? workbenchFastRefreshUntil(currentRun, unconfirmedRoutes.current) : 0
+    const registrationDeadline = unconfirmedBroadcast?.uncertainSince === undefined ? 0
+      : unconfirmedBroadcast.uncertainSince + UNCERTAIN_FAST_REFRESH_MS
+    const fastRefreshUntil = !currentRun || broadcasting ? Infinity
+      : Math.max(registrationDeadline, routeRefreshDeadline)
+    const gitScope = currentRun && (tab === 'conversation' || currentRun.mergeTarget) ? JSON.stringify([
+      currentRun.mergeTarget?.cwd, currentRun.mergeTarget?.branch, currentRun.integrations?.length,
+      mainline?.sessionId, mainline?.cwd, mainline?.phase === 'unavailable', mainline?.result?.id,
+      currentRun.routes.map(route => [
+        route.sessionId, route.cwd, route.repoRoot, route.branch, Boolean(route.cleanedAt), Boolean(route.releasedWorktree), route.result?.id,
+      ]),
+    ]) : undefined
     const nativeMainlineRoute = currentRun?.nativeWorkbench && !standalone
       ? currentRun.routes.find(route => route.id === mainlineId && route.sessionId === sourceSessionId)
       : undefined
@@ -725,29 +819,25 @@ export function createComparisonWorkbench(React: ReactHost, {
     }, [standalone, currentRun?.layout, currentRun?.id, currentRun?.phase, currentRun?.dismissedAt, currentRun?.nativeWorkbench, currentRun?.sourceCwd, openRoutes.length])
 
     React.useEffect(() => {
-      if (!runId || (tab !== 'conversation' && !currentRun?.mergeTarget)) return
-      const document = G.document
-      const controller = new AbortController()
-      let pending = false
-      async function readStatus(): Promise<void> {
-        if (pending || document?.visibilityState === 'hidden') return
-        pending = true
+      if (!runId || !gitScope) return
+      const refresh = createVisibleRefresh(async signal => {
+        const version = requestVersion.current
         try {
-          const sessions = await call<Record<string, ComparisonGitStatus>>('git.status', { runId }, controller.signal)
-          if (!controller.signal.aborted) setGitStatus({ runId, sessions })
+          const sessions = await call<Record<string, ComparisonGitStatus>>('git.status', { runId }, signal)
+          if (!signal.aborted && version === requestVersion.current) setGitStatus({ runId, sessions })
         } catch {
-          if (!controller.signal.aborted) setGitStatus(null)
-        } finally { pending = false }
-      }
-      void readStatus()
-      const timer = G.setInterval(readStatus, 4000)
-      document?.addEventListener?.('visibilitychange', readStatus)
+          if (!refresh.signal.aborted && version === requestVersion.current) setGitStatus(null)
+        }
+      }, () => busy.current)
+      gitRefresh.current = refresh
+      refresh.request()
+      const timer = G.setInterval(refresh.poll, GIT_REFRESH_MS)
       return () => {
-        controller.abort()
+        gitRefresh.current = null
+        refresh.dispose()
         G.clearInterval(timer)
-        document?.removeEventListener?.('visibilitychange', readStatus)
       }
-    }, [runId, tab, currentRun?.phase, currentRun?.mergeTarget?.branch, currentRun?.integrations?.length])
+    }, [runId, gitScope, gitStatusRevision])
 
     React.useEffect(() => {
       if (!currentRun?.id) return
@@ -816,7 +906,14 @@ export function createComparisonWorkbench(React: ReactHost, {
       finally {
         busy.current = false
         setWorking(false)
+        snapshotRefresh.current?.resume()
+        gitRefresh.current?.resume()
       }
+    }
+
+    function invalidateGitStatus(): void {
+      setGitStatus(null)
+      setGitStatusRevision(revision => revision + 1)
     }
 
     function closeWorkbench(action?: 'keep' | 'discard'): void {
@@ -1087,35 +1184,50 @@ export function createComparisonWorkbench(React: ReactHost, {
 
     React.useEffect(() => {
       if (!runId) return
-      const document = G.document
-      const controller = new AbortController()
-      let reading = false
-      async function read(): Promise<void> {
-        if (reading || busy.current || document?.visibilityState === 'hidden') return
-        reading = true
+      const refresh = createVisibleRefresh(async signal => {
         const version = requestVersion.current
         try {
-          const signal = AbortSignal.any ? AbortSignal.any([controller.signal, AbortSignal.timeout(12_000)]) : controller.signal
           const value = await call<ComparisonRun>('get', { runId }, signal)
-          if (controller.signal.aborted || version !== requestVersion.current) return
+          if (signal.aborted || version !== requestVersion.current) return
           if (value.id !== runId || (standalone ? value.entry !== 'standalone' : value.sourceSessionId !== sourceSessionId)) {
             throw new Error('宿主返回了不同的对比记录。')
           }
           setRun(value)
           setPollError('')
         } catch (failure) {
-          if (!controller.signal.aborted && version === requestVersion.current) setPollError(errorText(failure))
-        } finally { reading = false }
-      }
-      void read()
-      const timer = G.setInterval(read, 2000)
-      document?.addEventListener?.('visibilitychange', read)
+          if (!refresh.signal.aborted && version === requestVersion.current) setPollError(errorText(failure))
+        }
+      }, () => busy.current)
+      snapshotRefresh.current = refresh
+      refresh.request()
       return () => {
-        controller.abort()
-        G.clearInterval(timer)
-        document?.removeEventListener?.('visibilitychange', read)
+        snapshotRefresh.current = null
+        refresh.dispose()
       }
     }, [runId, sourceSessionId, standalone, reload])
+
+    React.useEffect(() => {
+      if (!runId) return
+      const poll = () => snapshotRefresh.current?.poll()
+      const remaining = fastRefreshUntil - Date.now()
+      let timer = G.setInterval(poll, remaining > 0 ? ACTIVE_REFRESH_MS : IDLE_REFRESH_MS)
+      const downgrade = remaining > 0 && Number.isFinite(remaining) ? G.setTimeout(() => {
+        G.clearInterval(timer)
+        timer = G.setInterval(poll, IDLE_REFRESH_MS)
+      }, Math.min(remaining, UNCERTAIN_FAST_REFRESH_MS)) : undefined
+      return () => {
+        if (downgrade !== undefined) G.clearTimeout(downgrade)
+        G.clearInterval(timer)
+      }
+    }, [runId, fastRefreshUntil])
+
+    React.useEffect(() => {
+      if (tab === 'results' && lastTab.current !== 'results') {
+        snapshotRefresh.current?.request()
+        gitRefresh.current?.request()
+      }
+      lastTab.current = tab
+    }, [tab])
 
     React.useEffect(() => {
       if (!runId) return
@@ -1231,7 +1343,7 @@ export function createComparisonWorkbench(React: ReactHost, {
         const updated = await call<ComparisonRun>('worktree.resume', { runId, routeId: route.id })
         const resumed = updated.routes.find(item => item.id === route.id)
         if (!resumed || resumed.releasedWorktree) throw new Error('工作树尚未重建，请重试。')
-        setGitStatus(null)
+        invalidateGitStatus()
         setRun(updated)
         setGroupRevision(previous => previous + 1)
         if (resumed.detachedAt) onOpenSession?.(resumed.sessionId)
@@ -1250,6 +1362,7 @@ export function createComparisonWorkbench(React: ReactHost, {
     }
 
     function switchRun(id: string, continueRoute = false, restorePresentation = false): void {
+      requestVersion.current++
       continueOnOpen.current = continueRoute
       launchingRunId.current = undefined
       setGitLaunchNoticeId(undefined)
@@ -1437,7 +1550,7 @@ export function createComparisonWorkbench(React: ReactHost, {
       }
       setRun(updated)
       closeGitSetup()
-      setGitStatus(null)
+      invalidateGitStatus()
       setSelected([route.id])
       setResultStatus('独立工作树已就绪，可以在此窗口继续对话。')
       setGroupRevision(previous => previous + 1)
@@ -1686,14 +1799,16 @@ export function createComparisonWorkbench(React: ReactHost, {
         if (updated.id !== runId || !route) {
           throw new Error('宿主返回的工作树不属于当前窗口。')
         }
-        setGitStatus(null)
+        invalidateGitStatus()
         setRun(updated)
         if (operation === 'set') openRoute(route)
       }, (failure) => { throw failure })
     }
 
     function readProjectWorktrees(signal: AbortSignal) {
-      return call<ComparisonWorktreeOptions>('worktree.list', { runId }, signal)
+      const options = call<ComparisonWorktreeOptions>('worktree.list', { runId }, signal)
+      gitRefresh.current?.request()
+      return options
     }
 
     function createProjectWorktree(workspace: Extract<ComparisonWorkspaceChoice, {mode: 'create'}>) {
@@ -1893,7 +2008,11 @@ export function createComparisonWorkbench(React: ReactHost, {
       updateBroadcast(broadcastKey, previous => ({ ...previous, sending: true }))
       void mutate(async () => {
         try { await operation() }
-        finally { updateBroadcast(broadcastKey, previous => ({ ...previous, sending: false })) }
+        finally {
+          updateBroadcast(broadcastKey, previous => ({ ...previous, sending: false,
+            ...(previous.attempt && { attempt: { ...previous.attempt, uncertainSince: Date.now() } }),
+          }))
+        }
       })
     }
 
@@ -2050,7 +2169,7 @@ export function createComparisonWorkbench(React: ReactHost, {
         setAdopting(null)
         setSelected([mainlineId])
         setShowUnselected(false)
-        setGitStatus(null)
+        invalidateGitStatus()
         setHistoryRevision(previous => previous + 1)
         const complete = preview.kind === 'text' ? '所选方案已保存到主线上下文。' : ''
         setResultStatus([complete, value.cleanup?.removed.length ? `已删除 ${value.cleanup.removed.length} 个未选窗口。` : '',
@@ -2083,7 +2202,7 @@ export function createComparisonWorkbench(React: ReactHost, {
         setAdopting(null)
         setSelected([mainlineId])
         setShowUnselected(false)
-        setGitStatus(null)
+        invalidateGitStatus()
         setResultStatus('结果已保存到主线。')
         openMainline(true)
       }, failure => setTaskAdoption({ target: review.target, recovery: {}, error: errorText(failure) }))
@@ -2268,7 +2387,7 @@ export function createComparisonWorkbench(React: ReactHost, {
       }
       const plan = currentAdoptionCleanup() ?? recovery
       if (plan?.routeId === routeId && plan.decisionId === decisionId) rememberAdoptionCleanup(remainingAdoptionCleanup(plan, results))
-      setGitStatus(null)
+      invalidateGitStatus()
       setGroupRevision(previous => previous + 1)
       const run = await call<ComparisonRun>('get', { runId }).catch(() => undefined)
       if (run?.id === runId) setRun(run)
@@ -2299,7 +2418,7 @@ export function createComparisonWorkbench(React: ReactHost, {
             const resumed = run.routes.find(item => item.id === route.id)
             if (!resumed || resumed.releasedWorktree) throw new Error('工作树尚未重建，请重试。')
             setRun(run)
-            setGitStatus(null)
+            invalidateGitStatus()
             setGroupRevision(previous => previous + 1)
             candidate = resumed
           }
@@ -3108,7 +3227,7 @@ export function createComparisonWorkbench(React: ReactHost, {
                   h('ul', { className: cls('selection-list'), 'aria-label': '改动文件' },
                     ...step.files.map(path => h('li', { key: path }, h('code', null, path))))))
             })),
-          !review.ids.length && h('p', { role: 'status', className: cls('muted') }, '请选择要合入的窗口。'),
+          !review.ids.length && !working && !review.error && h('p', { role: 'status', className: cls('muted') }, '请选择要合入的窗口。'),
           dirty && !mainlineOnly && h('details', { open: true, className: cls('git-merge-preview') },
             h('summary', null, `未提交文件${dirty.truncated ? '（部分）' : ''}`),
             h('code', { className: cls('dialog-path') }, dirty.cwd),
@@ -3270,7 +3389,7 @@ export function createComparisonWorkbench(React: ReactHost, {
             throw new Error('宿主未返回完整的清理结果。')
           }
           setEndReview({ ...review, selections: new Set(), results })
-          setGitStatus(null)
+          invalidateGitStatus()
           setGroupRevision(previous => previous + 1)
           setReload(previous => previous + 1)
         } catch (failure) {
@@ -3621,35 +3740,58 @@ export function createComparisonWorkbench(React: ReactHost, {
       setResultNotice({ text: worktreeDeletionNotice(selected), temporary: true })
     }
 
-    function integrationCandidates(): ComparisonRoute[] {
-      const target = currentRun?.mergeTarget
-      if (!currentRun || !target?.branch || currentRun.archivedAt || currentRun.dismissedAt || currentRun.chatOnly) return []
-      return currentRun.routes.filter(route => route.id !== mainlineId && !route.cleanedAt && !route.releasedWorktree && !route.detachedAt &&
-        !route.pendingWorkspace && !route.implementationPreparation && route.cwd && (route.branch || route.id === adopted?.id) &&
-        (route.repoRoot ?? route.cwd) !== target.cwd &&
-        ['idle', 'completed', 'failed', 'interrupted', 'cancelled'].includes(route.phase) &&
-        (!directWorktreeCleanupOnly || canContinueAdoptedIntegration(route) || route.phase !== 'idle' || route.result || gitFor(route.sessionId)?.includedInTarget === false ||
-          (route.id === adopted?.id && Boolean(gitFor(route.sessionId)?.changed))))
+    function integrationCandidates(snapshot = currentRun, readGit = gitFor, includeIdle = false): ComparisonRoute[] {
+      const target = snapshot?.mergeTarget
+      if (!snapshot || !target?.branch || snapshot.archivedAt || snapshot.dismissedAt || snapshot.chatOnly) return []
+      return snapshot.routes.filter(route => {
+        const git = readGit(route.sessionId)
+        const selected = route.id === snapshot.selection?.routeId
+        return route.id !== mainlineId && !route.cleanedAt && !route.releasedWorktree && !route.detachedAt &&
+          !route.pendingWorkspace && !route.implementationPreparation && route.cwd && (route.branch || selected) &&
+          (route.repoRoot ?? route.cwd) !== target.cwd &&
+          ['idle', 'completed', 'failed', 'interrupted', 'cancelled'].includes(route.phase) &&
+          (includeIdle || !directWorktreeCleanupOnly || canContinueAdoptedIntegration(route, snapshot) || route.phase !== 'idle' ||
+            route.result || git?.includedInTarget === false || (selected && Boolean(git?.changed)))
+      })
     }
 
-    function canContinueAdoptedIntegration(route: ComparisonRoute): boolean {
+    function canContinueAdoptedIntegration(route: ComparisonRoute, snapshot = currentRun): boolean {
       const result = route.result ?? route.restoredResult
-      return Boolean(directWorktreeCleanupOnly && standalone && currentRun?.nativeWorkbench && !currentRun.chatOnly &&
-        currentRun.selection?.routeId === route.id && currentRun.selection.sessionId === route.sessionId &&
-        (!result || (result.id === currentRun.selection.resultId)))
+      return Boolean(directWorktreeCleanupOnly && standalone && snapshot?.nativeWorkbench && !snapshot.chatOnly &&
+        snapshot.selection?.routeId === route.id && snapshot.selection.sessionId === route.sessionId &&
+        (!result || result.id === snapshot.selection.resultId))
     }
 
-    function integrationContinuationResult({ ids, merge }: IntegrationRequest): string | undefined {
-      if (!standalone || !currentRun?.nativeWorkbench || currentRun.chatOnly || merge?.decisionId || ids.length !== 1) return
-      const route = singleMergeRoutes.find(item => item.id === ids[0])
+    function integrationContinuationResult({ ids, merge }: IntegrationRequest, snapshot = currentRun,
+      candidates = singleMergeRoutes): string | undefined {
+      if (!standalone || !snapshot?.nativeWorkbench || snapshot.chatOnly || merge?.decisionId || ids.length !== 1) return
+      const route = candidates.find(item => item.id === ids[0])
       return route?.result?.status === 'completed' ? route.result.id : undefined
     }
 
-    function readIntegration({ ids, only, merge, continuationResultId, continueInTarget, deleteMergedWorktrees,
-      alternatives: previousAlternatives, preview: previousPreview }: IntegrationReview): void {
-      if (busy.current) return
-      const checkAlternatives = supportsWorkbenchCleanup && only && adopted?.id === only && currentRun?.nativeWorkbench &&
-        currentRun.routes.some(route => route.id !== only && route.id !== mainlineId && !route.purgedAt && route.cwd)
+    function pendingIntegrationRoutes(snapshot: ComparisonRun | null, candidates: ComparisonRoute[], readGit = gitFor): ComparisonRoute[] {
+      const latest = snapshot?.integrations?.at(-1)
+      const target = snapshot?.mergeTarget
+      const landed = latest && !latest.targetChanged && latest.target.cwd === target?.cwd &&
+        latest.target.branch === target?.branch ? latest.sources : []
+      return candidates.filter(route => {
+        const git = readGit(route.sessionId)
+        const commit = git?.commit
+        return !(git?.includedInTarget ?? Boolean(commit && landed.some(source =>
+          source.routeId === route.id && source.commit.startsWith(commit))))
+      })
+    }
+
+    function uniqueIntegrationIds(candidates: ComparisonRoute[]): string[] {
+      return candidates.filter((route, index) => candidates.findIndex(
+        other => (other.repoRoot ?? other.cwd) === (route.repoRoot ?? route.cwd)) === index).map(route => route.id)
+    }
+
+    async function loadIntegration({ ids, only, merge, continuationResultId, continueInTarget, deleteMergedWorktrees,
+      alternatives: previousAlternatives, preview: previousPreview }: IntegrationReview, snapshot: ComparisonRun,
+      isCurrent: () => boolean): Promise<void> {
+      const checkAlternatives = supportsWorkbenchCleanup && only && snapshot.selection?.routeId === only && snapshot.nativeWorkbench &&
+        snapshot.routes.some(route => route.id !== only && route.id !== mainlineId && !route.purgedAt && route.cwd)
       const alternatives: WindowCleanupReview | undefined = checkAlternatives ? { selections: new Set(),
         ...(directWorktreeCleanupOnly && { branchSelections: new Set<string>() }) } : undefined
       const review = { ids, only, merge, continuationResultId, continueInTarget, deleteMergedWorktrees, alternatives }
@@ -3657,49 +3799,93 @@ export function createComparisonWorkbench(React: ReactHost, {
       const showingOptions = directWorktreeCleanupOnly && only && previousPreview?.canApply
       setIntegration(showingOptions ? { ...review, preview: previousPreview, alternatives: previousAlternatives ?? alternatives } : review)
       if (!ids.length) return
-      void mutate(async () => {
-        const preview = await call<IntegrationPreview>('git.integration.preview', { runId, routeIds: ids, ...(merge ? { merge } : {}),
-          ...(continuationResultId ? { continuationResultId } : {}), ...(continueInTarget ? { continueInTarget } : {}) })
-        if (!alternatives || !only) {
-          setIntegration({ ...review, preview })
-          return
-        }
-        if (!preview.target.head) {
-          setIntegration({ ...review, preview, alternatives: { ...alternatives, error: '请先核对目标分支，再查看其他窗口的清理清单。' } })
-          return
-        }
+      const preview = await call<IntegrationPreview>('git.integration.preview', { runId: snapshot.id, routeIds: ids, ...(merge ? { merge } : {}),
+        ...(continuationResultId ? { continuationResultId } : {}), ...(continueInTarget ? { continueInTarget } : {}) })
+      if (!isCurrent()) return
+      if (!alternatives || !only) {
         setIntegration({ ...review, preview })
-        try {
-          const { items } = await call<{ items: ComparisonDismissCleanupItem[] }>('git.integration.alternatives.preview',
-            { runId, routeId: only, targetHead: preview.target.head })
-          if (!Array.isArray(items) || items.some(item => item.routeId === only)) {
-            throw new Error('宿主未返回有效的其他窗口清单。')
-          }
-          const approvals = new Map(previousAlternatives ? selectedWindowCleanupItems(previousAlternatives)
-            .map(item => [endCleanupItemKey(item), item]) : [])
-          const stillApproved = items.filter(item => {
-            const approved = approvals.get(endCleanupItemKey(item))
-            return canSelectEndCleanup(item) && approved && approved.fingerprint === item.fingerprint &&
-              approved.branchFingerprint === item.branchFingerprint && approved.canDeleteBranch === item.canDeleteBranch
-          })
-          const approvedKeys = stillApproved.map(endCleanupItemKey)
-          setIntegration({ ...review, preview, alternatives: { items, selections: new Set(approvedKeys),
-            ...(alternatives.branchSelections && { branchSelections: new Set(approvedKeys.filter(key => previousAlternatives?.branchSelections?.has(key))) }) } })
-        } catch (failure) {
-          setIntegration({ ...review, preview, alternatives: { ...alternatives, error: `暂时无法核对其他窗口。${errorText(failure)}` } })
+        return
+      }
+      if (!preview.target.head) {
+        setIntegration({ ...review, preview, alternatives: { ...alternatives, error: '请先核对目标分支，再查看其他窗口的清理清单。' } })
+        return
+      }
+      setIntegration({ ...review, preview })
+      try {
+        const { items } = await call<{ items: ComparisonDismissCleanupItem[] }>('git.integration.alternatives.preview',
+          { runId: snapshot.id, routeId: only, targetHead: preview.target.head })
+        if (!isCurrent()) return
+        if (!Array.isArray(items) || items.some(item => item.routeId === only)) {
+          throw new Error('宿主未返回有效的其他窗口清单。')
         }
-      }, failure => setIntegration({ ...review, alternatives: undefined, error: errorText(failure) }))
+        const approvals = new Map(previousAlternatives ? selectedWindowCleanupItems(previousAlternatives)
+          .map(item => [endCleanupItemKey(item), item]) : [])
+        const stillApproved = items.filter(item => {
+          const approved = approvals.get(endCleanupItemKey(item))
+          return canSelectEndCleanup(item) && approved && approved.fingerprint === item.fingerprint &&
+            approved.branchFingerprint === item.branchFingerprint && approved.canDeleteBranch === item.canDeleteBranch
+        })
+        const approvedKeys = stillApproved.map(endCleanupItemKey)
+        setIntegration({ ...review, preview, alternatives: { items, selections: new Set(approvedKeys),
+          ...(alternatives.branchSelections && { branchSelections: new Set(approvedKeys.filter(key => previousAlternatives?.branchSelections?.has(key))) }) } })
+      } catch (failure) {
+        if (isCurrent()) setIntegration({ ...review, preview, alternatives: { ...alternatives, error: `暂时无法核对其他窗口。${errorText(failure)}` } })
+      }
+    }
+
+    function readIntegration(request: IntegrationReview, opening?: { route?: ComparisonRoute; mainlineOnly: boolean }): void {
+      if (busy.current || !currentRun) return
+      if (opening) setIntegration(request)
+      void mutate(async () => {
+        const version = requestVersion.current
+        const isCurrent = () => projectMounted.current && version === requestVersion.current
+        let snapshot = currentRun
+        let review = request
+        try {
+          if (opening) {
+            const updated = await call<ComparisonRun>('get', { runId }, AbortSignal.timeout?.(REFRESH_TIMEOUT_MS))
+            if (!isCurrent()) return
+            if (updated.id !== runId || (standalone ? updated.entry !== 'standalone' : updated.sourceSessionId !== sourceSessionId)) {
+              throw new Error('宿主返回了不同的对比记录。')
+            }
+            const sessions = await call<Record<string, ComparisonGitStatus>>('git.status', { runId }, AbortSignal.timeout?.(REFRESH_TIMEOUT_MS))
+            if (!isCurrent()) return
+            setRun(updated)
+            setGitStatus({ runId, sessions })
+            snapshot = updated
+            const readGit = (id?: string) => id ? sessions[id] : undefined
+            const candidates = integrationCandidates(snapshot, readGit)
+            const route = opening.route
+            if (route) {
+              const source = candidates.find(candidate => candidate.id === route.id)
+              const selectedResult = (route.result ?? route.restoredResult)?.id
+              if (!source || source.sessionId !== route.sessionId || source.attempt !== route.attempt ||
+                  source.cwd !== route.cwd || source.repoRoot !== route.repoRoot ||
+                  (source.result ?? source.restoredResult)?.id !== selectedResult) {
+                throw new Error('所选窗口已变化，请重新核对。')
+              }
+              if (opening.mainlineOnly && canContinueAdoptedIntegration(source, snapshot)) {
+                review = { ...review, continueInTarget: true, continuationResultId: integrationContinuationResult(review, snapshot, candidates) }
+              }
+            } else {
+              const ids = uniqueIntegrationIds(pendingIntegrationRoutes(snapshot, candidates, readGit))
+              if (!ids.length) throw new Error('暂时无法合入。')
+              review = { ...review, ids }
+            }
+          }
+          await loadIntegration(review, snapshot, isCurrent)
+        } catch (failure) {
+          if (isCurrent()) setIntegration({ ...review, preview: undefined, alternatives: undefined, error: errorText(failure) })
+        }
+      })
     }
 
     function openIntegration(route?: ComparisonRoute, mainlineOnly = false): void {
+      if (busy.current) return
       integrationTrigger.current = G.document?.activeElement
-      const request: IntegrationRequest = { ids: route ? [route.id] : allMergeIds,
+      const request: IntegrationRequest = { ids: route ? [route.id] : [],
         only: !directWorktreeCleanupOnly || mainlineOnly ? route?.id : undefined }
-      if (mainlineOnly && route && canContinueAdoptedIntegration(route)) {
-        request.continueInTarget = true
-        request.continuationResultId = integrationContinuationResult(request)
-      }
-      readIntegration(request)
+      readIntegration(request, { route, mainlineOnly })
     }
 
     function windowMenuButton(label: string, action: () => void, props: Record<string, unknown> = {}): any {
@@ -3767,7 +3953,7 @@ export function createComparisonWorkbench(React: ReactHost, {
         setConflictHandoff(null)
         try { browserStorage()?.setItem('dsh-multipane:merge-conflict:' + runId, '') } catch {}
       }
-      setGitStatus(null)
+      invalidateGitStatus()
       const merged = result.steps.filter(step => step.status === 'merged').length
       const summary = current.continueInTarget && result.steps.every(step => step.status === 'included')
         ? '已确认所选窗口的提交在主线分支中。'
@@ -3828,7 +4014,7 @@ export function createComparisonWorkbench(React: ReactHost, {
             !items.every(item => results.some(outcome => outcome.routeId === item.routeId && typeof outcome.directoryRemoved === 'boolean'))) {
           throw new Error('宿主未返回完整的清理结果。')
         }
-        setGitStatus(null)
+        invalidateGitStatus()
         setGroupRevision(previous => previous + 1)
         return { ...review, alternatives: { ...alternatives, results, error: undefined } }
       } catch (failure) {
@@ -4159,19 +4345,9 @@ export function createComparisonWorkbench(React: ReactHost, {
         currentRun.routes.some(route => !route.releasedWorktree && nativeCleanupCandidate(currentRun, route)))
       : isolatedWorktree && currentRun.routes.some(route => (route.cwd && route.cwd !== currentRun.sourceCwd) || route.cleanedAt)))
     const singleMergeRoutes = integrationCandidates()
-    const latestIntegration = currentRun?.integrations?.at(-1)
-    const defaultTarget = currentRun?.mergeTarget
-    const landed = latestIntegration && !latestIntegration.targetChanged && latestIntegration.target.cwd === defaultTarget?.cwd &&
-      latestIntegration.target.branch === defaultTarget?.branch ? latestIntegration.sources : []
-    const mergeableRoutes = singleMergeRoutes.filter(route => {
-      const git = gitFor(route.sessionId)
-      const commit = git?.commit
-      return !(git?.includedInTarget ?? Boolean(commit && landed.some(source =>
-        source.routeId === route.id && source.commit.startsWith(commit))))
-    })
-    const allMergeIds = mergeableRoutes.filter((route, index) => mergeableRoutes.findIndex(
-      other => (other.repoRoot ?? other.cwd) === (route.repoRoot ?? route.cwd)) === index).map(route => route.id)
-    const canPreviewIntegration = allMergeIds.length >= 1
+    const mergeableRoutes = pendingIntegrationRoutes(currentRun, singleMergeRoutes)
+    const allMergeIds = uniqueIntegrationIds(mergeableRoutes)
+    const canPreviewIntegration = integrationCandidates(currentRun, gitFor, true).length > 0
     const batchNotice = currentRun && (['waiting_source', 'waiting_layout', 'preparing', 'needs_attention'].includes(currentRun.phase)
       || currentRun.error || currentRun.contextPartial || attachmentProgress
       || currentRun.routes.some((route) => route.phase === 'needs-attachments'))

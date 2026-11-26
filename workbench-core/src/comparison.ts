@@ -1611,9 +1611,10 @@ export class ComparisonService {
   private async send(id: string, routeId: string, question: string, mode: 'queue' | 'steer', receipts?: string[], initial = false,
     purpose?: 'implementation', broadcastId?: string, implementationDecisionId?: string): Promise<void> {
     const run = await this.read(id); const route = run.routes.find(c => c.id === routeId)!
+    const createdAt = now()
     const dispatch: ComparisonDispatch = {id: randomUUID(), requestId: randomUUID(), question, broadcastId,
       text: initial ? this.instruction(run, route, question) : question, mode, initial, purpose, implementationDecisionId,
-      hasAttachments: Boolean(receipts?.length), phase: 'uncertain', createdAt: now()}
+      hasAttachments: Boolean(receipts?.length), phase: 'uncertain', createdAt, uncertainSince: createdAt}
     await this.store.update(db => {
       if (implementationDecisionId) assertImplementationSelection(db, id, routeId, route.sessionId, implementationDecisionId)
       const saved = db.runs.find(item => item.id === id)!
@@ -1634,6 +1635,9 @@ export class ComparisonService {
       if (phase === 'cancelled' && dispatch.phase === 'not-sent') dispatch.cancelledBeforeAdmission = true
       if (reAdmitting) delete dispatch.cancelledBeforeAdmission
       if (reAdmitting || phase === 'cancelled' || phase === 'running') delete dispatch.admissionCancelRequested
+      if (phase === 'uncertain') {
+        if (dispatch.phase !== 'uncertain' || reAdmitting) dispatch.uncertainSince = now()
+      } else delete dispatch.uncertainSince
       dispatch.phase = phase
       dispatch.error = error
       if (route.dispatches.at(-1)?.id === dispatchId) {

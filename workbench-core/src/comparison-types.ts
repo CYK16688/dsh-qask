@@ -79,7 +79,7 @@ export interface ComparisonDispatch {
   broadcastId?: string
   cancelledBeforeAdmission?: boolean
   admissionCancelRequested?: boolean
-  phase: ComparisonRoutePhase; createdAt: string; error?: string; result?: ComparisonResult
+  phase: ComparisonRoutePhase; createdAt: string; uncertainSince?: string; error?: string; result?: ComparisonResult
   origin?: 'native'; initial?: boolean; hasAttachments?: boolean; effectiveText?: string
   nativeMessageId?: string; nativeAtSeq?: number
   purpose?: 'implementation'

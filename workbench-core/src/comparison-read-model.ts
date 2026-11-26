@@ -3,9 +3,10 @@
  * All persistence and native reads are injected via the narrow context below. */
 import { realpath } from 'node:fs/promises'
 import type { ComparisonDatabase } from './comparison-store.js'
-import type { ComparisonRun, WorkbenchGroup } from './comparison-types.js'
+import type { ComparisonRun, WorkbenchArchiveFilter, WorkbenchGroup } from './comparison-types.js'
+import { hasRetainedWorktrees, hasWorkbenchCleanupRecovery } from './comparison-types.js'
 import { ownsSession, workbenchMembers, workbenchGroup, workbenchTitleLine, workbenchWorkspaceId,
-  activeSourceWorkbench, waitingForWorkbenchPreparation } from './comparison-helpers.js'
+  activeSourceWorkbench, waitingForWorkbenchPreparation, forgetRunBlocker } from './comparison-helpers.js'
 import type { ComparisonNative } from './host.js'
 
 export interface ReadModelContext {
@@ -28,7 +29,7 @@ export interface ReadModelContext {
 export interface ComparisonListEntry {
   id: string; entry: ComparisonRun['entry']; nativeWorkbench?: boolean; layout?: ComparisonRun['layout'];
   sourceSessionId: string; sourceCwd: string; dismissedAt?: string; question?: string; createdAt: string;
-  phase: ComparisonRun['phase']; selectedRouteId?: string
+  phase: ComparisonRun['phase']; selectedRouteId?: string; canForget?: boolean
 }
 
 export async function listWorkbenches(ctx: ReadModelContext, sourceSessionId: string, entry?: 'standalone', includeDrafts = false): Promise<{
@@ -38,43 +39,59 @@ export async function listWorkbenches(ctx: ReadModelContext, sourceSessionId: st
   const db = await ctx.store.read()
   const parent = db.runs.find(r => r.routes.some(c => ownsSession(c, sourceSessionId)))
   const taskId = parent?.taskId ?? sourceSessionId
-  const related = db.runs.filter(r => entry === 'standalone' ? r.entry === 'standalone' : r.entry !== 'standalone' && (r.taskId === taskId || r.sourceSessionId === sourceSessionId))
+  const related = db.runs.filter(r => !r.archivedAt && (entry === 'standalone' ? r.entry === 'standalone' :
+    r.entry !== 'standalone' && (r.taskId === taskId || r.sourceSessionId === sourceSessionId)))
   const published = includeDrafts ? related : (await Promise.all(related.map(async run =>
-    await ctx.workbenchConversation(run) ? run : undefined))).filter((run): run is ComparisonRun => run !== undefined)
+    run.keepClosedDraft || hasRetainedWorktrees(run) || hasWorkbenchCleanupRecovery(run) || await ctx.workbenchConversation(run)
+      ? run : undefined))).filter((run): run is ComparisonRun => run !== undefined)
+  const continuation = db.continuations[taskId]
+  const availableContinuation = db.runs.some(run => run.id === continuation?.runId && run.workbenchDeletion) ? undefined : continuation
   return {
     runs: published.reverse().map(r => ({id: r.id, entry: r.entry, nativeWorkbench: r.nativeWorkbench,
       layout: r.layout, sourceSessionId: r.sourceSessionId, sourceCwd: r.sourceCwd, dismissedAt: r.dismissedAt,
-      question: r.question, createdAt: r.createdAt, phase: r.phase, selectedRouteId: r.selection?.routeId})),
-    continuationSessionId: db.continuations[taskId]?.sessionId, continuationRunId: db.continuations[taskId]?.runId,
+      question: r.question, createdAt: r.createdAt, phase: r.phase, selectedRouteId: r.selection?.routeId,
+      canForget: !forgetRunBlocker(r, db)})),
+    continuationSessionId: availableContinuation?.sessionId, continuationRunId: availableContinuation?.runId,
   }
 }
 
-export async function listWorkbenchGroups(ctx: ReadModelContext, cwd?: string, sessionId?: string, includePending = false): Promise<WorkbenchGroup[]> {
+export async function listWorkbenchGroups(ctx: ReadModelContext, cwd?: string, sessionId?: string, includePending = false,
+  archiveFilter: WorkbenchArchiveFilter = 'active'): Promise<WorkbenchGroup[]> {
   await ctx.conversationSettled()
+  const canonicalPaths = new Map<string, string | undefined>()
+  async function canonicalPath(path: string): Promise<string | undefined> {
+    if (!canonicalPaths.has(path)) canonicalPaths.set(path, await realpath(path).catch(() => undefined))
+    return canonicalPaths.get(path)
+  }
   const directory = ctx.directory
-  const canonicalDirectory = directory ? await realpath(directory).catch(() => directory) : undefined
+  const canonicalDirectory = directory ? await canonicalPath(directory) : undefined
   const memberId = sessionId === undefined ? undefined : (typeof sessionId === 'string' && sessionId.length <= 240 ? sessionId : undefined)
   const archived = ctx.archivedSessionIds()
   const sourceTitles = new Map<string, string | undefined>()
   const projects = await ctx.workspaceProjects()
   const workspaceIds = new Map<string, string | undefined>()
   const groups: WorkbenchGroup[] = []
-  for (const run of (await ctx.store.read()).runs) {
-    if (directory && run.sourceCwd !== directory && run.sourceCwd !== canonicalDirectory) continue
+  const db = await ctx.store.read()
+  for (const run of db.runs) {
+    if (archiveFilter !== 'all' && Boolean(run.archivedAt) !== (archiveFilter === 'archived')) continue
+    if (directory && run.sourceCwd !== directory && run.sourceCwd !== canonicalDirectory &&
+        (!canonicalDirectory || await canonicalPath(run.sourceCwd) !== canonicalDirectory)) continue
     const members = workbenchMembers(run, archived)
     if (memberId && !members.some(member => member.sessionId === memberId)) continue
     const hasConversation = await ctx.workbenchConversation(run)
     const pendingPreparation = includePending && !hasConversation && Boolean(memberId) && activeSourceWorkbench(run, memberId!) &&
       waitingForWorkbenchPreparation(run)
-    if (!hasConversation && !pendingPreparation) continue
+    if (!hasConversation && !pendingPreparation && !run.archivedAt && !run.keepClosedDraft &&
+        !hasRetainedWorktrees(run) && !hasWorkbenchCleanupRecovery(run)) continue
     if (run.entry !== 'standalone' && !run.workbenchName && !sourceTitles.has(run.sourceSessionId)) {
       const title = ctx.sessionTitle(run.sourceSessionId)
       sourceTitles.set(run.sourceSessionId, workbenchTitleLine(title) || undefined)
     }
     if (!workspaceIds.has(run.sourceCwd)) {
-      workspaceIds.set(run.sourceCwd, await workbenchWorkspaceId(run.sourceCwd, projects))
+      workspaceIds.set(run.sourceCwd, await workbenchWorkspaceId(run.sourceCwd, projects, canonicalPath))
     }
     groups.push(workbenchGroup(run, members, {sourceTitle: sourceTitles.get(run.sourceSessionId), workspaceId: workspaceIds.get(run.sourceCwd),
+      canForget: !forgetRunBlocker(run, db),
       ...(pendingPreparation ? {pendingPreparation: true} : {})}))
   }
   return groups.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt) || b.createdAt.localeCompare(a.createdAt))

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdtemp, rm } from 'node:fs/promises'
+import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
@@ -16,9 +16,13 @@ const models = [
 
 function register(service) {
   const registered = new Map()
+  const options = new Map()
   const contexts = new Map()
   const listeners = new Map()
-  const tools = { register(tool) { registered.set(tool.name, tool) } }
+  const tools = { register(tool, registrationOptions) {
+    registered.set(tool.name, tool)
+    options.set(tool.name, registrationOptions)
+  } }
   const systemPrompt = { context(entry) { contexts.set(entry.name, entry) } }
   const services = { tools, systemPrompt }
   registerComparisonTools({
@@ -26,16 +30,10 @@ function register(service) {
     on: (name, listener) => listeners.set(name, listener),
   }, service)
   assert.deepEqual([...registered.keys()], ['start_comparison', 'get_comparison'])
-  return { start: registered.get('start_comparison'), get: registered.get('get_comparison'), contexts,
-    async renderContext(context) {
-      const assembly = { contexts: [...contexts.values()].map((entry) => ({
-        name: entry.name, interpolate: entry.interpolate, text: entry.text(context),
-      })) }
-      const accepted = await listeners.get('system-prompt/assemble')(assembly, context, async () => assembly)
-      // rc.1 refreshes the registered provider once more before sending.
-      const [entry] = accepted.contexts
-      assert.equal(entry.text, contexts.get(entry.name).text(context))
-      return entry.text
+  return {
+    start: registered.get('start_comparison'), get: registered.get('get_comparison'), contexts, listeners,
+    when(name, { agent, signal }) {
+      return options.get(name).when({ agent, signal })
     },
   }
 }
@@ -68,6 +66,9 @@ test('tool source and deduplication key come from the current durable user reque
   assert.deepEqual(start.parameters.required, ['question'])
   assert.equal(start.parameters.additionalProperties, false)
   assert.equal(Object.hasOwn(start.parameters.properties, 'sourceSessionId'), false)
+  assert.equal(start.parameters.properties.presetId.type, 'string')
+  assert.equal(start.parameters.properties.presetName.type, 'string')
+  assert.equal(start.parameters.properties.windowCount.type, 'integer')
   const events = activeEvents()
   const args = { question, presetId: 'saved', sourceSessionId: 'unrelated' }
   const first = await start.execute(args, execution(sourceId, events, 'call-one'))
@@ -84,6 +85,18 @@ test('tool source and deduplication key come from the current durable user reque
   await assert.rejects(start.execute(args, execution(sourceId, events, '')), /工具调用标识/)
   await assert.rejects(start.execute(args, { ...execution(), signal: AbortSignal.abort() }), { name: 'AbortError' })
   assert.equal(starts.length, 2)
+})
+
+test('the native launch tool asks for a native workbench and takes no mode switch', async () => {
+  const inputs = []
+  const {start} = register({native: {activateTools() {}, canCreateWorkbench: () => true}, async start(input) {
+    inputs.push(input)
+    return {id: 'mode', phase: 'waiting_layout', question, routes: []}
+  }})
+  for (const args of [{question}, {question, mode: 'plan'}, {question, mode: 'trial'}]) await start.execute(args, execution())
+  // An unknown/legacy mode argument is simply ignored — the tool no longer has a mode.
+  assert.deepEqual(inputs.map(input => [input.nativeWorkbench, input.requireGitChoice, input.mode]),
+    [[true, true, undefined], [true, true, undefined], [true, true, undefined]])
 })
 
 test('native child delegation cannot authorize comparison while an ordinary fork can', async () => {
@@ -206,65 +219,112 @@ test('query presents bounded source-owned result material and excludes unrelated
   assert.deepEqual(JSON.parse(get.output.render({}, response)[0].text), response)
 })
 
-test('native prompt context refreshes saved presets, policy, and adopted-route eligibility', async (t) => {
-  const directory = await mkdtemp(join(tmpdir(), 'qask-comparison-preset-context-'))
+test('DSH admits comparison tools per model step without injecting saved presets into the prompt', async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), 'qask-comparison-tool-access-'))
   t.after(() => rm(directory, { recursive: true, force: true }))
   const store = new ComparisonStore(directory)
-  const service = new ComparisonService({}, { store, native: { activateTools() {} }, validateModel: async () => {} })
-  const { start, contexts, renderContext } = register(service)
+  const native = {
+    activateTools() {},
+    canCreateWorkbench: () => true,
+    observe: async (sessionId) => ({ sessionId, cwd: directory, activeTurnStartSeq: 0,
+      latestCompletedSeq: null, queued: false, children: [], childrenKnown: true, events: activeEvents() }),
+  }
+  const service = new ComparisonService({}, { store, native, validateModel: async () => {} })
+  const tools = register(service)
+  const canStart = (exec) => tools.when('start_comparison', exec)
+  const canGet = (exec) => tools.when('get_comparison', exec)
+  const fresh = execution('fresh-mainline', [])
   const source = execution()
-  const context = contexts.get('qask:comparison-presets')
-  assert.equal(context.interpolate, false)
-  assert.equal(context.required, true)
-  assert.match(start.description, /省略 presetId 使用默认预设/)
-  const empty = await renderContext(source)
-  assert.deepEqual(JSON.parse(empty.split('\n')[1]), { automatic: 'explicit', defaultPresetId: null, presets: [] })
-  assert.match(empty, /尚无已保存的预设/)
+  assert.equal(tools.contexts.has('qask:comparison-presets'), false)
+  assert.equal(tools.listeners.has('system-prompt/assemble'), false)
+  assert.equal(await canStart(fresh), true)
+  assert.equal(await canGet(fresh), false)
 
-  const slots = models.map((model, index) => ({ title: '路线 ' + index, model, instruction: '交给路线的分工' }))
-  const preset = { id: 'parallel-fix', name: '双模型并行修复 {{literal}}', mode: 'trial', slots }
+  const preset = { id: 'parallel-fix', name: '双模型并行修复 {{literal}}', mode: 'plan',
+    slots: models.map((model, index) => ({ title: '路线 ' + index, model, instruction: '交给路线的分工' })) }
   const settings = { automatic: 'explicit', defaultPresetId: preset.id, presets: [preset] }
   await service.saveSettings(settings)
-  const configured = await renderContext(source)
-  assert.deepEqual(JSON.parse(configured.split('\n')[1]), {
-    automatic: 'explicit', defaultPresetId: preset.id,
-    presets: [{ ...preset, slots: slots.map(({ title, model }) => ({ title, model })) }],
-  })
-  assert.match(configured, /省略 presetId/)
-  assert.match(configured, /查找预设时仅使用以上数据/)
-  assert.match(configured, /两路各自试一遍/)
-  assert.match(configured, /无需说出插件名称/)
-  assert.match(configured, /在同一会话列举或比较方案/)
-  assert.match(configured, /只需要讨论或方案时，使用方案模式/)
-  assert.doesNotMatch(configured, /交给路线的分工/)
-  const child = execution('child')
-  Object.assign(child.agent.session.header, { origin: 'subagent', parentSession: sourceId })
-  assert.equal(await renderContext(child), '')
-  const fork = execution('ordinary-fork')
-  fork.agent.session.header.parentSession = sourceId
-  assert.equal(await renderContext(fork), configured)
+  assert.equal(await canStart(source), true)
+  assert.equal(await canGet(source), false)
+  assert.doesNotMatch(tools.start.description, /主动发起/)
+  assert.equal(JSON.stringify(tools.start).includes(preset.name), false)
+  assert.equal(JSON.stringify(tools.get).includes(preset.name), false)
 
-  const candidateId = 'session-comparison-route'
-  const oldCandidateId = 'session-comparison-prior-attempt'
+  const result = await tools.start.execute({ question }, source)
+  const [run] = (await store.read()).runs
+  assert.equal(run.id, result.runId)
+  assert.equal(run.nativeWorkbench, true)
+  assert.equal(run.presetId, preset.id)
+  assert.equal(await canGet(source), true)
+
+  const unrelated = execution('ordinary-fork')
+  unrelated.agent.session.header.parentSession = sourceId
+  assert.equal(await canStart(unrelated), true)
+  assert.equal(await canGet(unrelated), false)
+
+  const route = run.routes.find((route) => route.sessionId !== sourceId)
+  const candidate = execution(route.sessionId)
+  const priorAttempt = execution('session-comparison-prior-attempt')
   await store.update((db) => {
-    db.runs.push({ id: 'run', taskId: sourceId, routes: [{
-      id: 'route', sessionId: candidateId, priorAttempts: [{ sessionId: oldCandidateId }],
-    }] })
+    db.runs[0].routes.find((item) => item.id === route.id).priorAttempts = [{ sessionId: priorAttempt.agent.session.header.id }]
   })
-  const candidate = execution(candidateId)
-  assert.equal(await renderContext(candidate), '')
-  assert.equal(await renderContext(execution(oldCandidateId)), '')
-  await store.update((db) => { db.continuations[sourceId] = { sessionId: candidateId, runId: 'run', routeId: 'route' } })
-  assert.match(await renderContext(candidate), /双模型并行修复/)
+  assert.equal(await canStart(candidate), false)
+  assert.equal(await canStart(priorAttempt), false)
+  await store.update((db) => {
+    db.continuations[run.taskId] = { sessionId: route.sessionId, runId: run.id, routeId: route.id }
+  })
+  assert.equal(await canStart(candidate), true)
+  assert.equal(await canStart(priorAttempt), false)
+  const child = execution(route.sessionId)
+  Object.assign(child.agent.session.header, { origin: 'subagent', parentSession: sourceId })
+  assert.equal(await canStart(child), false)
+  assert.equal(await canGet(child), false)
 
   await service.saveSettings({ ...settings, automatic: 'proactive' })
-  const proactive = await renderContext(source)
-  assert.match(proactive, /可独立探索的不同路线/)
-  assert.match(proactive, /对比结果可能改变关键决策或验证重要结论/)
+  assert.equal(await canStart(source), true)
+  assert.match(tools.start.description, /主动发起/)
+  assert.equal(JSON.stringify(tools.start).includes(preset.name), false)
 
-  await service.saveSettings({ ...settings, automatic: 'manual', presets: [{ ...preset, name: '更新名称' }] })
-  const changed = await renderContext(source)
-  assert.match(changed, /更新名称/)
-  assert.match(changed, /仅在界面手动发起/)
-  assert.doesNotMatch(changed, /双模型并行修复|直接调用 start_comparison|可独立探索/)
+  await service.saveSettings({ ...settings, automatic: 'manual' })
+  assert.equal(await canStart(source), false)
+  assert.equal(await canGet(source), true)
+  assert.equal(await canGet(unrelated), false)
+  assert.equal((await tools.get.execute({ runId: run.id }, source)).runId, run.id)
+  await assert.rejects(tools.get.execute({ runId: run.id }, unrelated), /不属于当前任务/)
+
+  await service.saveSettings(settings)
+  assert.equal(await canStart(source), true)
+  assert.equal(await canGet(source), true)
+  await writeFile(join(store.directory, 'state.json'), '{invalid JSON')
+  assert.equal(await canStart(source), false)
+  assert.equal(await canGet(source), false)
+})
+
+test('DSH resolves a unique presetName to its saved ID and rejects missing or ambiguous names before start', async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), 'qask-comparison-preset-name-'))
+  t.after(() => rm(directory, { recursive: true, force: true }))
+  const store = new ComparisonStore(directory)
+  const calls = []
+  const native = { activateTools() {}, canCreateWorkbench: () => true }
+  const service = new ComparisonService({}, { store, native, validateModel: async () => {} })
+  service.start = async (input) => {
+    calls.push(input)
+    return { id: 'named-run', phase: 'waiting_layout', question: input.question, routes: [] }
+  }
+  const { start } = register(service)
+  const preset = { id: 'named-saved-id', name: '独立复核', mode: 'plan',
+    slots: models.map((model, index) => ({ title: '路线 ' + index, model, instruction: '' })) }
+  const defaultPreset = { ...preset, id: 'default-saved-id', name: '默认双路' }
+  const settings = { automatic: 'explicit', defaultPresetId: defaultPreset.id, presets: [defaultPreset, preset] }
+  await service.saveSettings(settings)
+
+  assert.equal((await start.execute({ question, presetName: preset.name, windowCount: 5 }, execution())).runId, 'named-run')
+  assert.deepEqual(calls.map((input) => input.presetId), [preset.id])
+  assert.equal(calls[0].windowCount, 5)
+  await assert.rejects(start.execute({ question, presetName: '不存在的预设' }, execution()), /找不到|未找到|不存在/)
+  assert.equal(calls.length, 1)
+
+  await service.saveSettings({ ...settings, presets: [...settings.presets, { ...preset, id: 'duplicate-saved-id' }] })
+  await assert.rejects(start.execute({ question, presetName: preset.name }, execution()), /重名|同名|多个|不唯一/)
+  assert.equal(calls.length, 1)
 })

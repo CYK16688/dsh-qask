@@ -62,9 +62,10 @@ let nextId = 0
 
 export function createWebChatSitesEditor(React: ReactHost) {
   const h = React.createElement
-  return function WebChatSitesEditor({ onCancel, onSave, value, onChange }: {
+  return function WebChatSitesEditor({ onCancel, onSave, value, onChange, discard }: {
     onCancel?(): void; onSave?(settings: WebChatSettings): void
     value?: WebChatSite[]; onChange?(sites: WebChatSite[]): void
+    discard?: { onDiscard(): void; onKeepEditing(): void }
   }): any {
     const [localSites, setLocalSites] = React.useState(() => readWebChatSettings().sites)
     const sites = value ?? localSites
@@ -103,8 +104,8 @@ export function createWebChatSitesEditor(React: ReactHost) {
       onSave?.(settings)
     }
 
-    return h(onChange ? 'div' : 'form', { className: 'dsh-web-chat__settings', 'aria-label': '常用网站',
-      ...(onChange ? {} : { onSubmit: save, noValidate: true }) },
+    return h(onSave ? 'form' : 'div', { className: 'dsh-web-chat__settings', 'aria-label': '常用网站',
+      ...(onSave ? { onSubmit: save, noValidate: true } : {}) },
       h('div', { className: 'dsh-comparison__settings-fields' },
         h('div', { className: 'dsh-web-chat__settings-toolbar' },
           h('select', { className: field, 'aria-label': '选择常用网站', value: '',
@@ -135,9 +136,11 @@ export function createWebChatSitesEditor(React: ReactHost) {
                 control('下移', '↓', () => move(index, 1), index === sites.length - 1),
                 control('移除', '×', () => { setSites(previous => previous.filter(item => item.id !== site.id)); setError('') })))
           }))),
-      !onChange && h('div', { className: 'dsh-comparison__settings-actions' },
+      onSave && h('div', { className: 'dsh-comparison__settings-actions' },
         error && h('span', { className: 'dsh-multipane__alert', role: 'alert' }, error),
-        h('button', { type: 'button', className: button, onClick: onCancel }, '取消'),
+        discard && h('span', { role: 'alert' }, '有未保存的修改。'),
+        h('button', { type: 'button', className: button, onClick: discard?.onDiscard ?? onCancel }, discard ? '放弃修改' : '取消'),
+        discard && h('button', { type: 'button', className: button, onClick: discard.onKeepEditing }, '继续编辑'),
         h('button', { type: 'submit', className: button + ' dsh-multipane__button--primary' }, '保存设置')))
   }
 }

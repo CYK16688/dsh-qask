@@ -206,7 +206,7 @@ test('redirects and nested frames are blocked before reading or writing any edit
     assert.deepEqual(view.clicks, [])
   }
   const redirect = fixture(chatGpt, { beforeSend: location => { location.pathname = '/auth/login' } })
-  assert.equal((await redirect.run(chatGpt)).status, 'blocked')
+  assert.equal((await redirect.run(chatGpt)).status, 'uncertain')
   assert.deepEqual(redirect.writes, [prompt])
   assert.deepEqual(redirect.clicks, [])
 })

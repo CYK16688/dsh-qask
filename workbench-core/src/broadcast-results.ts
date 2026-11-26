@@ -1,11 +1,19 @@
-import { execFile } from 'node:child_process'
 import { isAbsolute, relative, resolve, sep } from 'node:path'
-import { promisify } from 'node:util'
 import type { BroadcastMode, PaneTurnStatus } from './broadcast-types.js'
-import type { TestEvidence } from './test-evidence.js'
+import { platformName } from './platform.js'
+import { runGitText } from './safe-git.js'
+import { TEST_CHECKOUT_RECORD, type TestEvidence, type TestCheckoutVersion } from './test-evidence.js'
 
 export interface WorktreeBaseline { path: string; cwd: string; commit: string; dirty: boolean }
-export interface WorktreeDiff { patch?: string; files?: string[]; truncated?: boolean; note?: string; source?: 'dsh-turn' }
+type RoundFileStat = { path: string; added: number; removed: number } | { path: string; binary: true }
+export interface WorktreeDiff {
+  patch?: string
+  files?: string[]
+  stats?: RoundFileStat[]
+  truncated?: boolean
+  note?: string
+  source?: 'dsh-turn'
+}
 export interface BroadcastAttachment { name: string; type: string; size: number }
 export interface BroadcastTarget {
   paneId: string
@@ -78,6 +86,10 @@ export interface PersistedEvent {
     arguments?: unknown
     meta?: { exitCode?: number; cwd?: string }
     cwd?: string
+    checkout?: TestCheckoutVersion
+    command?: string
+    sessionId?: string
+    exitCode?: number
     jobId?: string
     owner?: string
     kind?: string
@@ -100,12 +112,12 @@ export function contentText(content: unknown): string | null {
   return parts.length ? parts.join('\n') : null
 }
 
-const shellTools = new Set(['bash', 'shell', 'terminal'])
+const shellTools = new Set(['bash', 'pwsh', 'shell', 'terminal'])
 const testInvocation = '(?:pytest|vitest|jest|ctest|rspec|node\\s+--test|(?:npm|pnpm|yarn|bun)\\s+(?:run\\s+)?test|(?:go|cargo|swift|dotnet)\\s+test|python\\d*\\s+-m\\s+(?:pytest|unittest)|make\\s+test)(?=$|[\\s;&|<>])'
 const knownTest = new RegExp('(?:^|[\\s;&|])' + testInvocation)
 const directTest = new RegExp('^' + testInvocation)
 
-function testCommand(data: NonNullable<PersistedEvent['data']>, expected?: string): { command: string; standalone: boolean } | undefined {
+export function testCommand(data: NonNullable<PersistedEvent['data']>, expected?: string): { command: string; standalone: boolean } | undefined {
   if (!data.name || !shellTools.has(data.name)) return
   try {
     const args = typeof data.arguments === 'string' ? JSON.parse(data.arguments) : data.arguments
@@ -120,6 +132,7 @@ function testCommand(data: NonNullable<PersistedEvent['data']>, expected?: strin
 
 interface RecordedTest {
   evidence: TestEvidence & { provenance: NonNullable<TestEvidence['provenance']> }
+  witnessed?: {cwd: string; exitCode: number; checkout: TestCheckoutVersion}
   result?: { message: PersistedMessage; seq?: number; meta?: NonNullable<PersistedEvent['data']>['meta'] }
 }
 
@@ -136,16 +149,18 @@ function finishTest(test: RecordedTest, jobExit?: number | null): TestEvidence {
   if (!result) return evidence
   const { message, seq, meta } = result
   const output = contentText(message.content) ?? ''
-  const toolExit = processExitCode(meta?.exitCode)
-  const conflicting = jobExit === null || (jobExit !== undefined && toolExit !== undefined && jobExit !== toolExit)
+  const witnessed = test.witnessed?.cwd === nativeCwd(meta?.cwd) ? test.witnessed : undefined
+  const toolExit = processExitCode(meta?.exitCode) ?? witnessed?.exitCode
+  const conflicting = (witnessed && toolExit !== witnessed.exitCode) || jobExit === null || (jobExit !== undefined && toolExit !== undefined && jobExit !== toolExit)
   const exitCode = conflicting ? undefined : toolExit ?? jobExit ?? undefined
   const status = !evidence.provenance.standalone || exitCode === undefined || (exitCode === 0 && message.isError)
     ? 'reported' : exitCode === 0 ? 'passed' : 'failed'
   const note = !evidence.provenance.standalone ? '命令包含组合、包装或其他操作，无法单独确认测试退出状态。'
     : conflicting || (exitCode === 0 && message.isError) ? '原生退出记录不一致。'
-    : exitCode === undefined ? 'DSH 未记录该命令的进程退出码。' : undefined
+    : exitCode === undefined ? platformName() + ' 未记录该命令的进程退出码。' : undefined
   return { ...evidence, status, output: output.length > 12000 ? `${output.slice(0, 12000)}\n…（输出已截断）` : output,
-    provenance: { ...evidence.provenance, cwd: nativeCwd(meta?.cwd) ?? evidence.provenance.cwd, resultSeq: seq, exitCode },
+    provenance: { ...evidence.provenance, cwd: nativeCwd(meta?.cwd) ?? evidence.provenance.cwd, resultSeq: seq, exitCode,
+      ...(witnessed && !conflicting ? {checkout: witnessed.checkout} : {}) },
     ...(note ? { note } : {}) }
 }
 
@@ -236,6 +251,12 @@ export function readBroadcastProgress(events: readonly (PersistedEvent | null)[]
         tests.set(callId, test)
       }
       if (event.type === 'tool/ptc-dispatch') test.result = { message: data, seq, meta: data.meta }
+    } else if (event.type === TEST_CHECKOUT_RECORD && options.sessionId && data.sessionId === options.sessionId) {
+      const test = data.callId && tests.get(data.callId)
+      const exitCode = processExitCode(data.exitCode)
+      if (test && !test.result && test.evidence.command === data.command && data.checkout && data.cwd && exitCode !== undefined) {
+        test.witnessed = {cwd: data.cwd, exitCode, checkout: data.checkout}
+      }
     } else if (event.type === 'job/registered' && options.sessionId && data.owner === options.sessionId &&
       data.kind && shellTools.has(data.kind) && data.jobId) {
       const callId = data.toolCall?.subCallId ?? data.toolCall?.callId
@@ -264,14 +285,13 @@ export function readBroadcastProgress(events: readonly (PersistedEvent | null)[]
   return { cancelled }
 }
 
-const exec = promisify(execFile)
 const visiblePaths = ['--', '.', ':(exclude,top).dsh/multipane', ':(exclude,top).worktrees']
 const maxPatch = 64_000
 
-async function git(cwd: string, args: string[]): Promise<string> {
-  const { stdout } = await exec('git', args, { cwd, timeout: 4000, maxBuffer: 256_000,
-    env: { ...process.env, GIT_OPTIONAL_LOCKS: '0' } })
-  return stdout
+// A pane's checkout is user-controlled, so every git call goes through the
+// shared hardened runner; keep the tight limits this read path always used.
+function git(cwd: string, args: string[]): Promise<string> {
+  return runGitText(cwd, args, { timeout: 4000, maxBytes: 256_000 })
 }
 
 export async function worktreeBaseline(cwd: string): Promise<WorktreeBaseline | undefined> {
@@ -291,7 +311,7 @@ export async function worktreeRoot(cwd: string): Promise<string | undefined> {
 
 interface DiffHunk { oldStart: number; oldLines: number; newStart: number; newLines: number; lines: string[] }
 export interface NativeWorkspaceChanges {
-  summary(sessionId: string, seq: number): { cwd: string; files: { path: string }[]; total: number; note?: string } | undefined
+  summary(sessionId: string, seq: number): { cwd: string; files: { path: string; added?: number; deleted?: number; binary?: boolean; oversized?: boolean }[]; total: number; note?: string } | undefined
   diff(sessionId: string, seq: number, index: number, signal: AbortSignal): Promise<
     { kind: 'text'; before: boolean; after: boolean; hunks: DiffHunk[] } | { kind: 'binary' | 'oversized' } | undefined>
 }
@@ -303,6 +323,7 @@ export async function readNativeWorktreeDiff(service: NativeWorkspaceChanges, se
   if (summary.cwd !== baseline.cwd) return { source: 'dsh-turn', note: '工作目录已切换，无法确认该差异属于发送时的工作树。' }
   let patch = ''
   const files = new Set<string>()
+  const stats: RoundFileStat[] = []
   let truncated = summary.files.length < summary.total
   const signal = AbortSignal.timeout(8000)
   for (const [index, file] of summary.files.entries()) {
@@ -310,21 +331,38 @@ export async function readNativeWorktreeDiff(service: NativeWorkspaceChanges, se
     if (!path || path === '..' || path.startsWith('../') || isAbsolute(path) ||
       path.startsWith('.dsh/multipane/') || path.startsWith('.worktrees/')) { truncated = true; continue }
     files.add(path)
-    if (patch.length >= maxPatch) { truncated = true; break }
+    // DSH already computed numstat for this turn. Keep it even if the preview is clipped.
+    const { added, deleted } = file
+    const hasCounts = typeof added === 'number' && Number.isSafeInteger(added) && added >= 0 &&
+      typeof deleted === 'number' && Number.isSafeInteger(deleted) && deleted >= 0
+    if (file.binary) stats.push({ path, binary: true })
+    else if (!file.oversized && hasCounts) stats.push({ path, added, removed: deleted })
+    if (patch.length >= maxPatch || signal.aborted) { truncated = true; continue }
     const display = /[\r\n\t]/.test(path) ? JSON.stringify(path) : path
-    const diff = await service.diff(sessionId, seq, index, signal)
+    const diff = await service.diff(sessionId, seq, index, signal).catch(() => undefined)
     if (!diff) { truncated = true; continue }
     patch += `diff --git a/${display} b/${display}\n`
     if (diff.kind !== 'text') {
+      if (diff.kind === 'binary' && !file.binary && !hasCounts) stats.push({ path, binary: true })
       patch += diff.kind === 'binary' ? '二进制文件已更改\n' : '文件过大，无法展示文本差异\n'
       continue
     }
     patch += `--- ${diff.before ? 'a/' + display : '/dev/null'}\n+++ ${diff.after ? 'b/' + display : '/dev/null'}\n`
+    if (!hasCounts && !file.oversized && !file.binary) {
+      // Other hosts may expose only structured hunks, whose lines are all body lines.
+      let added = 0
+      let removed = 0
+      for (const hunk of diff.hunks) for (const line of hunk.lines) {
+        if (line.startsWith('+')) added++
+        else if (line.startsWith('-')) removed++
+      }
+      stats.push({ path, added, removed })
+    }
     for (const hunk of diff.hunks) {
       patch += `@@ -${hunk.oldStart},${hunk.oldLines} +${hunk.newStart},${hunk.newLines} @@\n${hunk.lines.join('\n')}\n`
       if (patch.length >= maxPatch) break
     }
   }
-  return { source: 'dsh-turn', patch: patch.slice(0, maxPatch), files: [...files], truncated: truncated || patch.length > maxPatch,
+  return { source: 'dsh-turn', patch: patch.slice(0, maxPatch), files: [...files], stats, truncated: truncated || patch.length > maxPatch,
     ...(summary.note ? { note: summary.note } : {}) }
 }

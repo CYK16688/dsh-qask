@@ -29,3 +29,13 @@ export const LAYOUT_PRESET_LIST: readonly LayoutPreset[] = [
   { id: 'hexa', label: '六格', count: 6, columns: 'repeat(3, 1fr)', rows: 'repeat(2, minmax(0, 1fr))' },
 ]
 
+
+/** Task window counts are independent of grid capacity (five uses the six-cell grid). */
+export const TASK_LAYOUT_CHOICES = [
+  {id: 'dual', layout: 'dual', count: 2, label: '双格'},
+  {id: 'triple', layout: 'triple', count: 3, label: '三格'},
+  {id: 'quad', layout: 'quad', count: 4, label: '四格'},
+  {id: 'five', layout: 'hexa', count: 5, label: '五窗'},
+  {id: 'hexa', layout: 'hexa', count: 6, label: '六格'},
+] as const
+export type TaskLayoutChoice = typeof TASK_LAYOUT_CHOICES[number]['id']

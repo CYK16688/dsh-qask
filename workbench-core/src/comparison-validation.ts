@@ -6,9 +6,9 @@ import { LAYOUT_PRESET_LIST, type LayoutPreset } from './layout.js'
 import { listWorktrees } from './worktree.js'
 import { validComparisonBranchPrefix, validComparisonWorktreeTemplate } from './comparison-snapshot.js'
 import { ComparisonError } from './comparison-helpers.js'
-import { defaultWorktreePreferences } from './comparison-settings.js'
+import { agentAutoLayoutValues, defaultWorktreePreferences, normalizeAgentAutoLayout } from './comparison-settings.js'
 import type { ComparisonDatabase, ComparisonLayoutModelRevision } from './comparison-store.js'
-import type { ComparisonLayoutModelChange, ComparisonModel, ComparisonRun, ComparisonRoute,
+import type { ComparisonLayoutModelChange, ComparisonModel, ComparisonResult, ComparisonRun, ComparisonRoute,
   ComparisonSettings, ComparisonSlot, ComparisonStandaloneSlot, ComparisonWorkspaceChoice } from './comparison-types.js'
 import type { ComparisonSnapshot } from './comparison-snapshot.js'
 
@@ -114,16 +114,18 @@ export function within(root: string, path: string): boolean {
   return offset === '' || (offset !== '..' && !offset.startsWith('..' + sep) && !isAbsolute(offset))
 }
 
-export async function registeredWorktrees(root: string) {
+export async function registeredWorktrees(root: string, {includeRoot = false} = {}) {
   const trees = await listWorktrees(root)
   const paths = await Promise.all(trees.map(async tree => {
     const path = await realpath(tree.path).catch(() => undefined)
-    return path && path !== root && !path.split(sep).includes('.qask-recycle') ? {path, branch: tree.branch} : undefined
+    return path && (includeRoot || path !== root) && !path.split(sep).includes('.qask-recycle') ? {path, branch: tree.branch} : undefined
   }))
   return paths.filter((tree): tree is NonNullable<typeof tree> => tree !== undefined)
 }
 
-export function routeBaseline(run: ComparisonRun, route: Pick<ComparisonRoute, 'workspace' | 'workspaceSnapshot'>): ComparisonSnapshot | undefined {
+export function routeBaseline(run: ComparisonRun, route: Pick<ComparisonRoute, 'workspace' | 'workspaceSnapshot'>,
+  result?: Pick<ComparisonResult, 'workspaceBaseline'>): ComparisonSnapshot | undefined {
+  if (result?.workspaceBaseline) return result.workspaceBaseline as ComparisonSnapshot
   if (route.workspace?.mode === 'current') return undefined
   if (run.nativeWorkbench && run.entry === 'standalone' && route.workspace) {
     return route.workspaceSnapshot as ComparisonSnapshot | undefined
@@ -146,6 +148,7 @@ export function recordAttempt(route: ComparisonRoute): void {
   route.dispatches = []
   route.restoredResult = undefined
   route.implementationEnabled = undefined
+  route.workspaceReadOnly = undefined
   route.inheritedThroughSeq = undefined
 }
 
@@ -188,11 +191,9 @@ export function validateComparisonSettings(raw: unknown): ComparisonSettings {
     return candidate as T
   }
   const startupBehavior = choice(value.startupBehavior, 'preset', ['preset', 'resume'], '启动方式')
-  const workspaceSource = choice(value.workspaceSource, 'context', ['context', 'ask', 'fixed', 'recent'], '工作空间来源')
-  const fixedWorkspace = directorySetting(value.fixedWorkspace, '固定工作空间')
-  if (workspaceSource === 'fixed' && !fixedWorkspace) throw new ComparisonError('bad-request', '请选择固定工作空间。')
   const defaultStartFrom = choice(value.defaultStartFrom, 'after-team', ['after-team', 'latest-completed'], '默认上下文起点')
   const defaultLayout = choice(value.defaultLayout, 'auto', ['auto', 'single', 'dual', 'triple', 'quad', 'hexa'], '默认布局')
+  const agentAutoLayout = normalizeAgentAutoLayout(choice(value.agentAutoLayout, 'ask', agentAutoLayoutValues, 'Agent 启动方式'))
   const taskWindowCount = value.taskWindowCount
   if (taskWindowCount !== undefined && (!Number.isInteger(taskWindowCount) || taskWindowCount < 2 || taskWindowCount > 6)) {
     throw new ComparisonError('bad-request', '任务内窗口总数须为 2 到 6。')
@@ -203,7 +204,6 @@ export function validateComparisonSettings(raw: unknown): ComparisonSettings {
     (value.remindWorktreeCleanup !== undefined && typeof value.remindWorktreeCleanup !== 'boolean')) {
     throw new ComparisonError('bad-request', '协作设置无效。')
   }
-  if (value.startMaximized !== undefined && typeof value.startMaximized !== 'boolean') throw new ComparisonError('bad-request', '最大化设置无效。')
   if (value.worktree !== undefined && (!value.worktree || typeof value.worktree !== 'object' || Array.isArray(value.worktree))) {
     throw new ComparisonError('bad-request', '工作树设置无效。')
   }
@@ -221,8 +221,8 @@ export function validateComparisonSettings(raw: unknown): ComparisonSettings {
   }
   return { automatic: value.automatic, presets, defaultPresetId, standalonePresetId, taskPresetId,
     ...(taskWindowCount === undefined ? {} : {taskWindowCount}),
-    stopOthersOnSelect: value.stopOthersOnSelect === true, startupBehavior, workspaceSource, fixedWorkspace,
-    defaultStartFrom, defaultLayout, startMaximized: value.startMaximized ?? false, worktree,
+    stopOthersOnSelect: value.stopOthersOnSelect === true, startupBehavior,
+    defaultStartFrom, defaultLayout, agentAutoLayout, worktree,
     ...(standaloneWorktree === undefined ? {} : {standaloneWorktree}),
     collapseUnselected: value.collapseUnselected ?? true, remindWorktreeCleanup: value.remindWorktreeCleanup ?? false }
 }

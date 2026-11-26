@@ -149,7 +149,7 @@ test('Pi SDK children execute in an owned team, return durable results and share
   assert.deepEqual(tools.get('team_task_list').execute({ status: 'completed' }, { agent: resumed }).tasks, [completed])
 })
 
-test('adopting a workbench plan can launch a sandboxed Pi team whose write requires approval', {
+test('a prepared worktree supports native Pi team input and requires approval for child writes', {
   skip: !await probeWorkspaceSandbox(), timeout: 20000,
 }, async (t) => {
   const directory = await mkdtemp(join(homedir(), '.qask-team-test-'))
@@ -161,11 +161,14 @@ test('adopting a workbench plan can launch a sandboxed Pi team whose write requi
   await writeFile(join(cwd, 'README.md'), 'source only\n')
   git('add', 'README.md')
   git('-c', 'user.name=Qask Test', '-c', 'user.email=qask@example.invalid', 'commit', '-qm', 'fixture')
+  const sourceHead = git('rev-parse', 'HEAD').toString()
   const model = { provider: 'team-sandbox-fixture', model: 'fixture' }
+  let providerCalls = 0
   const provider = createServer(async (request, response) => {
     const chunks = []
     for await (const chunk of request) chunks.push(chunk)
     const { messages } = JSON.parse(Buffer.concat(chunks).toString())
+    providerCalls += 1
     const last = messages.at(-1)
     const prompt = JSON.stringify(last.content)
     let deltas
@@ -209,24 +212,54 @@ test('adopting a workbench plan can launch a sandboxed Pi team whose write requi
     return reply.value
   }
   const core = (method, body) => api('multipane/api/comparison.' + method, body)
-  const opened = await core('standalone.open', { cwd, mode: 'plan', clientRequestId: 'team-plan',
-    slots: [{ title: '方案', model, instruction: '' }] })
+  const opened = await core('standalone.open', { cwd, layout: 'single', nativeWorkbench: true,
+    requireGitChoice: true, chatOnly: true, clientRequestId: 'team-plan' })
   const readRun = () => core('get', { runId: opened.id })
   const ready = await until(readRun, (run) => run.phase === 'ready' && !!run.routes[0].cwd)
   const [route] = ready.routes
+  assert.equal(ready.chatOnly, true)
+  assert.equal(route.cwd, ready.sourceCwd)
+  assert.equal(ready.mode, 'plan')
+  await core('layout.model.select', { sessionId: route.sessionId, selection: model })
   await core('followup', { runId: opened.id, routeIds: [route.id], text: '只提出方案', clientRequestId: 'team-plan-prompt' })
   const planned = await until(readRun, (run) => run.routes[0].result?.status === 'completed')
-  await core('select', { runId: opened.id, routeId: route.id, resultId: planned.routes[0].result.id })
-  await core('implement', { runId: opened.id, routeId: route.id })
+  const { run: adopted } = await core('select', { runId: opened.id, routeId: route.id, resultId: planned.routes[0].result.id })
+  const decisionId = adopted.selection.decisionId ?? adopted.selection.selectedAt
+  const beforePrepare = providerCalls
+  const { run: prepared } = await core('implementation.prepare', {
+    runId: opened.id, routeId: route.id, sessionId: route.sessionId, decisionId,
+  })
+  const [writableRoute] = prepared.routes
+  assert.equal(writableRoute.implementationEnabled, true)
+  assert.notEqual(writableRoute.sessionId, route.sessionId)
+  assert.notEqual(writableRoute.cwd, route.cwd)
+  assert.equal(prepared.selection.sessionId, writableRoute.sessionId)
+  assert.equal(writableRoute.dispatches.some((item) => item.purpose === 'implementation'), false)
+  const session = (sessionId) => api('api/session/get', { sessionId })
+  const beforeInput = await session(writableRoute.sessionId)
+  assert.equal(beforeInput.status, 'idle')
+  assert.deepEqual(beforeInput.queue, [])
+  assert.ok(beforeInput.events.some(({ role, text }) => role === 'assistant' && text.includes('计划：在独立工作树加入一个结果文件。')))
+  assert.deepEqual(await api('api/approval/list'), [])
+  assert.equal(providerCalls, beforePrepare, 'preparation must not invoke the provider')
+
+  const sent = await api('api/session/send', { sessionId: writableRoute.sessionId, text: '按刚才采用的方案实施' })
+  assert.equal(sent.accepted, true)
   const [approval] = await until(() => api('api/approval/list'), (rows) => rows.length === 1)
   assert.notEqual(approval.sessionId, route.sessionId)
-  const target = join(route.cwd, 'implementation.txt')
+  assert.notEqual(approval.sessionId, writableRoute.sessionId)
+  assert.equal((await session(approval.sessionId)).teamMember, true)
+  const target = join(writableRoute.cwd, 'implementation.txt')
+  assert.equal(approval.tool, 'write')
+  assert.equal(approval.cwd, writableRoute.cwd)
   assert.equal(approval.target, target)
   await assert.rejects(readFile(target), { code: 'ENOENT' })
   assert.equal(await api('api/approval/decide', { id: approval.id, approved: true }), true)
-  const implemented = await until(readRun, (run) => run.routes[0].dispatches.some((item) =>
-    item.purpose === 'implementation' && item.result?.replies.some((reply) => reply.includes('主会话已核对团队结果'))))
-  assert.equal(implemented.routes[0].implementationEnabled, true)
+  await until(() => session(writableRoute.sessionId), (state) => state.status === 'idle' && state.events.some(
+    ({ role, text }) => role === 'assistant' && text.includes('主会话已核对团队结果')))
   assert.equal(await readFile(target, 'utf8'), 'team approved\n')
   await assert.rejects(readFile(join(cwd, 'implementation.txt')), { code: 'ENOENT' })
+  assert.equal(await readFile(join(cwd, 'README.md'), 'utf8'), 'source only\n')
+  assert.equal(git('rev-parse', 'HEAD').toString(), sourceHead)
+  assert.equal(git('status', '--porcelain').toString(), '')
 })

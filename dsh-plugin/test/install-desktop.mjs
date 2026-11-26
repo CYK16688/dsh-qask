@@ -12,10 +12,10 @@ async function fixture(t) {
   const packageRoot = join(root, 'source')
   const dshHome = join(root, 'isolated')
   const files = {
-    'package.json': '{"name":"dsh-multipane","type":"module"}',
+    'package.json': '{"name":"dsh-qask","type":"module"}',
     'cordis.patch.yml': 'plugins: []',
     'icon.svg': '<svg/>',
-    'lib/index.js': 'export const name = "dsh-multipane"',
+    'lib/index.js': 'export const name = "dsh-qask"',
     'lib/dsh-client.js': 'bundle one',
     'lib/nested/module.js': 'export {}',
     'lib/.dsh-client-123.js': 'partial build',
@@ -40,7 +40,7 @@ test('prepares only published files and reuses a snapshot for identical bytes', 
   const [original, concurrent] = await Promise.all([prepareSnapshot(options), prepareSnapshot(options)])
   assert.equal(concurrent, original)
   assert.match(basename(original), /^[a-f0-9]{64}$/)
-  assert.equal(dirname(original), join(options.dshHome, 'local-plugins', 'dsh-multipane'))
+  assert.equal(dirname(original), join(options.dshHome, 'local-plugins', 'dsh-qask'))
   assert.deepEqual((await readdir(original)).sort(), ['cordis.patch.yml', 'icon.svg', 'lib', 'locale', 'package.json'])
   assert.deepEqual((await readdir(join(original, 'lib'))).sort(), ['dsh-client.js', 'index.js', 'nested'])
   assert.deepEqual(await readdir(join(original, 'locale')), ['en.json'])
@@ -97,7 +97,26 @@ async function cliFixture(t) {
   await mkdir(bin)
   await writeFile(cli, `#!/usr/bin/env node
 const fs = require('node:fs')
-fs.writeFileSync(process.env.DSH_TEST_CAPTURE, JSON.stringify({ args: process.argv.slice(2), home: process.env.DSH_HOME }))
+const path = require('node:path')
+const args = process.argv.slice(2)
+const home = process.env.DSH_HOME
+const capture = process.env.DSH_TEST_CAPTURE
+const calls = fs.existsSync(capture) ? JSON.parse(fs.readFileSync(capture)) : []
+calls.push({ args, home })
+fs.writeFileSync(capture, JSON.stringify(calls))
+const [, , , action, target] = args
+if (target === process.env.DSH_TEST_FAIL_TARGET) process.exit(1)
+const manifest = path.join(home, 'profiles', 'desktop', 'package.json')
+if (!fs.existsSync(manifest)) process.exit(0)
+const profile = JSON.parse(fs.readFileSync(manifest))
+if (action === 'add') {
+  profile.dependencies['dsh-qask'] = 'link:' + target
+  if (!profile.dsh.profile.bundles.includes('dsh-qask')) profile.dsh.profile.bundles.push('dsh-qask')
+} else if (action === 'remove') {
+  delete profile.dependencies[target]
+  profile.dsh.profile.bundles = profile.dsh.profile.bundles.filter(name => name !== target)
+}
+fs.writeFileSync(manifest, JSON.stringify(profile))
 `, { mode: 0o755 })
   return {
     ...options,
@@ -117,17 +136,61 @@ test('prepares without calling the CLI and installs into a custom home via the d
   const prepared = spawnSync(process.execPath, [script, '--prepare-only'], { cwd: root, env: isolatedEnv, encoding: 'utf8' })
   assert.equal(prepared.status, 0, prepared.stderr)
   const snapshot = prepared.stdout.trim()
-  assert.equal(dirname(snapshot), join(dshHome, 'local-plugins', 'dsh-multipane'))
+  assert.equal(dirname(snapshot), join(dshHome, 'local-plugins', 'dsh-qask'))
   assert.equal(await readFile(join(snapshot, 'lib', 'dsh-client.js'), 'utf8'), 'bundle one')
   await assert.rejects(stat(capture), { code: 'ENOENT' })
 
   const installed = spawnSync(process.execPath, [script], { cwd: root, env: isolatedEnv, encoding: 'utf8' })
   assert.equal(installed.status, 0, installed.stderr)
   assert.equal(installed.stdout.trim(), snapshot)
-  assert.deepEqual(JSON.parse(await readFile(capture, 'utf8')), {
+  assert.deepEqual(JSON.parse(await readFile(capture, 'utf8')), [{
     args: ['plugin', '--profile', 'desktop', 'add', snapshot],
     home: dshHome,
+  }])
+})
+
+async function legacyProfile(t) {
+  const options = await cliFixture(t)
+  const profile = join(options.dshHome, 'profiles', 'desktop', 'package.json')
+  const history = join(options.dshHome, 'plugin-data', 'dsh-multipane', 'comparisons', 'state.json')
+  const original = {
+    dependencies: { 'dsh-multipane': 'link:/old', 'another-plugin': '1.0.0' },
+    dsh: { profile: { bundles: ['dsh-multipane', 'another-plugin'] } },
+  }
+  await mkdir(dirname(profile), { recursive: true })
+  await mkdir(dirname(history), { recursive: true })
+  await writeFile(profile, JSON.stringify(original))
+  await writeFile(history, 'existing workbench')
+  return { ...options, original, profile, history }
+}
+
+test('replaces the old desktop package after adding the new snapshot and keeps workbench data', async (t) => {
+  const { capture, dshHome, env, script, profile, history } = await legacyProfile(t)
+  const install = spawnSync(process.execPath, [script], { env: { ...env, DSH_HOME: dshHome }, encoding: 'utf8' })
+  assert.equal(install.status, 0, install.stderr)
+  const snapshot = install.stdout.trim()
+  const state = JSON.parse(await readFile(profile, 'utf8'))
+  assert.deepEqual(state.dependencies, { 'dsh-qask': 'link:' + snapshot, 'another-plugin': '1.0.0' })
+  assert.deepEqual(state.dsh.profile.bundles, ['another-plugin', 'dsh-qask'])
+  assert.deepEqual(JSON.parse(await readFile(capture, 'utf8')).map(call => call.args.slice(-2)), [
+    ['add', snapshot], ['remove', 'dsh-multipane'],
+  ])
+  assert.equal(await readFile(history, 'utf8'), 'existing workbench')
+})
+
+test('a failed legacy removal rolls back only the newly registered package', async (t) => {
+  const { capture, dshHome, env, script, original, profile, history } = await legacyProfile(t)
+  const install = spawnSync(process.execPath, [script], {
+    env: { ...env, DSH_HOME: dshHome, DSH_TEST_FAIL_TARGET: 'dsh-multipane' },
+    encoding: 'utf8',
   })
+  assert.equal(install.status, 1)
+  assert.match(install.stderr, /DSH CLI remove exited with status 1/)
+  assert.deepEqual(JSON.parse(await readFile(profile, 'utf8')), original)
+  assert.deepEqual(JSON.parse(await readFile(capture, 'utf8')).map(call => call.args.slice(-2)), [
+    ['add', install.stdout.trim()], ['remove', 'dsh-multipane'], ['remove', 'dsh-qask'],
+  ])
+  assert.equal(await readFile(history, 'utf8'), 'existing workbench')
 })
 
 test('distinguishes the daily Desktop main process from isolated instances and workers', () => {

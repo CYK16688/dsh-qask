@@ -51,6 +51,10 @@ export interface CandidateInput extends CandidateConfiguration {
     runId: string;
     standalone?: boolean;
     implementationContinuation?: true;
+    /** Fork a merged standalone window with its existing native permissions. */
+    mergeContinuation?: true;
+    /** Recreate a workbench window at a different sandbox root with its durable conversation. */
+    workspaceContinuation?: true;
     layoutManaged?: boolean;
     restoredPlan?: boolean;
     nativeWorkbench?: true;
@@ -72,6 +76,7 @@ export interface CandidateArchiveInput {
 }
 type CandidateArchiveOptions = {
     allowMissing?: boolean;
+    worktree?: true;
 };
 export interface DeliveryInput {
     sessionId: string;
@@ -107,7 +112,8 @@ export function adoptionContextText(events: readonly ComparisonNativeEvent[]): s
 /** Adapter contract. Events are normalized before reaching the shared workflows. */
 export interface ComparisonNative {
     activateTools: (scope?: any) => void;
-    setTaskMode: (sessionId: string, cwd: string, mode: ComparisonMode, verifiedRepoRoot?: string) => Promise<void>;
+    /** Assert the window can write inside its own worktree before implementing there. */
+    assertRouteWritable: (sessionId: string, cwd: string, verifiedRepoRoot: string) => Promise<void>;
     allowComparisonSource(sessionId: string, allowed?: boolean, selectedAtMs?: number, implementationEnabled?: boolean): void;
     capabilities: () => {
         reason?: string | undefined;
@@ -116,14 +122,23 @@ export interface ComparisonNative {
     };
     canCreateWorkbench: () => boolean;
     observe: (sessionId: string) => Promise<ComparisonNativeObservation>;
+    /** Live running or queued sessions using this checkout or a directory inside it. */
+    readActiveWorktreeReferences?(cwd: string): Promise<string[]>;
+    /** Confirm that no live or saved native session needs this checkout to continue. */
+    canDeleteWorktreeBranch?(cwd: string): Promise<boolean>;
+    worktreeDirectoriesWithoutSessionReferences?(cwds: readonly string[]): Promise<string[]>;
     readSessionReferences: (cwd: string) => Promise<Array<{
         sessionId: string;
         archived: boolean;
+        /** The original header names this directory, but the effective session cwd is elsewhere. */
+        historical?: true;
     }>>;
     readCandidateArchiveTree(input: CandidateArchiveInput, options?: CandidateArchiveOptions): Promise<{
         sessionIds: string[];
     }>;
-    archiveCandidate(input: CandidateArchiveInput): Promise<{
+    /** Changes one verified workbench window. Returns true when its native archive state changed. */
+    setWorkbenchMemberArchived?(input: {sessionId: string; runId: string; archived: boolean}): Promise<boolean>;
+    archiveCandidate(input: CandidateArchiveInput & {expectedSessionIds?: string[]}): Promise<{
         archivedSessionIds: string[];
     }>;
     unarchiveCandidate(input: CandidateArchiveInput & {
@@ -132,6 +147,8 @@ export interface ComparisonNative {
     readEvents: (id: string) => Promise<ComparisonNativeEvent[]>;
     readOwnEvents: (id: string) => Promise<ComparisonNativeEvent[]>;
     readDurableEvents(id: string): Promise<ComparisonNativeEvent[]>;
+    /** Whether a live, pending or saved session has this ID. Unknown must reject. */
+    sessionExists?(sessionId: string): Promise<boolean>;
     validateBoundary(events: readonly ComparisonNativeEvent[], atSeq: number): void;
     isCandidate(sessionId: string): Promise<boolean>;
     createCandidate(input: CandidateInput): Promise<{
@@ -159,17 +176,20 @@ export interface ComparisonNative {
     prepareAdoptionContext?(sessionId?: string): Promise<void>;
     recordAdoptionContext?(input: AdoptionContextInput): Promise<{ status: 'recorded'; seq: number }>;
     cancelQueued(sessionId: string, requestId: string, nativeSource?: boolean): Promise<boolean>;
-    enableImplementation(sessionId: string, cwd: string): Promise<void>;
 }
 
 export interface WorkbenchProject { id?: string; path?: string; title?: string; sessionIds?: string[] }
 export interface WorkbenchHostPort {
   subscribeSessionEvents?(listener: (sessionId: string, event: ComparisonNativeEvent) => void): (() => void) | void
   listProjects?(): WorkbenchProject[] | Promise<WorkbenchProject[]>
-  archivedSessionIds?(): readonly string[]
+  archivedSessionIds?(): readonly string[] | undefined
   sessionTitle?(sessionId: string): string | undefined
-  setWorkingDirectory?(sessionId: string, cwd: string): unknown | Promise<unknown>
   workspaceChanges?: import('./broadcast-results.js').NativeWorkspaceChanges
   requiresTrialSandbox?: boolean
-  delegationLabel?: string
+  directWorktreeCleanupOnly?: boolean
+  workbenchCleanupActions?: boolean
+  continueInheritedWorkbenchResult?: boolean
+  /** The host owns this comparison vault and opts into release of retired snapshots. */
+  enableSnapshotCleanup?: boolean
+  validateWorkbenchGitBeforeCreation?: boolean
 }

@@ -1,3 +1,13 @@
+export interface TestCheckoutVersion {
+  root: string
+  repositoryIdentity: string
+  branch: string
+  head: string
+  contentFingerprint: string
+}
+
+export const TEST_CHECKOUT_RECORD = 'plugin:dsh-multipane/test-checkout'
+
 export interface TestEvidence {
   command: string
   output: string
@@ -9,6 +19,7 @@ export interface TestEvidence {
     callSeq?: number
     resultSeq?: number
     exitCode?: number
+    checkout?: TestCheckoutVersion
     standalone: boolean
   }
   note?: string

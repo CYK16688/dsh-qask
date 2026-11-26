@@ -77,3 +77,24 @@ test('DSH round diff keeps scoped native files even when some hunks are unavaila
   assert.match(moved.note, /工作目录已切换/)
   assert.equal(moved.patch, undefined)
 })
+
+
+test('round statistics use host file counts even after the displayed patch is clipped', async () => {
+  const service = {
+    summary: () => ({ cwd: '/repo', total: 4, files: [
+      { path: 'notes.md' }, { path: 'big', added: 1, deleted: 0 },
+      { path: 'more', added: 19, deleted: 7 }, { path: 'image', binary: true, added: 0, deleted: 0 },
+    ] }),
+    async diff(_id, _seq, index) {
+      assert.ok(index < 2)
+      const lines = index === 0 ? ['--- old', '+++ new'] : ['+' + 'x'.repeat(65_000)]
+      return { kind: 'text', before: true, after: true, hunks: [{ oldStart: 1, oldLines: 1, newStart: 1, newLines: 1, lines }] }
+    },
+  }
+  const diff = await readNativeWorktreeDiff(service, sessionId, 9, { cwd: '/repo', path: '/repo' })
+  assert.equal(diff.truncated, true)
+  assert.deepEqual(diff.stats, [
+    { path: 'notes.md', added: 1, removed: 1 }, { path: 'big', added: 1, removed: 0 },
+    { path: 'more', added: 19, removed: 7 }, { path: 'image', binary: true },
+  ])
+})

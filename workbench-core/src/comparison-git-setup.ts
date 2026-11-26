@@ -4,6 +4,7 @@ import { chmod, lstat, mkdtemp, open, readFile, realpath, rename, rm, unlink, wr
 import { tmpdir } from 'node:os'
 import { basename, dirname, isAbsolute, join, relative, sep, win32 } from 'node:path'
 import { comparisonSnapshotLimits, comparisonStorageGit, readComparisonRepositoryIdentity } from './comparison-snapshot.js'
+import { ComparisonError } from './comparison-helpers.js'
 
 export interface WorkbenchGitState {
   status: 'ready' | 'missing' | 'unborn'
@@ -18,6 +19,7 @@ export interface InitialGitPreview {
   status: 'missing' | 'unborn'
   cwd: string
   root: string
+  requiredDirectory?: string
   files: Array<{path: string; selected: boolean; staged?: boolean}>
   fingerprint: string
 }
@@ -243,11 +245,13 @@ export async function previewInitialGitCommit(cwd: string): Promise<InitialGitPr
   const {files, fingerprint} = await withInitialRepo(state, false, git => inventory(state, git))
   return {
     status: state.status, cwd: state.cwd, root: state.root, fingerprint,
+    ...(state.cwd === state.root ? {} : {requiredDirectory: relative(state.root, state.cwd).split(sep).join('/')}),
     files: files.map(file => ({path: file.path, selected: true, ...(file.oid ? {staged: true} : {})})),
   }
 }
 
 async function stage(git: Git, index: string, entries: IndexEntry[]): Promise<void> {
+  if (!entries.length) return
   await git(['update-index', '-z', '--index-info'], {
     index, input: entries.map(entry => `${entry.mode} ${entry.oid}\t${entry.path}\0`).join(''),
   })
@@ -311,23 +315,27 @@ async function publishUnborn(state: WorkbenchGitState & {status: 'unborn'}, git:
 }
 
 export async function createInitialGitCommit(cwd: string, fingerprint: string, paths: string[]): Promise<{head: string; branch: string}> {
-  if (!/^[a-f0-9]{64}$/.test(fingerprint) || !Array.isArray(paths) || !paths.length ||
+  if (!/^[a-f0-9]{64}$/.test(fingerprint) || !Array.isArray(paths) ||
       paths.length > comparisonSnapshotLimits.files || new Set(paths).size !== paths.length ||
       paths.some(path => typeof path !== 'string' || !canInclude(path))) throw new Error('请选择要纳入首个提交的文件。')
   const state = await initialState(cwd)
+  if (state.cwd !== state.root) {
+    const prefix = relative(state.root, state.cwd).split(sep).join('/') + '/'
+    if (!paths.some(path => path.startsWith(prefix))) {
+      throw new ComparisonError('workspace-subdirectory', '请至少选中一个当前工作目录中的文件，或从仓库根目录打开工作台。')
+    }
+  }
   if (inProgress.has(state.root)) throw new Error('正在创建首个提交，请稍候。')
   inProgress.add(state.root)
   try {
     return await withInitialRepo(state, true, async (git, scratch) => {
       const approved = await inventory(state, git)
       if (approved.fingerprint !== fingerprint) throw new Error('项目文件或暂存区已变化，请重新预览。')
+      if (!paths.length && approved.files.length) throw new Error('请选择要纳入首个提交的文件。')
       const files = new Map(approved.files.map(file => [file.path, file]))
       const selected = paths.map(path => files.get(path))
       if (selected.some(file => !file)) throw new Error('请选择预览中可用的文件。')
       const included = selected as InitialFile[]
-      if (state.cwd !== state.root && !included.some(file => within(state.cwd, join(state.root, file.path)))) {
-        throw new Error('请至少选中一个当前工作目录中的文件。')
-      }
       if (included.reduce((total, file) => total + file.bytes, 0) > comparisonSnapshotLimits.totalBytes) {
         throw new Error('所选文件过大，请先在 Git 中确认首个提交。')
       }

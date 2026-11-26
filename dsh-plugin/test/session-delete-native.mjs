@@ -1,15 +1,18 @@
 import assert from 'node:assert/strict'
+import { execFileSync } from 'node:child_process'
 import { lstatSync } from 'node:fs'
 import { mkdtemp, mkdir, readFile, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { createNativeSessionDeletion } from '../lib/session-delete-native.js'
+import { createWorkbenchSessionDeletion } from '../lib/session-deletion.js'
+import { ComparisonService } from '../lib/comparison.js'
+import { ComparisonStore } from '../lib/comparison-store.js'
 
-async function fixture(t) {
+async function fixture(t, id = 'session-test-delete') {
   const root = await mkdtemp(join(tmpdir(), 'qask-delete-test-'))
   t.after(() => rm(root, { recursive: true, force: true }))
-  const id = 'session-test-delete'
   const sessions = join(root, 'sessions')
   const recordDirectory = join(sessions, 'project', id)
   const cwd = join(root, 'worktree')
@@ -32,7 +35,8 @@ async function fixture(t) {
     emit: (...args) => state.emitted.push(args),
     sessionPersistence: {
       root: sessions,
-      async stat() {
+      async stat(requestedId) {
+        if (requestedId !== id) return
         const info = lstatSync(path, { throwIfNoEntry: false })
         return info && { header, revision: String(info.size), location: { kind: 'jsonl', path } }
       },
@@ -60,6 +64,7 @@ async function fixture(t) {
       },
     },
     sessionProjectionCache: { table: { delete: async () => { state.cache = false } } },
+    subagents: { listDescendants: async () => [] },
   }
   return { id, root, path, oldPath, cwd, recordDirectory, artifact, localArtifact, state, ctx,
     deletion: createNativeSessionDeletion(ctx) }
@@ -78,6 +83,130 @@ test('removes every verified chat generation and indices, preserving both kinds 
   assert.deepEqual(f.state, { busy: false, live: false, archived: false, linked: false, lease: false,
     cache: false, indexed: false, emitted: [['api-session/removed', f.id]] })
   await f.deletion.remove(f.id, { expectedRevision: preview.revision })
+})
+
+test('deleting an adopted group keeps shared chats, Git commits, worktrees and saved artifacts', async t => {
+  const f = await fixture(t, 'session-comparison-owned-1')
+  const child = await fixture(t, 'session-child')
+  const observe = child.ctx.sessionQuery.observeSession
+  child.ctx.sessionQuery.observeSession = async id => {
+    const observation = await observe(id)
+    return {...observation, header: {...observation.header, origin: 'subagent', parentSession: f.id}}
+  }
+  f.ctx.subagents.listDescendants = async () => [
+    lstatSync(child.path, {throwIfNoEntry: false})
+      ? {id: child.id, parentId: f.id, kind: 'child', mode: 'one-shot'}
+      : {id: child.id, parentId: f.id, kind: 'diagnostic', reason: 'unavailable'},
+  ]
+  const git = (...args) => execFileSync('git', ['-C', f.cwd, ...args], {encoding: 'utf8'}).trim()
+  git('init', '-q')
+  git('-c', 'user.name=Qask Test', '-c', 'user.email=test@example.invalid', 'commit', '-q', '--allow-empty', '-m', 'Base')
+  const head = git('rev-parse', 'HEAD')
+  const linked = join(f.root, 'linked-checkout')
+  git('worktree', 'add', '-q', '-b', 'kept-result', linked)
+  const uncommitted = join(linked, 'dirty.txt')
+  await writeFile(uncommitted, 'keep this unfinished work')
+  const store = new ComparisonStore(join(f.root, 'comparisons'))
+  const comparisons = new ComparisonService(f.ctx, {store, validateModel: async () => {}})
+  const adapterFor = id => id === child.id ? child.deletion : f.deletion
+  const deleted = []
+  let rootBusy = true
+  const deletion = createWorkbenchSessionDeletion({
+    ...f.deletion,
+    preview: (id, options) => adapterFor(id).preview(id, options),
+    async remove(id, options) {
+      if (id === f.id && rootBusy) {
+        rootBusy = false
+        throw Object.assign(new Error('workspace still retains the root'), {name: 'WorkspaceActiveSessionError'})
+      }
+      const existed = await adapterFor(id).preview(id, options).catch(error => {
+        if (error.code !== 'not-found') throw error
+      })
+      await adapterFor(id).remove(id, options)
+      if (existed) deleted.push(id)
+    },
+  }, comparisons)
+  const mainline = 'ordinary-source'
+  const shared = 'session-comparison-shared-1'
+  const route = (id, sessionId, cwd) => ({id, sessionId, attempt: 1, cwd, dispatches: [], phase: 'completed'})
+  const selected = {routeId: 'owned', sessionId: f.id, priorSessionId: mainline, selectedAt: new Date().toISOString()}
+  await store.update(db => {
+    db.runs.push({
+      id: 'adopted-group', taskId: mainline, sourceSessionId: mainline, sourceCwd: f.cwd, entry: 'task',
+      conversationStarted: true, workbenchName: 'Adopted result', phase: 'ready', selection: selected,
+      routes: [route('owned', f.id, linked), route('shared', shared, f.cwd), route('mainline', mainline, f.cwd)],
+    }, {
+      id: 'dependent-group', taskId: shared, sourceSessionId: shared, sourceCwd: f.cwd, entry: 'task',
+      parentRunId: 'adopted-group', conversationStarted: true, phase: 'ready',
+      routes: [route('mainline', shared, f.cwd)],
+    })
+    db.continuations[mainline] = {runId: 'adopted-group', routeId: 'owned', sessionId: f.id}
+  })
+  const impact = await deletion.preview('adopted-group')
+  assert.equal(impact.sessionCount, 2)
+  assert.equal(impact.preservedSessionCount, 2)
+  assert.ok(impact.directories.includes(linked))
+  await assert.rejects(deletion.remove('adopted-group', 'incorrect-token'), {code: 'stale'})
+  assert.ok(lstatSync(f.path, {throwIfNoEntry: false}))
+  assert.deepEqual(await deletion.remove('adopted-group', impact.token), {status: 'pending'})
+  assert.deepEqual(deleted, [child.id])
+  assert.ok(lstatSync(f.path, {throwIfNoEntry: false}))
+  const remaining = await deletion.preview('adopted-group')
+  assert.equal(remaining.sessionCount, 1)
+  assert.deepEqual(await deletion.remove('adopted-group', remaining.token), {status: 'removed'})
+  assert.deepEqual(deleted, [child.id, f.id])
+  assert.equal(lstatSync(child.path, {throwIfNoEntry: false}), undefined)
+  const db = await store.read()
+  assert.deepEqual(db.runs.map(run => run.id), ['dependent-group'])
+  assert.equal(db.runs[0].sourceSessionId, shared)
+  assert.equal(db.runs[0].parentRunId, undefined)
+  assert.equal(db.continuations[mainline], undefined)
+  assert.equal(lstatSync(f.path, {throwIfNoEntry: false}), undefined)
+  assert.equal(lstatSync(f.oldPath, {throwIfNoEntry: false}), undefined)
+  assert.equal(git('rev-parse', 'kept-result'), head)
+  assert.ok(git('worktree', 'list', '--porcelain').includes('branch refs/heads/kept-result'))
+  assert.equal(await readFile(uncommitted, 'utf8'), 'keep this unfinished work')
+  assert.equal(await readFile(f.artifact, 'utf8'), 'uncommitted worktree result')
+  assert.equal(await readFile(f.localArtifact, 'utf8'), '<svg/>')
+})
+
+test('a confirmed group deletion resumes after releasing the writer and rejects changed histories', async t => {
+  const f = await fixture(t, 'session-comparison-owned-1')
+  const store = new ComparisonStore(join(f.root, 'comparisons'))
+  const setup = () => {
+    const comparisons = new ComparisonService(f.ctx, {store, validateModel: async () => {}})
+    return {comparisons, deletion: createWorkbenchSessionDeletion(f.deletion, comparisons)}
+  }
+  const first = setup()
+  await store.update(db => db.runs.push({
+    id: 'legacy-group', taskId: 'standalone-legacy-group', sourceSessionId: 'standalone-legacy-group',
+    sourceCwd: f.cwd, entry: 'standalone', conversationStarted: true, phase: 'ready',
+    routes: [{id: 'owned', attempt: 1, sessionId: f.id, cwd: f.cwd, dispatches: []}],
+  }))
+  f.state.live = f.state.busy = true
+  await assert.rejects(first.deletion.preview('legacy-group'), {code: 'busy'})
+  f.state.busy = false
+  const initial = await first.deletion.preview('legacy-group')
+  assert.equal(initial.requiresRestart, true)
+  assert.deepEqual(await first.deletion.remove('legacy-group', initial.token), {status: 'pending'})
+  assert.equal(f.state.archived, false)
+  await assert.rejects(first.comparisons.get('legacy-group'), {code: 'busy'})
+  f.state.live = false
+  await writeFile(f.path, 'a new message after confirmation')
+  const errors = []
+  const restarted = setup()
+  await restarted.deletion.resume(error => errors.push(error.code))
+  assert.deepEqual(errors, ['stale'])
+  assert.equal(await readFile(f.path, 'utf8'), 'a new message after confirmation')
+  f.state.live = true
+  const retry = await restarted.deletion.preview('legacy-group')
+  assert.deepEqual(await restarted.deletion.remove('legacy-group', retry.token), {status: 'pending'})
+  f.state.live = false
+  const secondRestart = setup()
+  await secondRestart.deletion.resume(error => errors.push(error.code))
+  assert.deepEqual(errors, ['stale'])
+  assert.deepEqual(await secondRestart.comparisons.pendingWorkbenchDeletions(), [])
+  assert.equal(lstatSync(f.path, {throwIfNoEntry: false}), undefined)
 })
 
 test('refuses a loaded or active session, stale confirmation, or an unverified second generation', async t => {

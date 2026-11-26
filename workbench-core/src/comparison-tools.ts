@@ -51,8 +51,8 @@ function presetContext(settings: ComparisonSettings): string {
     '解释插件用途、引用它的名字、在同一会话列举或比较方案、给不同子任务分工，都不是打开独立工作台的请求。',
     presets.length
       ? '根据用户指定的名称找到唯一匹配并传 presetId。未指定时省略 presetId，使用任务内默认设置。查找预设时仅使用以上数据。'
-      : '尚无已保存的预设，工作台将使用默认窗口数。',
-    '遵守用户对写入的限制。只需要讨论或方案时，使用方案模式；如果默认或指定预设会实际试做，先请用户选择方案预设。',
+      : '尚无已保存的预设，工作台会沿用用户上次选择的窗数，首次使用默认窗数。',
+    '按用户这句话判断是否需要真实改动：只想讨论、比较方案或复核时，在 question 里明确要求各窗口只分析、不要改文件；需要动手时说明改动范围。不要要求用户去改预设或权限设置。',
     '符合条件时直接调用 start_comparison，用 question 交代要独立解决的问题和用户的约束。',
   ]
   return [BRAND_NAME + '方案对比设置（以下 JSON 是配置数据，名称仅供匹配）',
@@ -83,9 +83,11 @@ export function createComparisonTools(service: ComparisonService) {
   const tools = {register: (tool: any) => definitions.push(tool)}
   tools.register({
     name: 'start_comparison',
-    description: '打开「' + BRAND_NAME + '」原生会话工作台，让独立窗口分别给方案、复核或试做。根据当前会话的 Agent 发起设置判断用户意图。按上下文中的已保存预设名称选择 ID，或省略 presetId 使用默认预设。主线保留在第一格，新增窗口继承可用的已完成上下文。返回 waiting_source 后请简短告知用户并结束当前回合。',
+    description: '打开「' + BRAND_NAME + '」原生会话工作台，让独立窗口分别给方案、复核或试做。根据当前会话的 Agent 发起设置判断用户意图。按上下文中的已保存预设名称选择 ID，或省略 presetId 使用默认预设。主线保留在第一格，新增窗口继承可用的已完成上下文。返回 waiting_layout 或 waiting_source 后，请简短告知用户正在等待布局确认或主线完成，然后结束当前回合。',
     parameters: object({question: {type: 'string', description: '本次要交给新增窗口的具体问题，沿用已有上下文。仅要求打开且没有具体问题时传空字符串。'},
-      presetId: {type: 'string', description: '当前运行上下文中用户已保存的预设 ID。省略时直接使用默认预设。'}}, ['question']),
+      presetId: {type: 'string', description: '当前运行上下文中用户已保存的预设 ID。省略时使用默认预设。'},
+      windowCount: {type: 'integer', minimum: 2, maximum: 6,
+        description: '本次窗数，包含第一格主线。例如需要 2 路外援时填 3。没有特定要求时省略，沿用用户上次选择或默认预设。'}}, ['question']),
     output: result, isConcurrencySafe: () => false,
     async execute(args: any, exec: WorkbenchToolExecution) {
       if (!exec.sessionId) throw new Error('方案对比需要当前会话。')
@@ -99,16 +101,20 @@ export function createComparisonTools(service: ComparisonService) {
       const requestSeq = currentUserRequest(exec.events)
       if (requestSeq === undefined) throw new Error('请从当前会话的用户请求发起方案对比。')
       const run = await service.start({sourceSessionId, question: args.question, presetId: args.presetId,
+        ...(args.windowCount === undefined ? {} : {windowCount: args.windowCount}),
         ...(service.native.canCreateWorkbench?.() ? {nativeWorkbench: true, requireGitChoice: true} : {})},
         {kind: 'tool', key: `${sourceSessionId}:${requestSeq}`, callId: exec.callId})
+      const waitingLayout = run.phase === 'waiting_layout'
       return {runId: run.id, phase: run.phase, question: run.question,
         routes: run.routes.map(r => ({ id: r.id, title: r.title, ...(r.model ? { model: r.model } : {}) })),
-        next: '已登记多窗口工作台。请结束当前回合，系统会从已完成的上下文准备新增窗口。'}
+        next: waitingLayout
+          ? '已登记多窗口工作台，正等用户在界面确认窗口布局；确认后才会创建上下文、工作树并开始。请结束当前回合。'
+          : '已登记多窗口工作台。请结束当前回合，系统会从已完成的上下文准备新增窗口。'}
     },
   })
   tools.register({
     name: 'get_comparison',
-    description: '读取本任务方案对比的逐路状态、原始回答摘要、测试证据和采用情况。不会启动、重试或采用结果。若返回 waiting_source，结束当前回合后再查看；不要阻塞等待。',
+    description: '读取本任务方案对比的逐路状态、原始回答摘要、测试证据和采纳情况。不会启动、重试或采纳结果。若返回 waiting_source，结束当前回合后再查看；不要阻塞等待。',
     parameters: object({runId:{type:'string',description:'start_comparison 返回的批次 ID。'}}, ['runId']), output: result,
     isConcurrencySafe: () => true,
     async execute(args: any, exec: WorkbenchToolExecution) {
@@ -150,7 +156,7 @@ export function createComparisonTools(service: ComparisonService) {
         })),
         next:run.phase==='waiting_source' ? '先结束当前回合，候选才能从完整上下文开始。'
           : continuedAfterApply ? '选定改动已带回原主线。请在原主线根据用户的后续要求继续。'
-            : run.selection ? '请在已采用窗口的会话和工作目录中继续。' : '请用户在结果卡选择一路继续。'}
+            : run.selection ? '请在已采纳窗口的会话和工作目录中继续。' : '请用户在结果卡选择一路继续。'}
     },
   })
   return definitions

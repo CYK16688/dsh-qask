@@ -47,3 +47,20 @@ test('shared workbench-ui styles use neutral --qask- tokens, not platform --dsh-
   }
   assert.deepEqual(leaks, [], 'platform --dsh- CSS tokens leaked into shared styles:\n' + leaks.join('\n'))
 })
+
+test('shared packages never name a specific platform in user-facing text', async () => {
+  // Platform names in string literals leak to the other host ("请在 DSH 完成…" under pi).
+  // Comments may mention a platform; only string literals are checked.
+  const leaks = []
+  const literal = /(['"`])DSH |(['"`])DSH未|(['"`])DSH 未|请在 DSH|到 DSH/
+  for (const dir of shared) {
+    for (const file of await sources(dir)) {
+      const text = await readFile(file, 'utf8')
+      text.split('\n').forEach((line, index) => {
+        const code = line.replace(/\/\/.*$/, '')
+        if (literal.test(code)) leaks.push(file.replace(root + '/', '') + ':' + (index + 1) + ' ' + line.trim())
+      })
+    }
+  }
+  assert.deepEqual(leaks, [], 'platform name hard-coded in shared source:\n' + leaks.join('\n'))
+})

@@ -1,12 +1,12 @@
 import assert from 'node:assert/strict'
 import {mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile} from 'node:fs/promises'
 import {tmpdir} from 'node:os'
-import {join} from 'node:path'
+import {dirname, join} from 'node:path'
 import {test} from 'node:test'
 import {ComparisonService} from '../lib/comparison.js'
 import {ComparisonStore} from '../lib/comparison-store.js'
 import {withWorkbenchDataHome} from '../lib/data-home.js'
-import {readPanes, storePath, updatePanes} from '../lib/store.js'
+import {storePath} from '../lib/store.js'
 
 const date = '2026-11-12T07:00:00Z'
 const evidence = (id, reply) => ({id, createdAt: date, replies: [reply], tests: [], status: 'completed'})
@@ -40,24 +40,30 @@ test('permanent removal clears transcript copies and legacy workbench references
           createdAt: date, mainlineResultId: mainline.result.id}]})
       db.continuations.source = {runId: 'run', routeId: 'mainline', sessionId: 'source'}
     })
-    await updatePanes(cwd, 'ordinary', file => {
-      file.panes.push({id: 'source-pane', sessionId: 'source', title: 'source', model: null,
-        worktree: {path: cwd, branch: 'main', repoRoot: cwd}, lastTurnAt: null})
-      file.panes.push({id: 'candidate-pane', sessionId: 'candidate', title: 'candidate', model: null,
-        worktree: {path: candidate.cwd, branch: 'candidate', repoRoot: cwd}, lastTurnAt: null})
-      file.broadcasts = [
+    const ordinaryPath = storePath(cwd, 'ordinary')
+    const sourcePath = storePath(cwd, 'source')
+    const readOrdinary = async () => JSON.parse(await readFile(ordinaryPath, 'utf8'))
+    await mkdir(dirname(ordinaryPath), {recursive: true})
+    await writeFile(ordinaryPath, JSON.stringify({
+      version: 1, hubSessionId: 'ordinary', layout: {preset: 'dual'},
+      panes: [
+        {id: 'source-pane', sessionId: 'source', title: 'source', worktree: {path: cwd}},
+        {id: 'candidate-pane', sessionId: 'candidate', title: 'candidate', worktree: {path: candidate.cwd}},
+      ],
+      broadcasts: [
         {id: 'only-source', text: 'exclusive ordinary reply', mode: 'queue', targets: [{sessionId: 'source'}]},
         {id: 'shared', text: 'shared question', mode: 'queue', targets: [{sessionId: 'source'}, {sessionId: 'candidate'}]},
-      ]
-    })
-    await updatePanes(cwd, 'source', file => { file.panes.push({id: 'candidate', sessionId: 'candidate', title: 'candidate'}) })
+      ],
+    }))
+    await writeFile(sourcePath, JSON.stringify({version: 1, hubSessionId: 'source',
+      panes: [{id: 'candidate', sessionId: 'candidate', title: 'candidate'}]}))
     const preview = await service.sessionRemovalImpact('source')
     assert.deepEqual(preview.directories, [cwd])
     assert.equal(preview.workbenches.length, 2)
     const before = await store.read()
     await assert.rejects(service.forgetSession('source', async () => {throw new Error('native deletion failed')}), /native deletion failed/)
     assert.deepEqual(await store.read(), before)
-    assert.equal((await readPanes(cwd, 'ordinary')).panes.length, 2)
+    assert.equal((await readOrdinary()).panes.length, 2)
 
     let nativeDeleted = false
     await service.forgetSession('source', async () => { nativeDeleted = true })
@@ -71,10 +77,10 @@ test('permanent removal clears transcript copies and legacy workbench references
     assert.equal(after.runs[0].mainline, undefined)
     assert.doesNotMatch(JSON.stringify(after), /exclusive mainline/)
     assert.deepEqual(after.continuations, {})
-    const ordinary = await readPanes(cwd, 'ordinary')
+    const ordinary = await readOrdinary()
     assert.deepEqual(ordinary.panes.map(pane => pane.sessionId), ['candidate'])
     assert.deepEqual(ordinary.broadcasts.map(batch => [batch.id, batch.targets.map(target => target.sessionId)]), [['shared', ['candidate']]])
-    await assert.rejects(stat(storePath(cwd, 'source')), {code: 'ENOENT'})
+    await assert.rejects(stat(sourcePath), {code: 'ENOENT'})
     assert.equal(await readFile(artifact, 'utf8'), 'uncommitted artifact')
     assert.deepEqual(await readdir(store.directory), ['state.json'])
     await service.forgetSession('source')
@@ -85,8 +91,33 @@ test('permanent removal clears transcript copies and legacy workbench references
     })
     await service.forgetSession('candidate', async () => { /* Native host has confirmed the session is idle. */ })
     assert.deepEqual((await store.read()).runs, [])
-    assert.deepEqual((await readPanes(cwd, 'ordinary')).broadcasts, [])
+    assert.deepEqual((await readOrdinary()).broadcasts, [])
     assert.equal(await readFile(artifact, 'utf8'), 'uncommitted artifact')
+  })
+})
+
+test('malformed retired records preserve recognizable links without blocking unrelated session removal', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'qask-malformed-legacy-'))
+  t.after(() => rm(root, {recursive: true, force: true}))
+  await withWorkbenchDataHome(join(root, 'dsh'), async () => {
+    const service = new ComparisonService({}, {store: new ComparisonStore(join(root, 'state')), native: {}})
+    const broken = storePath(root, 'old-hub')
+    const unsupported = storePath(root, 'another-hub')
+    const badJson = '{"panes":[{"sessionId":"old-member","worktree":{"path":"/old-directory"}},'
+    const badShape = JSON.stringify({version: 1, panes: [], broadcasts: [{targets: null}]})
+    await mkdir(dirname(broken), {recursive: true})
+    await writeFile(broken, badJson)
+    await writeFile(unsupported, badShape)
+
+    assert.deepEqual(await service.sessionRemovalImpact('unrelated-session'), {directories: [], workbenches: []})
+    for (const id of ['old-member', 'old-hub', 'another-hub']) {
+      assert.deepEqual(await service.sessionRemovalImpact(id), {directories: [], workbenches: ['1 个旧版工作台']})
+    }
+    let removed = false
+    await service.forgetSession('unrelated-session', async () => { removed = true })
+    assert.equal(removed, true)
+    assert.equal(await readFile(broken, 'utf8'), badJson)
+    assert.equal(await readFile(unsupported, 'utf8'), badShape)
   })
 })
 

@@ -1,11 +1,11 @@
-import { execFile } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { constants, type Stats } from 'node:fs'
-import { lstat, open, realpath } from 'node:fs/promises'
-import { devNull } from 'node:os'
+import { lstat, open, readdir, realpath } from 'node:fs/promises'
 import { isAbsolute, join, relative, sep, win32 } from 'node:path'
-import { comparisonSnapshotLimits, compareSnapshots, readComparisonRepositoryIdentity, readComparisonSnapshot, readComparisonSnapshotPatch,
-  type ComparisonSnapshot, type SnapshotFile } from './comparison-snapshot.js'
+import { runGit as safeRunGit } from './safe-git.js'
+import { lfFromCrlf, liveCheckoutOptions, readCheckoutPolicy, withoutCheckoutFilters } from './git-checkout.js'
+import { comparisonResultFiles, comparisonSnapshotLimits, compareSnapshots, readComparisonRepositoryIdentity, readComparisonSnapshotPatch,
+  readStoredComparisonSnapshot, type ComparisonSnapshot, type SnapshotFile } from './comparison-snapshot.js'
 
 export interface ComparisonApplicationPreview {
   fingerprint: string
@@ -26,6 +26,9 @@ interface FileChange {
   after?: SnapshotFile
 }
 
+type ExpectedFiles = Map<string, SnapshotFile>
+type ExpectedDirectories = Map<string, Set<string>>
+
 interface TargetState {
   root: string
   fingerprint: string
@@ -36,27 +39,7 @@ const targetLocks = new Map<string, Promise<unknown>>()
 const readLimit = 32 * 1024 * 1024
 
 function runGit(cwd: string, args: string[], input?: Buffer): Promise<Buffer> {
-  const env: NodeJS.ProcessEnv = { ...process.env, LC_ALL: 'C' }
-  for (const key of Object.keys(env)) if (key.toUpperCase().startsWith('GIT_')) delete env[key]
-  Object.assign(env, {
-    GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: devNull, GIT_OPTIONAL_LOCKS: '0',
-    GIT_TERMINAL_PROMPT: '0', GIT_NO_REPLACE_OBJECTS: '1', GIT_NO_LAZY_FETCH: '1',
-    GIT_ALLOW_PROTOCOL: 'file',
-  })
-  return new Promise((resolve, reject) => {
-    const child = execFile('git', [
-      '-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=' + devNull,
-      '-c', 'core.protectHFS=true', '-c', 'core.protectNTFS=true',
-      '-c', 'core.filemode=true', '-c', 'core.autocrlf=false', '-c', 'core.safecrlf=false',
-      '-c', 'apply.ignoreWhitespace=no', ...args,
-    ], { cwd, env, encoding: 'buffer', windowsHide: true, timeout: 120_000, maxBuffer: readLimit },
-    (error, stdout, stderr) => {
-      if (error) reject(new Error(`Git ${args[0]}: ${stderr.toString().trim() || error.message}`))
-      else resolve(stdout)
-    })
-    child.stdin?.on('error', () => undefined)
-    child.stdin?.end(input)
-  })
+  return safeRunGit(cwd, args, { input, maxBytes: readLimit, timeout: 120_000 })
 }
 
 async function gitLine(cwd: string, args: string[]): Promise<string> {
@@ -89,7 +72,7 @@ function validatePath(path: string): void {
 
 function fileChanges(base: ComparisonSnapshot, result: ComparisonSnapshot): FileChange[] {
   const before = new Map(base.files.map((file) => [file.path, file]))
-  const after = new Map(result.files.map((file) => [file.path, file]))
+  const after = new Map(comparisonResultFiles(base, result).map((file) => [file.path, file]))
   return [...new Set([...before.keys(), ...after.keys()])].sort().flatMap((path) => {
     const old = before.get(path)
     const updated = after.get(path)
@@ -128,19 +111,63 @@ async function readStableFile(path: string, initial: Stats): Promise<Buffer> {
   }
 }
 
-async function verifyFile(root: string, path: string, expected: SnapshotFile | undefined,
-  format: ComparisonSnapshot['objectFormat']): Promise<unknown> {
+function expectedPaths(changes: FileChange[], side: 'before' | 'after') {
+  const files: ExpectedFiles = new Map()
+  const directories: ExpectedDirectories = new Map()
+  for (const change of changes) {
+    const file = change[side]
+    if (!file) continue
+    files.set(change.path, file)
+    const parts = change.path.split('/')
+    for (let count = 1; count < parts.length; count++) {
+      const directory = parts.slice(0, count).join('/')
+      const children = directories.get(directory) ?? new Set()
+      children.add(parts[count])
+      directories.set(directory, children)
+    }
+  }
+  return { files, directories }
+}
+
+// When a patch replaces a directory with a file, every item it will remove
+// must be in the approved snapshot. Git's patch check does not ensure this.
+async function verifyReplacementDirectory(root: string, path: string, directories: ExpectedDirectories): Promise<unknown> {
+  const target = join(root, path)
+  const stat = await lstat(target)
+  if (!stat.isDirectory() || await realpath(target) !== target) throw new Error('目标目录已变化：' + path)
+  const names = (await readdir(target)).sort()
+  const expected = directories.get(path)!
+  if (names.length !== expected.size || names.some((name) => !expected.has(name))) {
+    throw new Error('将替换的目标目录包含补丁之外的文件或目录：' + path)
+  }
+  const nested = []
+  for (const name of names) {
+    const child = path + '/' + name
+    if (directories.has(child)) nested.push(await verifyReplacementDirectory(root, child, directories))
+  }
+  if (!sameFile(stat, await lstat(target))) throw new Error('读取期间目标目录发生变化：' + path)
+  return [path, statIdentity(stat), nested]
+}
+
+async function verifyFile(root: string, path: string, files: ExpectedFiles, directories: ExpectedDirectories,
+  format: ComparisonSnapshot['objectFormat'], normalizes: boolean): Promise<unknown> {
+  const expected = files.get(path)
   const segments = path.split('/')
-  const parentIdentity: Array<number[] | null> = []
+  const parentIdentity: number[][] = []
   let directory = root
-  for (const segment of segments.slice(0, -1)) {
-    directory = join(directory, segment)
+  for (let index = 0; index < segments.length - 1; index++) {
+    directory = join(directory, segments[index])
     const parent = await statIfPresent(directory)
     if (!parent) {
       if (expected) throw new Error('目标中缺少原文件：' + path)
       return [path, parentIdentity, null]
     }
-    if (!parent.isDirectory() || parent.isSymbolicLink()) throw new Error('目标路径经过非目录或符号链接：' + path)
+    if (!parent.isDirectory()) {
+      if (!expected && parent.isFile() && files.has(segments.slice(0, index + 1).join('/'))) {
+        return [path, parentIdentity, statIdentity(parent)]
+      }
+      throw new Error('目标路径经过非目录或符号链接：' + path)
+    }
     if (await statIfPresent(join(directory, '.git'))) throw new Error('目标路径属于嵌套 Git 工作区：' + path)
     parentIdentity.push([parent.dev, parent.ino])
   }
@@ -148,10 +175,12 @@ async function verifyFile(root: string, path: string, expected: SnapshotFile | u
   const target = join(root, path)
   const state = await statIfPresent(target)
   if (!expected) {
+    if (directories.has(path)) return [path, parentIdentity, await verifyReplacementDirectory(root, path, directories)]
     if (state) throw new Error('目标新增路径已存在：' + path)
     return [path, parentIdentity, null]
   }
-  if (!state?.isFile() || state.isSymbolicLink() || state.size !== expected.bytes ||
+  if (!state?.isFile() || state.size > comparisonSnapshotLimits.fileBytes ||
+      (state.size !== expected.bytes && !normalizes) ||
       (state.mode & 0o100 ? '100755' : '100644') !== expected.mode) {
     throw new Error('目标文件内容、类型或模式与共同起点不同：' + path)
   }
@@ -162,7 +191,13 @@ async function verifyFile(root: string, path: string, expected: SnapshotFile | u
     throw new Error('读取期间目标文件发生变化：' + path)
   }
   const oid = createHash(format).update(`blob ${data.length}\0`).update(data).digest('hex')
-  if (oid !== expected.oid) throw new Error('目标文件内容与共同起点不同：' + path)
+  if (oid !== expected.oid) {
+    const lf = normalizes ? lfFromCrlf(data) : undefined
+    if (!lf || lf.length !== expected.bytes ||
+        createHash(format).update(`blob ${lf.length}\0`).update(lf).digest('hex') !== expected.oid) {
+      throw new Error('目标文件内容与共同起点不同：' + path)
+    }
+  }
   return [path, parentIdentity, statIdentity(state), oid]
 }
 
@@ -177,13 +212,14 @@ async function indexFingerprint(path: string): Promise<string> {
 async function targetState(base: ComparisonSnapshot, result: ComparisonSnapshot,
   targetCwd: string, changes: FileChange[], expectedSide: 'before' | 'after' = 'before'): Promise<TargetState> {
   const root = await targetRoot(targetCwd)
-  const [head, branch, format, indexPath, indexEntries, repositoryIdentity] = await Promise.all([
+  const [head, branch, format, indexPath, indexEntries, repositoryIdentity, checkout] = await Promise.all([
     gitLine(root, ['rev-parse', '--verify', 'HEAD^{commit}']),
     gitLine(root, ['rev-parse', '--symbolic-full-name', 'HEAD']),
     gitLine(root, ['rev-parse', '--show-object-format']),
     gitLine(root, ['rev-parse', '--path-format=absolute', '--git-path', 'index']),
     runGit(root, ['ls-files', '-v', '--stage', '-z']),
     readComparisonRepositoryIdentity(root),
+    readCheckoutPolicy(root, changes.map(change => change.path)),
   ])
   const expectedRepository = base.repositoryIdentity ?? (root === base.repoRoot ? repositoryIdentity
     : await readComparisonRepositoryIdentity(base.repoRoot).catch(() => undefined))
@@ -200,21 +236,14 @@ async function targetState(base: ComparisonSnapshot, result: ComparisonSnapshot,
   }
   const index = await indexFingerprint(indexPath)
   const gitFingerprint = createHash('sha256').update(JSON.stringify([root, repositoryIdentity, head, branch, format, indexPath, index])).digest('hex')
+  const expected = expectedPaths(changes, expectedSide)
   const files = []
   for (const change of changes) {
-    files.push(await verifyFile(root, change.path, change[expectedSide], format))
+    files.push(await verifyFile(root, change.path, expected.files, expected.directories, format,
+      (expectedSide === 'after' || base.commit === base.baseCommit) && checkout.normalizes(change.path)))
   }
-  const fingerprint = createHash('sha256').update(JSON.stringify([base.id, result.id, gitFingerprint, files])).digest('hex')
+  const fingerprint = createHash('sha256').update(JSON.stringify([base.id, result.id, gitFingerprint, checkout.fingerprint, files])).digest('hex')
   return { root, fingerprint, gitFingerprint }
-}
-
-async function loadSnapshot(request: ComparisonSnapshot): Promise<ComparisonSnapshot> {
-  const snapshot = await readComparisonSnapshot(request.id)
-  if (!snapshot || snapshot.repoRoot !== request.repoRoot || snapshot.tree !== request.tree ||
-      snapshot.commit !== request.commit || snapshot.baseCommit !== request.baseCommit) {
-    throw new Error('无法核实用于应用的固定快照')
-  }
-  return snapshot
 }
 
 async function withTargetLock<T>(target: string, operation: () => Promise<T>): Promise<T> {
@@ -244,6 +273,13 @@ interface PreparedApplication {
 
 const applyFlags = ['apply', '--no-index', '--binary', '--whitespace=nowarn']
 
+async function runApply(root: string, patch: Buffer, check = false): Promise<void> {
+  const guards = await withoutCheckoutFilters(root)
+  await safeRunGit(root, [...guards, ...applyFlags, ...(check ? ['--check'] : []), '-'], {
+    ...liveCheckoutOptions, input: patch, maxBytes: readLimit, timeout: 120_000,
+  })
+}
+
 function blocked(preview: ComparisonApplicationPreview, reason: string): ComparisonApplicationPreview {
   return { ...preview, canApply: false, reason }
 }
@@ -257,7 +293,7 @@ function fileList(files: readonly string[]): string {
 
 async function prepare(baseRequest: ComparisonSnapshot, resultRequest: ComparisonSnapshot,
   targetCwd: string): Promise<PreparedApplication> {
-  const [base, result] = await Promise.all([loadSnapshot(baseRequest), loadSnapshot(resultRequest)])
+  const [base, result] = await Promise.all([readStoredComparisonSnapshot(baseRequest), readStoredComparisonSnapshot(resultRequest)])
   const diff = await compareSnapshots(base, result)
   const changes = fileChanges(base, result)
   const preview: ComparisonApplicationPreview = { fingerprint: '', patch: diff.patch,
@@ -284,7 +320,7 @@ async function prepare(baseRequest: ComparisonSnapshot, resultRequest: Compariso
     const patch = await readComparisonSnapshotPatch(base, result)
     if (!patch.length) throw new Error('未能生成用于应用的补丁')
     const state = await targetState(base, result, targetCwd, changes)
-    await runGit(state.root, [...applyFlags, '--check', '-'], patch)
+    await runApply(state.root, patch, true)
     const confirmed = await targetState(base, result, targetCwd, changes)
     if (confirmed.fingerprint !== state.fingerprint) throw new Error('预检期间目标工作区发生变化')
     return { ...prepared, preview: { ...preview, canApply: true, fingerprint: state.fingerprint }, state, patch }
@@ -321,7 +357,7 @@ export async function applyComparisonApplication(base: ComparisonSnapshot, resul
     }
     // Git rechecks the entire patch before writing. This does not lock out external worktree writers.
     try {
-      await runGit(state.root, [...applyFlags, '-'], patch)
+      await runApply(state.root, patch)
     } catch (error) {
       try {
         const afterFailure = await targetState(prepared.base, prepared.result, targetCwd, changes)
@@ -345,15 +381,17 @@ export async function checkComparisonApplication(baseRequest: ComparisonSnapshot
   return withTargetWorktreeLock(targetCwd, async (root) => {
     if (!root) return 'uncertain'
     try {
-      const [base, result] = await Promise.all([loadSnapshot(baseRequest), loadSnapshot(resultRequest)])
+      const [base, result] = await Promise.all([readStoredComparisonSnapshot(baseRequest), readStoredComparisonSnapshot(resultRequest)])
       const changes = fileChanges(base, result)
       if (!changes.length) return 'uncertain'
       const [after, before] = await Promise.allSettled([
         targetState(base, result, targetCwd, changes, 'after'), targetState(base, result, targetCwd, changes),
       ])
-      if (after.status === 'fulfilled' && after.value.root === root && after.value.gitFingerprint === gitFingerprint) return 'applied'
-      if (before.status === 'fulfilled' && before.value.root === root && before.value.gitFingerprint === gitFingerprint) return 'unchanged'
-      return 'uncertain'
+      const matches = (state: PromiseSettledResult<TargetState>) =>
+        state.status === 'fulfilled' && state.value.root === root && state.value.gitFingerprint === gitFingerprint
+      const afterMatches = matches(after)
+      if (afterMatches === matches(before)) return 'uncertain'
+      return afterMatches ? 'applied' : 'unchanged'
     } catch { return 'uncertain' }
   })
 }

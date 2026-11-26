@@ -5,7 +5,8 @@ import { tmpdir } from 'node:os'
 import { delimiter, join } from 'node:path'
 import { test } from 'node:test'
 import { applyComparisonApplication, checkComparisonApplication, previewComparisonApplication } from '../lib/comparison-apply.js'
-import { captureComparisonSnapshot, captureResultSnapshot, materializeComparisonSnapshot } from '../lib/comparison-snapshot.js'
+import { captureCommittedComparisonSnapshot, captureComparisonSnapshot, captureResultSnapshot, compareSnapshots, inspectSnapshotSource, materializeComparisonSnapshot } from '../lib/comparison-snapshot.js'
+import { ensureReservedNamedWorktree } from '../lib/worktree.js'
 
 function git(cwd, ...args) {
   return execFileSync('git', args, {
@@ -111,6 +112,130 @@ test('rejects a touched-file drift and leaves every other affected path unchange
   assert.equal(await readFile(join(cwd, 'app.txt'), 'utf8'), 'another local edit after preview\n')
   await assert.rejects(lstat(join(cwd, 'new.txt')), { code: 'ENOENT' })
   assert.deepEqual(await readFile(join(source, '.git', 'index')), index)
+})
+
+test('applies file and directory replacements only when all replaced entries match the preview', async (t) => {
+  const { source, cwd } = await fixture(t, async () => {})
+  await writeFile(join(cwd, 'guide'), 'old guide\n')
+  await mkdir(join(cwd, 'manual/chapter'), { recursive: true })
+  await writeFile(join(cwd, 'manual/chapter/first.md'), 'old chapter\n')
+  const base = await captureResultSnapshot(cwd)
+  const route = await materializeComparisonSnapshot(base, 'replacement-route')
+  await rm(join(route.cwd, 'guide'))
+  await mkdir(join(route.cwd, 'guide/chapter'), { recursive: true })
+  await writeFile(join(route.cwd, 'guide/chapter/first.md'), 'new chapter\n')
+  await rm(join(route.cwd, 'manual'), { recursive: true })
+  await writeFile(join(route.cwd, 'manual'), 'new manual\n')
+  const result = await captureResultSnapshot(route.cwd)
+  const index = await readFile(join(source, '.git', 'index'))
+
+  const preview = await previewComparisonApplication(base, result, cwd)
+  assert.equal(preview.canApply, true, preview.reason)
+  const extra = join(cwd, 'manual/chapter/local.txt')
+  await writeFile(extra, 'keep untracked work\n')
+  const refused = await applyComparisonApplication(base, result, cwd, preview.fingerprint)
+  assert.equal(refused.applied, false)
+  assert.match(refused.reason, /补丁之外/)
+  assert.equal(await readFile(extra, 'utf8'), 'keep untracked work\n')
+  assert.equal(await readFile(join(cwd, 'guide'), 'utf8'), 'old guide\n')
+  await rm(extra)
+
+  const again = await previewComparisonApplication(base, result, cwd)
+  assert.equal(again.canApply, true, again.reason)
+  assert.notEqual(again.fingerprint, preview.fingerprint)
+  let gitFingerprint
+  const applied = await applyComparisonApplication(base, result, cwd, again.fingerprint, async (fingerprint) => {
+    gitFingerprint = fingerprint
+  })
+  assert.equal(applied.applied, true, applied.reason)
+  assert.equal(await readFile(join(cwd, 'guide/chapter/first.md'), 'utf8'), 'new chapter\n')
+  assert.equal(await readFile(join(cwd, 'manual'), 'utf8'), 'new manual\n')
+  assert.deepEqual(await readFile(join(source, '.git', 'index')), index)
+  assert.equal(await checkComparisonApplication(base, result, cwd, gitFingerprint), 'applied')
+  await writeFile(join(cwd, 'guide/chapter/later.txt'), 'new untracked work\n')
+  assert.equal(await checkComparisonApplication(base, result, cwd, gitFingerprint), 'uncertain')
+})
+
+test('applies a committed baseline to CRLF files without changing the index or accepting mixed endings', async (t) => {
+  const { parent, source, cwd } = await fixture(t, async () => {})
+  const xdg = join(parent, 'xdg')
+  const globalConfig = join(xdg, 'git/config')
+  await mkdir(join(xdg, 'git'), { recursive: true })
+  await writeFile(globalConfig, '[core]\n\tautocrlf = true\n')
+  const previousXdg = process.env.XDG_CONFIG_HOME
+  process.env.XDG_CONFIG_HOME = xdg
+  t.after(() => {
+    if (previousXdg === undefined) delete process.env.XDG_CONFIG_HOME
+    else process.env.XDG_CONFIG_HOME = previousXdg
+  })
+  git(source, 'config', '--unset', 'core.autocrlf')
+  assert.equal(git(source, 'config', '--get', 'core.autocrlf'), 'true')
+  const readme = join(cwd, 'readme.txt')
+  const attr = join(cwd, 'attribute.txt')
+  await writeFile(join(source, '.gitattributes'), 'src/attribute.txt text=auto eol=crlf\n')
+  await writeFile(readme, 'first\r\nsecond\r\n')
+  await writeFile(attr, 'attribute baseline\r\n')
+  git(source, 'add', '.gitattributes', 'src/readme.txt', 'src/attribute.txt')
+  git(source, '-c', 'user.name=Test', '-c', 'user.email=test@example.org', '-c', 'commit.gpgSign=false',
+    'commit', '-qm', 'Text', '--', '.gitattributes', 'src/readme.txt', 'src/attribute.txt')
+  const base = await captureCommittedComparisonSnapshot(cwd)
+  const route = await ensureReservedNamedWorktree({
+    path: join(parent, 'normalized-route'), branch: 'normalized-route',
+    linked: {repoRoot: source, repositoryIdentity: base.repositoryIdentity, commit: base.commit},
+  })
+  const routeCwd = join(route.path, 'src')
+  assert.equal(await readFile(join(routeCwd, 'readme.txt'), 'utf8'), 'first\r\nsecond\r\n')
+  assert.equal(await readFile(join(routeCwd, 'attribute.txt'), 'utf8'), 'attribute baseline\r\n')
+  assert.equal(git(route.path, 'status', '--porcelain'), '')
+  assert.equal((await inspectSnapshotSource(routeCwd)).dirty, false)
+  assert.deepEqual((await compareSnapshots(base, await captureResultSnapshot(routeCwd))).files, [])
+  await writeFile(join(routeCwd, 'readme.txt'), 'first\r\nnew\r\n')
+  await writeFile(join(routeCwd, 'attribute.txt'), 'attribute change\n')
+  const result = await captureResultSnapshot(routeCwd)
+  assert.deepEqual((await compareSnapshots(base, result)).files.map(file => file.path), ['src/attribute.txt', 'src/readme.txt'])
+  const restored = await materializeComparisonSnapshot(result, 'crlf-restored')
+  assert.deepEqual(await readFile(join(restored.cwd, 'app.txt')), await readFile(join(routeCwd, 'app.txt')))
+
+  const index = await readFile(join(source, '.git', 'index'))
+  const reviewed = await previewComparisonApplication(base, result, cwd)
+  assert.equal(reviewed.canApply, true, reviewed.reason)
+  await writeFile(globalConfig, '[core]\n\tautocrlf = input\n')
+  const changedConfig = await applyComparisonApplication(base, result, cwd, reviewed.fingerprint)
+  assert.equal(changedConfig.applied, false)
+  assert.match(changedConfig.reason, /重新预览/)
+  await writeFile(globalConfig, '[core]\n\tautocrlf = true\n')
+
+  await writeFile(readme, 'first\nsecond\r\n')
+  const mixed = await previewComparisonApplication(base, result, cwd)
+  assert.equal(mixed.canApply, false)
+  await writeFile(readme, 'first\r\nsecond\r\n')
+  const refreshed = await previewComparisonApplication(base, result, cwd)
+  assert.equal(refreshed.canApply, true, refreshed.reason)
+  let gitFingerprint
+  const applied = await applyComparisonApplication(base, result, cwd, refreshed.fingerprint, async (fingerprint) => {
+    gitFingerprint = fingerprint
+  })
+  assert.equal(applied.applied, true, applied.reason)
+  assert.equal(await readFile(readme, 'utf8'), 'first\r\nnew\r\n')
+  assert.equal(await readFile(attr, 'utf8'), 'attribute change\r\n')
+  assert.equal(await readFile(join(cwd, 'app.txt'), 'utf8'), 'working source baseline\nsecond line\n')
+  assert.deepEqual(await readFile(join(source, '.git', 'index')), index)
+  assert.equal(await checkComparisonApplication(base, result, cwd, gitFingerprint), 'applied')
+})
+
+test('patch previews and writes do not run configured checkout filters', async (t) => {
+  const { source, cwd, base, result } = await fixture(t, async (route) => {
+    await writeFile(join(route.cwd, 'app.txt'), 'captured result bytes\n')
+  })
+  await writeFile(join(source, '.git', 'info', 'attributes'), 'src/app.txt filter=sample\n')
+  git(source, 'config', 'filter.sample.required', 'true')
+  git(source, 'config', 'filter.sample.clean', 'echo clean > filter-ran; exit 1')
+  git(source, 'config', 'filter.sample.smudge', 'echo smudge > filter-ran; exit 1')
+  const preview = await previewComparisonApplication(base, result, cwd)
+  assert.equal(preview.canApply, true, preview.reason)
+  assert.equal((await applyComparisonApplication(base, result, cwd, preview.fingerprint)).applied, true)
+  assert.equal(await readFile(join(cwd, 'app.txt'), 'utf8'), 'captured result bytes\n')
+  await assert.rejects(lstat(join(source, 'filter-ran')), { code: 'ENOENT' })
 })
 
 test('a frozen linked worktree result applies only to the original repository and can be reconciled', async (t) => {

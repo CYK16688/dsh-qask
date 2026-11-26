@@ -1,7 +1,7 @@
 import { browserLink } from './adapters.js'
 
 export interface WebChatDispatchResult {
-  status: 'sent' | 'filled' | 'blocked' | 'unavailable'
+  status: 'sent' | 'filled' | 'blocked' | 'unavailable' | 'uncertain'
   message?: string
 }
 
@@ -146,6 +146,7 @@ export function buildWebChatDispatchScript(url: string, text: string): string {
     const permitted = () => window.top === window && (${chatRoute}) &&
       !${loginPath}.test(location.pathname) && !${loginPath}.test(location.hash.slice(1).split('?')[0]);
     const blocked = () => ({ status: 'blocked', message: '网页不在可填写的聊天页面' });
+    const uncertain = () => ({ status: 'uncertain', message: '请在网页内核对消息和草稿。' });
     if (!permitted()) return blocked();
 
     const text = ${JSON.stringify(text)};
@@ -198,10 +199,10 @@ export function buildWebChatDispatchScript(url: string, text: string): string {
       selection.removeAllRanges();
       selection.addRange(range);
       if (!document.execCommand('insertText', false, text)) {
-        return { status: 'unavailable', message: '无法填写网页输入框' };
+        return uncertain();
       }
     }
-    if (!permitted()) return blocked();
+    if (!permitted()) return uncertain();
 
     const normalize = value => value.replace(/\r\n?/g, '\n');
     const expected = normalize(text);
@@ -228,7 +229,7 @@ export function buildWebChatDispatchScript(url: string, text: string): string {
       }
     };
     if (!containsDraft(writable(target) ? target : findEditor())) {
-      return { status: 'unavailable', message: '网页未保留输入，请检查后手动发送' };
+      return uncertain();
     }
     if (!sendControls.length) return { status: 'filled' };
 
@@ -236,9 +237,9 @@ export function buildWebChatDispatchScript(url: string, text: string): string {
     // Some composers render or enable the button asynchronously after input.
     for (const delay of [150, 150, 250, 350]) {
       await new Promise(resolve => setTimeout(resolve, delay));
-      if (!permitted()) return blocked();
+      if (!permitted()) return uncertain();
       const composer = writable(target) ? target : findEditor();
-      if (!containsDraft(composer)) return { status: 'unavailable', message: '网页草稿已变化' };
+      if (!containsDraft(composer)) return uncertain();
       const scope = scopeSelector && composer.closest(scopeSelector);
       const form = composer.closest('form');
       const control = findFirst(sendControls, node => visible(node) &&

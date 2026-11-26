@@ -35,6 +35,7 @@ interface NativeConversationProps extends NativeConversationKit {
   fallback?: any
   layoutManaged?: boolean
   taskModelManaged?: boolean
+  historyOnly?: boolean
   onReady?(): void
 }
 
@@ -155,7 +156,7 @@ export function createNativeConversation(React: ReactHost, sessions: Sessions | 
   }
 
   function RetainedConversation({
-    sessions, sessionId, SessionProvider, renderFactorySlot, fallback, layoutManaged, taskModelManaged, onReady,
+    sessions, sessionId, SessionProvider, renderFactorySlot, fallback, layoutManaged, taskModelManaged, historyOnly, onReady,
   }: NativeConversationProps & Required<NativeConversationKit> & { sessions: Sessions }): any {
     const [retention, setRetention] = React.useState<Retention>({ phase: 'opening' })
     const [attempt, setAttempt] = React.useState(0)
@@ -217,7 +218,8 @@ export function createNativeConversation(React: ReactHost, sessions: Sessions | 
         fallback,
       )
     }
-    return h('div', { style: conversationFrame, 'data-multipane-native-conversation': sessionId },
+    return h('div', { style: conversationFrame, 'data-multipane-native-conversation': sessionId,
+      'data-multipane-history-only': historyOnly || undefined },
       h(SessionProvider, { session: retention.reference },
         renderFactorySlot(CONVERSATION_FACTORY, { variant: 'embedded', phase: 'active', hero: false }, {
           fallback: fallback ?? h('p', { role: 'status' }, 'DSH 原生对话暂不可用。'),

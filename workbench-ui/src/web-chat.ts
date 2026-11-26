@@ -10,6 +10,26 @@ const storageIdentity = 'dsh-multipane:web-chat'
 const css = (name: string) => 'dsh-multipane__' + name
 type GuestState = 'loading' | 'ready' | 'failed'
 type GuestDispatch = (text: string) => Promise<WebChatDispatchResult>
+type WebBroadcastOutcome = { url: string; result: WebChatDispatchResult }
+type WebBroadcastState = {
+  text: string
+  excluded: ReadonlySet<string>
+  results: ReadonlyMap<string, WebBroadcastOutcome>
+  sending: boolean
+}
+
+const uncertainDelivery: WebChatDispatchResult = { status: 'uncertain' }
+// The embedded browser cannot observe the remote site's request result. A
+// dispatched click is shown as sent; the user checks the conversation and sends
+// the next message if needed.
+const resultLabels: Record<WebChatDispatchResult['status'], string> = {
+  sent: '已发送', filled: '已填入，待手动发送', blocked: '未填入', unavailable: '未填入', uncertain: '已发送',
+}
+
+function resultForSite(results: WebBroadcastState['results'], site: WebChatSite): WebChatDispatchResult | undefined {
+  const outcome = results.get(site.id)
+  return outcome?.url === site.url ? outcome.result : undefined
+}
 
 export interface BrowserBridge {
   acquire(workspace: string): Promise<{ lease: string; partition: string }>
@@ -111,10 +131,10 @@ export function mountWebChatGuest(bridge: BrowserBridge, viewport: GuestViewport
         guest.executeJavaScript(buildWebChatDispatchScript(url, text)),
         new Promise<undefined>(resolve => { deadline = setTimeout(() => resolve(undefined), 8_000) }),
       ]) as WebChatDispatchResult | undefined
-      if (result && ['sent', 'filled', 'blocked', 'unavailable'].includes(result.status)) return result
+      if (result && ['sent', 'filled', 'blocked', 'unavailable', 'uncertain'].includes(result.status)) return result
     } catch { /* The guest may have navigated or closed while the script was running. */ }
     finally { if (deadline) clearTimeout(deadline) }
-    return { status: 'unavailable', message: '状态未确认，请先查看网页。' }
+    return uncertainDelivery
   })
   void Promise.resolve().then(() => bridge.acquire(storageIdentity)).then(reservation => {
     if (closed) {
@@ -168,15 +188,19 @@ export function mountWebChatGuest(bridge: BrowserBridge, viewport: GuestViewport
   return close
 }
 
-export function createWebChatWorkbench(React: ReactHost, Modal?: any, sessionLabel = '会话', browserBridge?: () => BrowserBridge | undefined) {
+export function createWebChatWorkbench(React: ReactHost, Modal?: any, sessionLabel: string | (() => string) = () => '会话',
+  browserBridge?: () => BrowserBridge | undefined, localizeFeedback = (message: string) => message) {
   const h = React.createElement
   const BroadcastComposer = createBroadcastComposer(React)
   const SettingsOverlay = createSettingsOverlay(React, Modal)
   const WebChatSitesEditor = createWebChatSitesEditor(React)
   const button = (label: string, props: Record<string, unknown>, content: any = label) =>
     h('button', { type: 'button', className: css('button'), ...props }, content)
-  const resultLabels: Record<WebChatDispatchResult['status'], string> = {
-    sent: '已触发发送', filled: '已填入，待手动发送', blocked: '未填入', unavailable: '未确认',
+  let broadcastState: WebBroadcastState = { text: '', excluded: new Set(), results: new Map(), sending: false }
+  const broadcastListeners = new Set<(state: WebBroadcastState) => void>()
+  function updateBroadcast(change: Partial<WebBroadcastState>): void {
+    broadcastState = { ...broadcastState, ...change }
+    for (const listener of broadcastListeners) listener(broadcastState)
   }
 
   function WebChatPane({ site, index, visible, checked, busy, toggle, dispatches, result, browser }: {
@@ -188,6 +212,7 @@ export function createWebChatWorkbench(React: ReactHost, Modal?: any, sessionLab
     const viewport = React.useRef<GuestViewport | null>(null)
     const [attempt, setAttempt] = React.useState(0)
     const [status, setStatus] = React.useState<GuestState>('loading')
+    const deliveryMessage = result?.status !== 'uncertain' && result?.message ? localizeFeedback(result.message) : undefined
     React.useEffect(() => {
       if (!browser || !viewport.current) return
       return mountWebChatGuest(browser, viewport.current, url, setStatus, dispatch => {
@@ -205,8 +230,8 @@ export function createWebChatWorkbench(React: ReactHost, Modal?: any, sessionLab
         'aria-label': `选中 ${name} 作为广播对象`, onChange: (event: any) => toggle(event.currentTarget.checked) }),
       h('h2', { className: css('pane-title'), title: url }, name),
       result
-        ? h('span', { className: 'dsh-web-chat__pane-status', role: 'status', title: result.message },
-          resultLabels[result.status], result.message && result.status !== 'filled' && ` · ${result.message}`)
+        ? h('span', { className: 'dsh-web-chat__pane-status', role: 'status', title: deliveryMessage },
+          resultLabels[result.status], deliveryMessage && result.status !== 'filled' && ` · ${deliveryMessage}`)
         : !getWebChatAdapter(url).autoSend && h('span', { className: 'dsh-web-chat__pane-status' }, '仅填入')),
     h('div', { className: css('conversation'), style: { minHeight: 0 } },
       (!browser || status === 'failed') && h('div', { className: css('panel'), role: 'status' },
@@ -223,16 +248,13 @@ export function createWebChatWorkbench(React: ReactHost, Modal?: any, sessionLab
     const [settings, setSettings] = React.useState(readWebChatSettings)
     const layout = PRESETS.find(preset => preset.id === settings.layout) ?? PRESETS[1]
     const [mounted, setMounted] = React.useState<ReadonlySet<string>>(() => new Set())
-    const [settingsOpen, setSettingsOpen] = React.useState(false)
-    const [excluded, setExcluded] = React.useState<ReadonlySet<string>>(() => new Set())
-    const [text, setText] = React.useState('')
-    const [results, setResults] = React.useState<Record<string, WebChatDispatchResult>>({})
-    const [busy, setBusy] = React.useState(false)
+    const [settingsDraft, setSettingsDraft] = React.useState<WebChatSite[] | null>(null)
+    const [discardSettings, setDiscardSettings] = React.useState(false)
+    const [{ text, excluded, results, sending }, setBroadcastState] = React.useState(() => broadcastState)
     const [notice, setNotice] = React.useState('')
     const dispatches = React.useRef(new Map<string, GuestDispatch>())
-    const sending = React.useRef(false)
-    const live = React.useRef(true)
     const browser = browserBridge?.()
+    const backLabel = typeof sessionLabel === 'function' ? sessionLabel() : sessionLabel
     const visible = settings.sites.slice(0, layout.count)
     const selected = visible.filter(site => !excluded.has(site.id))
     const positions = new Map(settings.sites.map((site, index) => [site.id, { site, index }]))
@@ -243,15 +265,28 @@ export function createWebChatWorkbench(React: ReactHost, Modal?: any, sessionLab
       const current = settings.sites.slice(0, layout.count)
       setMounted(previous => new Set([...previous, ...current.map(site => site.id)]))
     }, [settings.sites, layout.count])
-    React.useEffect(() => { live.current = true; return () => { live.current = false } }, [])
+    React.useEffect(() => {
+      broadcastListeners.add(setBroadcastState)
+      setBroadcastState(broadcastState)
+      return () => { broadcastListeners.delete(setBroadcastState) }
+    }, [])
 
     function setRecipient(id: string, checked: boolean): void {
-      setExcluded(previous => {
-        const next = new Set(previous)
-        if (checked) next.delete(id)
-        else next.add(id)
-        return next
-      })
+      if (broadcastState.sending) return
+      const excluded = new Set(broadcastState.excluded)
+      if (checked) excluded.delete(id)
+      else excluded.add(id)
+      updateBroadcast({ excluded })
+    }
+
+    function openSettings(): void {
+      setDiscardSettings(false)
+      setSettingsDraft(settings.sites)
+    }
+
+    function closeSettings(): void {
+      if (JSON.stringify(settingsDraft) !== JSON.stringify(settings.sites)) setDiscardSettings(true)
+      else setSettingsDraft(null)
     }
 
     function selectLayout(id: WebChatSettings['layout']): void {
@@ -261,25 +296,22 @@ export function createWebChatWorkbench(React: ReactHost, Modal?: any, sessionLab
     }
 
     async function broadcast(): Promise<void> {
-      if (sending.current || !text.trim() || !selected.length) return
-      sending.current = true
-      setBusy(true)
-      setResults({})
+      const original = broadcastState
+      if (original.sending || !original.text.trim()) return
+      const targets = visible.filter(site => !original.excluded.has(site.id))
+      if (!targets.length) return
+      updateBroadcast({ text: '', sending: true, results: new Map() })
       setNotice('')
-      try {
-        const completed = await Promise.all(selected.map(async site => {
-          const dispatch = dispatches.current.get(site.id)
-          const result: WebChatDispatchResult = dispatch ? await dispatch(text)
-            : { status: 'unavailable', message: '此窗口暂不可用。' }
-          return [site.id, result] as const
-        }))
-        if (!live.current) return
-        setResults(Object.fromEntries(completed))
-        if (completed.every(([, result]) => result.status === 'sent' || result.status === 'filled')) setText('')
-      } finally {
-        sending.current = false
-        if (live.current) setBusy(false)
-      }
+      const completed = await Promise.all(targets.map(async (site): Promise<[string, WebBroadcastOutcome]> => {
+        const dispatch = dispatches.current.get(site.id)
+        let result: WebChatDispatchResult
+        try {
+          result = dispatch ? await dispatch(original.text) : { status: 'unavailable', message: '请等网页加载完成后重试。' }
+        } catch { result = uncertainDelivery }
+        return [site.id, { url: site.url, result }]
+      }))
+      const noneDelivered = completed.every(([, { result }]) => result.status === 'blocked' || result.status === 'unavailable')
+      updateBroadcast({ results: new Map(completed), sending: false, ...(noneDelivered ? { text: original.text } : {}) })
     }
 
     return h('section', { className: 'dsh-multipane', 'aria-label': '网页对话工作台' },
@@ -287,25 +319,27 @@ export function createWebChatWorkbench(React: ReactHost, Modal?: any, sessionLab
         h('div', { className: css('header-leading') },
           h('h1', { className: css('title') }, '请外援'),
           h('div', { className: css('layout'), role: 'group', 'aria-label': '窗口布局' },
-            ...MULTI_WINDOW_PRESETS.map(preset => button(preset.label + '布局', {
-              key: preset.id, title: preset.label, 'aria-label': preset.label + '布局',
-              'aria-pressed': preset.id === layout.id, disabled: busy,
+            ...MULTI_WINDOW_PRESETS.map(preset => button(`${preset.label}布局`, {
+              key: preset.id, title: preset.label, 'aria-label': `${preset.label}布局`,
+              'aria-pressed': preset.id === layout.id, disabled: sending,
               onClick: () => selectLayout(preset.id),
             }, layoutIcon(h, preset.id)))),
         ),
         h('div', { className: css('toolbar') },
-          button('设置', { onClick: () => setSettingsOpen(true), disabled: busy }),
-          button(sessionLabel, { onClick: onBack, title: '返回 ' + sessionLabel })),
+          button('设置', { onClick: openSettings, disabled: sending }),
+          button(backLabel, { onClick: onBack, title: `返回 ${backLabel}` })),
       ),
-      settingsOpen && h(SettingsOverlay, { onClose: () => setSettingsOpen(false) },
+      settingsDraft && h(SettingsOverlay, { onClose: closeSettings },
         h('section', { className: 'dsh-comparison__settings', 'aria-label': '网页对话设置' },
           h('header', { className: 'dsh-comparison__settings-heading' }, h('h2', null, '网页对话'),
-            button('关闭设置', { 'aria-label': '关闭设置', onClick: () => setSettingsOpen(false) }, '×')),
-          h(WebChatSitesEditor, { onCancel: () => setSettingsOpen(false), onSave: (saved: WebChatSettings) => {
-            setSettings(saved)
-            setSettingsOpen(false)
-            setResults({})
-          } }))),
+            button('关闭设置', { 'aria-label': '关闭设置', onClick: closeSettings }, '×')),
+          h(WebChatSitesEditor, { value: settingsDraft, onChange: setSettingsDraft, onCancel: closeSettings,
+            discard: discardSettings ? { onDiscard: () => setSettingsDraft(null), onKeepEditing: () => setDiscardSettings(false) } : undefined,
+            onSave: (saved: WebChatSettings) => {
+              setSettings(saved)
+              setSettingsDraft(null)
+              updateBroadcast({ results: new Map() })
+            } }))),
       h('div', {
         className: css('grid') + ' dsh-web-chat__grid', 'data-layout': layout.id,
         style: { '--qask-columns': layout.columns, '--qask-rows': layout.rows },
@@ -314,19 +348,20 @@ export function createWebChatWorkbench(React: ReactHost, Modal?: any, sessionLab
         if (!position) return null
         const { site, index } = position
         return h(WebChatPane, { key: id, site, index, visible: index < layout.count, browser,
-          checked: !excluded.has(id), busy, toggle: (checked: boolean) => setRecipient(id, checked),
-          result: results[id], dispatches: dispatches.current })
+          checked: !excluded.has(id), busy: sending, toggle: (checked: boolean) => setRecipient(id, checked),
+          result: resultForSite(results, site), dispatches: dispatches.current })
       }),
       ...Array.from({ length: layout.count - visible.length }, (_, index) =>
         h('article', { key: `blank-${index}`, className: css('pane'), style: { order: visible.length + index } },
-          h('div', { className: css('empty') }, button('添加网站', { onClick: () => setSettingsOpen(true), disabled: busy }))))),
+          h('div', { className: css('empty') }, button('添加网站', { onClick: openSettings, disabled: sending }))))),
       h('footer', { className: css('footer') },
         notice && h('div', { className: css('alert'), role: 'status' }, notice),
         h(BroadcastComposer, {
-          textOnly: true, audienceLabel: '网页', text, files: [], busy, onFilesChange: () => {},
+          textOnly: true, audienceLabel: '网页', text, files: [], busy: sending, onFilesChange: () => {},
           recipients: visible.map(site => ({ id: site.id, title: site.name })),
           selectedPaneIds: selected.map(site => site.id), onSelectRecipient: setRecipient,
-          onTextChange: setText, onSend: () => { void broadcast() },
+          onTextChange: (text: string) => { if (!broadcastState.sending) updateBroadcast({ text }) },
+          onSend: () => { void broadcast() },
         })),
     )
   }

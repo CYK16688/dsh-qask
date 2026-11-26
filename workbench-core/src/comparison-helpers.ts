@@ -7,7 +7,7 @@ import { dirname, isAbsolute } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
 import type { ComparisonNative, ComparisonNativeEvent, ComparisonNativeObservation } from './host.js'
 import { contentText, broadcastMessageMatches, readBroadcastProgress, type TestEvidenceOptions } from './broadcast-results.js'
-import { hasWorkbenchConversation } from './comparison-types.js'
+import { hasWorkbenchCleanupRecovery, hasWorkbenchConversation } from './comparison-types.js'
 import type { ComparisonDispatch, ComparisonRun, ComparisonRoute, ComparisonSelection, WorkbenchGroup, WorkbenchMember } from './comparison-types.js'
 import type { ComparisonDatabase } from './comparison-store.js'
 import type { ComparisonApplicationIntent } from './comparison-types.js'
@@ -24,6 +24,11 @@ const message = (error: unknown) => error instanceof Error ? error.message : Str
 
 export function ownsSession(route: ComparisonRoute, sessionId: string): boolean {
   return route.sessionId === sessionId || Boolean(route.priorAttempts?.some(attempt => attempt.sessionId === sessionId))
+}
+
+export function isWorkbenchRouteSession(route: ComparisonRoute, sessionId: string): boolean {
+  const prefix = `session-comparison-${route.id}-`
+  return sessionId.startsWith(prefix) && /^[1-9]\d*$/.test(sessionId.slice(prefix.length))
 }
 
 export function isNativeMainline(run: ComparisonRun, route: ComparisonRoute): boolean {
@@ -69,7 +74,9 @@ export function workbenchMembers(run: ComparisonRun, archived: ReadonlySet<strin
   const members = new Map<string, WorkbenchMember>()
   const append = (sessionId: string, title: string, unavailable = false, createdByWorkbench = false) => {
     if (members.has(sessionId)) return
-    members.set(sessionId, {sessionId, title, ...(unavailable || archived.has(sessionId) ? {unavailable: true} : {}),
+    members.set(sessionId, {sessionId, title, ...(unavailable ? {unavailable: true} : {}),
+      ...(archived.has(sessionId) ? {archived: true} : {}),
+      ...(run.workbenchStandaloneSessionIds?.includes(sessionId) ? {showSeparately: true} : {}),
       ...(createdByWorkbench ? {createdByWorkbench: true} : {})})
   }
   if (run.entry !== 'standalone' && run.mainline) {
@@ -77,7 +84,7 @@ export function workbenchMembers(run: ComparisonRun, archived: ReadonlySet<strin
   }
   for (const [index, route] of run.routes.entries()) {
     if (route.detachedAt || (run.nativeWorkbench && route.cleanedAt)) continue
-    const created = route.sessionId !== run.sourceSessionId && route.sessionId === `session-comparison-${route.id}-${route.attempt}`
+    const created = route.sessionId !== run.sourceSessionId && isWorkbenchRouteSession(route, route.sessionId)
     append(route.sessionId, workbenchTitleLine(route.title) || `窗口 ${index + 1}`,
       !route.cwd || Boolean(route.cleanedAt || route.purgedAt), created)
   }
@@ -85,7 +92,9 @@ export function workbenchMembers(run: ComparisonRun, archived: ReadonlySet<strin
 }
 
 export function workbenchGroup(run: ComparisonRun, members: WorkbenchMember[],
-  {sourceTitle, workspaceId, pendingPreparation}: {sourceTitle?: string; workspaceId?: string; pendingPreparation?: true} = {}): WorkbenchGroup {
+  {sourceTitle, workspaceId, pendingPreparation, canForget}: {
+    sourceTitle?: string; workspaceId?: string; pendingPreparation?: true; canForget?: boolean
+  } = {}): WorkbenchGroup {
   const entry = run.entry === 'standalone' ? 'standalone' : 'task'
   const mainlineTitle = workbenchTitleLine(run.mainline?.title)
   let title = workbenchTitleLine(run.workbenchName) ||
@@ -104,24 +113,55 @@ export function workbenchGroup(run: ComparisonRun, members: WorkbenchMember[],
   return {id: run.id, entry, nativeWorkbench: run.nativeWorkbench, sourceSessionId: run.sourceSessionId, sourceCwd: run.sourceCwd,
     ...(workspaceId ? {workspaceId} : {}),
     layout: run.layout, createdAt: run.createdAt, updatedAt: run.updatedAt || run.createdAt, phase: run.phase,
-    dismissedAt: run.dismissedAt, ...(pendingPreparation ? {pendingPreparation} : {hasConversation: true}), title, members}
+    dismissedAt: run.dismissedAt, selectedRouteId: run.selection?.routeId, canForget,
+    ...(run.archivedAt ? {archivedAt: run.archivedAt} : {}),
+    ...(run.workbenchDeletion ? {deletionPending: true} : {}),
+    ...(pendingPreparation ? {pendingPreparation} : {hasConversation: true}), title, members}
+}
+
+export function forgetRunBlocker(run: ComparisonRun, db: ComparisonDatabase, dissolve = false): string | undefined {
+  if (run.workbenchDeletion) return '组合会话正在删除。'
+  if (hasWorkbenchCleanupRecovery(run)) {
+    if (!dissolve) return '请先打开「清理工作树」，恢复回收区的目录或确认永久删除。'
+    const unsettled = run.routes.some(route => !route.purgedAt &&
+      ((!route.quarantinePath && (route.cleanedAt || route.cleanupArchivedSessionIds?.length)) || route.purgeIntent || route.directDeleteIntent)) ||
+      run.retainedWorktrees?.some(old => !old.purgedAt &&
+        ((!old.quarantinePath && old.cleanupArchivedSessionIds?.length) || old.recyclePending || old.purgeIntent || old.directDeleteIntent))
+    if (unsettled) return '工作树操作尚未完成，请先打开「清理工作树」核对。'
+  }
+  if (!run.dismissedAt && run.phase !== 'ready' && run.phase !== 'cancelled') {
+    return dissolve ? '请等待工作台结束，或先点「结束本次对比」再解散。' : '只能删除已结束的工作台。可先点「结束本次对比」。'
+  }
+  if (run.selection || run.applicationIntent || run.appliedResult) return '工作台包含已采纳或待确认的结果，请先处理采纳记录。'
+  if (Object.values(db.continuations).some(entry => entry.runId === run.id) || db.runs.some(other =>
+    other.id !== run.id && (other.parentRunId === run.id || other.applicationIntent?.previousContinuation?.runId === run.id ||
+      other.selection?.priorDecision?.runId === run.id || other.selectionHistory?.some(item => item.priorDecision?.runId === run.id)))) {
+    return '这次工作台仍被后续会话或恢复记录引用。'
+  }
+  if ((run.taskAdoption && (!run.taskAdoption.confirmedAt || (run.taskAdoption.cleanup && !run.taskAdoption.cleanup.completedAt))) ||
+      (dissolve && (run.workbenchArchiveRollback?.length || run.integrationIntents?.length)) ||
+      run.merges?.some(merge => merge.status !== 'applied') || run.routes.some(route =>
+      route.pendingWorkspace || route.workspaceTransition || route.purgeIntent || route.directDeleteIntent || route.implementationPreparation)) {
+    return '工作台还有需要核对的采纳、合入或工作区操作。'
+  }
 }
 
 export function activeSourceWorkbench(run: ComparisonRun, sourceSessionId: string): boolean {
   return run.entry === 'task' && run.nativeWorkbench === true && run.sourceSessionId === sourceSessionId &&
-    !run.restoration && !run.dismissedAt && run.phase !== 'cancelled' &&
+    !run.restoration && !run.dismissedAt && !run.archivedAt && !run.workbenchDeletion && run.phase !== 'cancelled' &&
     run.routes.some(route => isNativeMainline(run, route) && !route.cleanedAt && route.phase !== 'cancelled')
 }
 
 export function waitingForWorkbenchPreparation(run: ComparisonRun): boolean {
-  return run.phase === 'waiting_source' || run.phase === 'preparing' || run.phase === 'needs_attention' ||
+  return run.phase === 'waiting_layout' || run.phase === 'waiting_source' || run.phase === 'preparing' || run.phase === 'needs_attention' ||
     (run.trigger === 'tool' && Boolean(run.question) && !hasWorkbenchConversation(run))
 }
 
-export async function workbenchWorkspaceId(cwd: string, projects: ReadonlyMap<string, string>): Promise<string | undefined> {
+export async function workbenchWorkspaceId(cwd: string, projects: ReadonlyMap<string, string>,
+  canonicalPath = (path: string) => realpath(path).catch(() => undefined)): Promise<string | undefined> {
   const exact = projects.get(cwd)
   if (exact || !projects.size || !isAbsolute(cwd)) return exact
-  const canonical = await realpath(cwd).catch(() => undefined)
+  const canonical = await canonicalPath(cwd)
   if (!canonical) return
   // The host registry already stores canonical project paths. Walk directory
   // components so a sibling with a shared path prefix cannot match.
@@ -157,7 +197,7 @@ export function assertImplementationSelection(db: ComparisonDatabase, id: string
   if (!run || !selection || selectionKey(selection) !== decisionId || selection.routeId !== routeId ||
       selectedSession(run, selection) !== sessionId || active?.runId !== id || active.routeId !== routeId ||
       active.sessionId !== sessionId || active.decisionId !== decisionId) {
-    throw new ComparisonError('comparison-stale-selection', '当前任务已采用其他结果，请查看当前选择后再开始实施。')
+    throw new ComparisonError('comparison-stale-selection', '当前任务已采纳其他结果，请查看当前选择后再开始实施。')
   }
 }
 
@@ -176,18 +216,34 @@ export function previousSelection(runs: ComparisonRun[], run: ComparisonRun, sel
   }
 }
 
-export function recordRouteSelection(db: ComparisonDatabase, run: ComparisonRun, route: ComparisonRoute, resultId: string | undefined, moved: boolean): void {
+export function recordRouteSelection(db: ComparisonDatabase, run: ComparisonRun, route: ComparisonRoute, resultId: string | undefined, moved: boolean,
+  replyBoundaries?: ComparisonSelection['replyBoundaries']): void {
   const active = db.continuations[run.taskId]
   if (run.selection?.routeId === route.id && run.selection.resultId === resultId &&
     active?.runId === run.id && active.routeId === route.id && active.sessionId === route.sessionId) return
   const previous = active && db.runs.find(candidate => candidate.id === active.runId)?.selection
   if (run.selection) (run.selectionHistory ??= []).push(run.selection)
   run.selection = {routeId: route.id, resultId, selectedAt: now(), decisionId: randomUUID(), sessionId: route.sessionId,
+    ...(replyBoundaries && {replyBoundaries}),
     priorSessionId: active?.sessionId ?? run.taskId, continuedFromCurrent: moved,
     priorDecision: active && previous?.routeId === active.routeId
       ? {runId: active.runId, decisionId: selectionKey(previous)} : undefined}
   run.updatedAt = now()
   db.continuations[run.taskId] = {sessionId: route.sessionId, runId: run.id, routeId: route.id}
+}
+
+export function adoptionRequestEvidence(events: readonly ComparisonNativeEvent[], dispatch: ComparisonDispatch,
+  result: NonNullable<ComparisonDispatch['result']>): NonNullable<ComparisonDispatch['result']>['adoptionRequest'] {
+  if (result.status !== 'completed' || result.endSeq === undefined) return
+  const matches = (message: any) => message?.source?.kind === 'user' &&
+    broadcastMessageMatches(message, dispatch.requestId, dispatch.nativeMessageId)
+  const user = events.find(event => event.type === 'user/message' && matches(event.data.message ?? event.data))
+  if (!user || !events.some(event => event.type === 'turn/end' && user.seq < event.seq && event.seq <= result.endSeq! &&
+      event.data.turn === user.data.turn && event.data.reason?.kind === 'completed')) return
+  const queued = events.find(event => event.type === 'agent/inbox/spliced' && event.seq < user.seq &&
+    Array.isArray(event.data.inserted) && event.data.inserted.some(matches))
+  const request = queued ?? user
+  return {seq: request.seq, ...(Number.isFinite(request.time) && {time: request.time})}
 }
 
 export function lastSourceEvent(source: ComparisonNativeObservation): number | undefined {
@@ -290,7 +346,7 @@ export function nativeDispatches(route: ComparisonRoute, events: ComparisonNativ
   if (changed) return merged.sort((a, b) => (a.nativeAtSeq ?? Infinity) - (b.nativeAtSeq ?? Infinity))
 }
 
-export function matchesToolAcknowledgement(content: unknown, runId: string): boolean {
+function matchesToolAcknowledgement(content: unknown, runId: string): boolean {
   const output = contentText(content)
   if (output === null) return false
   try { return JSON.parse(output)?.runId === runId }

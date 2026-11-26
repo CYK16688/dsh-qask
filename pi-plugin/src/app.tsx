@@ -1,44 +1,88 @@
-import React, { useEffect, useState } from 'react'
+import React, { useCallback, useEffect, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import { createBroadcastComposer } from '../../workbench-ui/src/broadcast-composer.js'
 import { createComparisonWorkbench, type ComparisonOpenIntent } from '../../workbench-ui/src/comparison-client.js'
-import type { WorkbenchGroup } from '../../workbench-core/src/comparison-types.js'
+import { createSessionDeleteDialog } from '../../workbench-ui/src/session-delete-dialog.js'
+import { WORKBENCHES_CHANGED_EVENT } from '../../workbench-ui/src/workbench-groups.js'
+import type { ComparisonProject, WorkbenchGroup } from '../../workbench-core/src/comparison-types.js'
+import { setPlatformName } from '../../workbench-core/src/platform.js'
 import { createWebChatWorkbench } from '../../workbench-ui/src/web-chat.js'
 import { core, fileUpload, request, value } from './api.js'
-import { appendNativeDraft, NativeConversation } from './conversation.js'
+import { NativeConversation } from './conversation.js'
+import { appendNativeDraft, discardNativeDraft, preserveNativeDraft, readNativeDraft } from './conversation-drafts.js'
 import { Approvals } from './approvals.js'
 import { installPiBrowserStorage } from './browser-storage-client.js'
+import { PiProjectSidebar, refreshWorkbenchLists, sessionTitle, type PiSessionRow } from './project-sidebar.js'
+import { createPiBroadcastSuggestions } from './broadcast-catalogs.js'
+import { PiWorkspaceChanges } from './workspace-changes.js'
+import { applyPiTheme } from './theme.js'
 
 const desktop = (globalThis as any).dshDesktop
-const Comparison = createComparisonWorkbench(React, {
-  request, NativeConversation, BroadcastComposer: createBroadcastComposer(React), fileUpload, appendNativeDraft,
-  directoryPicker: () => desktop?.pickDirectory,
-})
+setPlatformName('Pi')
+const BroadcastComposer = createBroadcastComposer(React, createPiBroadcastSuggestions(value))
 const WebChat = createWebChatWorkbench(React, undefined, 'Pi 会话')
 const query = new URLSearchParams(location.search)
 document.documentElement.lang = query.get('lang') || 'zh-CN'
-const theme = query.get('theme')
-if (theme === 'dark' || theme === 'light') document.documentElement.style.colorScheme = theme
+applyPiTheme(document.documentElement.style, query)
 
-type View = 'workbench' | 'session' | 'web'
+type View = 'workbench' | 'session' | 'web' | 'home'
 let intentKey = 0
 const task = (id: string, runId?: string, nativeWorkbench = true): ComparisonOpenIntent =>
   ({ entry: 'task', sourceSessionId: id, nativeWorkbench: nativeWorkbench ? true : undefined, key: ++intentKey, runId })
 const standalone = (cwd?: string, runId?: string, nativeWorkbench = true, fresh = false): ComparisonOpenIntent =>
   ({ entry: 'standalone', cwd, runId, nativeWorkbench: nativeWorkbench ? true : undefined, key: ++intentKey, fresh })
 const startSession = query.get('session') || ''
-type SessionRow = { id: string; cwd: string; title?: string; archived?: boolean }
+
+async function workbenchCall<T>(method: string, payload: object = {}, signal?: AbortSignal): Promise<T> {
+  const reply = await request(method, payload, signal)
+  if (!reply.ok) throw Object.assign(new Error(reply.error?.message ?? '工作台请求失败'), { code: reply.error?.code })
+  return reply.value
+}
 
 function App() {
   const [view, setView] = useState<View>(() => query.get('view') === 'web' ? 'web' : 'workbench')
   const [intent, setIntent] = useState(() => startSession ? task(startSession, query.get('run') || undefined) :
     standalone(query.get('cwd') || undefined, undefined, true, query.get('fresh') === '1'))
   const [sessionId, setSessionId] = useState(startSession)
+  const [visibleRun, setVisibleRun] = useState<{ key: number; id: string }>()
   const [groups, setGroups] = useState<WorkbenchGroup[]>([])
-  const [sessions, setSessions] = useState<SessionRow[]>([])
+  const [sessions, setSessions] = useState<PiSessionRow[]>([])
+  const [projects, setProjects] = useState<ComparisonProject[]>([])
   const [sidebar, setSidebar] = useState(true)
-  const [error, setError] = useState('')
+  const [loadError, setLoadError] = useState('')
+  const [actionError, setActionError] = useState('')
+  const [archiveStatus, setArchiveStatus] = useState('')
+  const [archiving, setArchiving] = useState(false)
   const [settingsError, setSettingsError] = useState('')
+  const [reviewedSessionId, setReviewedSessionId] = useState<string>()
+  const runId = visibleRun?.key === intent.key ? visibleRun.id : intent.runId
+  const visible = useRef({ view, intent, sessionId, runId })
+  visible.current = { view, intent, sessionId, runId }
+  const closingRunRemoved = useRef<number | undefined>(undefined)
+  const deleteDialog = useRef<ReturnType<typeof createSessionDeleteDialog> | undefined>(undefined)
+  const [Comparison] = useState(() => createComparisonWorkbench(React, {
+    request, NativeConversation, BroadcastComposer, fileUpload,
+    appendNativeDraft, readNativeDraft, preserveNativeDraft, discardNativeDraft,
+    directoryPicker: () => desktop?.pickDirectory,
+    async registerProjectDirectory(path) {
+      const project = await workbenchCall<{ path: string }>('comparison.project.register', { path })
+      refreshWorkbenchLists()
+      return project.path
+    },
+    workbenchArchiving: true,
+    workbenchCleanupActions: true,
+    separateAdoptionActions: true,
+    canReviewWorkspaceChanges: () => true,
+    reviewWorkspaceChanges: id => { setReviewedSessionId(id); return true },
+    dissolveGroup: group => deleteDialog.current?.open(group.id, 'dissolve', group.title),
+  }))
+  const currentSession = sessions.find(session => session.id === sessionId)
+  const noteVisibleSession = useCallback((_key: number, id?: string) => {
+    if (id) setSessionId(id)
+  }, [])
+  const noteVisibleRun = useCallback((key: number, id?: string) => {
+    setVisibleRun(old => id ? { key, id } : old?.key === key ? undefined : old)
+  }, [])
   useEffect(() => {
     const handle = (event: Event) => setSettingsError((event as CustomEvent).detail)
     window.addEventListener('qask-settings-error', handle)
@@ -53,26 +97,143 @@ function App() {
     setView('session')
     return true
   }
+  function leaveWorkbench() {
+    if (closingRunRemoved.current === intent.key) {
+      closingRunRemoved.current = undefined
+      setIntent(standalone())
+      if (intent.sourceSessionId) openSession(intent.sourceSessionId)
+      else {
+        setSessionId('')
+        setView('home')
+      }
+      refreshWorkbenchLists()
+    } else if (sessionId) openSession(sessionId)
+    else setView('home')
+  }
   useEffect(() => {
-    let active = true
+    function afterGroupRemoval(id: string, deleted = false) {
+      const { view, runId, sessionId } = visible.current
+      if (runId === id) {
+        setIntent(standalone())
+        if (view === 'workbench') {
+          setSessionId('')
+          setView('home')
+        }
+      }
+      if (deleted && view === 'session') {
+        void value<PiSessionRow[]>('api/sessions').then(rows => {
+          if (visible.current.view !== 'session' || visible.current.sessionId !== sessionId ||
+            rows.some(row => row.id === sessionId)) return
+          discardNativeDraft(sessionId)
+          setSessionId('')
+          setView('home')
+        }).catch(() => {})
+      }
+      refreshWorkbenchLists()
+    }
+    const dialog = createSessionDeleteDialog(document, {
+      session: {
+        preview: sessionId => workbenchCall('native.session.delete.preview', { sessionId }),
+        async remove(sessionId, token) {
+          const result = await workbenchCall<{ status: 'pending' | 'removed' }>('native.session.delete', { sessionId, token })
+          if (result.status === 'removed') {
+            discardNativeDraft(sessionId)
+            if (visible.current.sessionId === sessionId) {
+              setSessionId('')
+              if (visible.current.view === 'session') setView('home')
+            }
+            if (visible.current.intent.sourceSessionId === sessionId) {
+              setIntent(standalone())
+              if (visible.current.view === 'workbench') setView('home')
+            }
+          }
+          refreshWorkbenchLists()
+          return result
+        },
+      },
+      group: {
+        preview: runId => workbenchCall('comparison.workbench.delete.preview', { runId }),
+        async remove(runId, token) {
+          const result = await workbenchCall<{ status: 'pending' | 'removed' }>('comparison.workbench.delete', { runId, token })
+          if (result.status === 'removed') afterGroupRemoval(runId, true)
+          else refreshWorkbenchLists()
+          return result
+        },
+      },
+      async dissolve(runId) {
+        const result = await workbenchCall<{ dissolved: true }>('comparison.workbench.dissolve', { runId })
+        if (result.dissolved !== true) throw new Error('Pi 未确认解散组合。')
+        afterGroupRemoval(runId)
+      },
+    })
+    deleteDialog.current = dialog
+    return () => { deleteDialog.current = undefined; dialog.dispose() }
+  }, [])
+  useEffect(() => {
+    let pending: AbortController | undefined
     let timer: ReturnType<typeof setTimeout>
     async function refresh() {
-      const [history, rows] = await Promise.allSettled([
-        core<WorkbenchGroup[]>('comparison.workbenches'),
-        value<SessionRow[]>('api/sessions'),
+      clearTimeout(timer)
+      pending?.abort()
+      const controller = pending = new AbortController()
+      const { signal } = controller
+      const [history, rows, projectRows] = await Promise.allSettled([
+        workbenchCall<WorkbenchGroup[]>('comparison.workbenches', { archiveFilter: 'all' }, signal),
+        value<PiSessionRow[]>('api/sessions', {}, signal),
+        workbenchCall<ComparisonProject[]>('comparison.projects', {}, signal),
       ])
-      if (!active) return
+      if (signal.aborted) return
       if (history.status === 'fulfilled') setGroups(history.value)
-      if (rows.status === 'fulfilled') setSessions(rows.value.filter((session) => !session.archived))
-      setError(history.status === 'rejected' ? history.reason.message : rows.status === 'rejected' ? rows.reason.message : '')
+      if (rows.status === 'fulfilled') setSessions(rows.value)
+      if (projectRows.status === 'fulfilled') setProjects(projectRows.value)
+      const failure = [history, rows, projectRows].find(result => result.status === 'rejected')
+      setLoadError(failure ? failure.reason.message : '')
       timer = setTimeout(refresh, 3500)
     }
+    window.addEventListener(WORKBENCHES_CHANGED_EVENT, refresh)
     void refresh()
-    return () => { active = false; clearTimeout(timer) }
+    return () => {
+      window.removeEventListener(WORKBENCHES_CHANGED_EVENT, refresh)
+      pending?.abort()
+      clearTimeout(timer)
+    }
   }, [])
   function openGroup(group: WorkbenchGroup) {
     go(group.entry === 'task' ? task(group.sourceSessionId, group.id, !!group.nativeWorkbench) :
       standalone(group.sourceCwd, group.id, !!group.nativeWorkbench))
+  }
+  async function changeArchive(title: string, archived: boolean, action: () => Promise<void>) {
+    setArchiving(true)
+    setActionError('')
+    setArchiveStatus('')
+    try {
+      await action()
+      refreshWorkbenchLists()
+      setArchiveStatus(archived ? `已归档「${title}」` : `已恢复「${title}」`)
+    } catch (error) {
+      setActionError(error instanceof Error ? error.message : '归档操作失败。')
+    } finally {
+      setArchiving(false)
+    }
+  }
+  function toggleGroupArchived(group: WorkbenchGroup) {
+    const archived = !group.archivedAt
+    return changeArchive(group.title, archived, async () => {
+      const result = await workbenchCall<{ id: string; archivedAt?: string }>(
+        archived ? 'comparison.workbench.archive' : 'comparison.workbench.unarchive',
+        { runId: group.id, archivedAt: group.archivedAt },
+      )
+      if (result.id !== group.id || Boolean(result.archivedAt) !== archived) {
+        throw new Error(archived ? 'Pi 未确认归档工作台。' : 'Pi 未确认恢复工作台。')
+      }
+    })
+  }
+  function toggleSessionArchived(session: PiSessionRow) {
+    const archived = !session.archived
+    return changeArchive(sessionTitle(session), archived, async () => {
+      const result = await value<{ archived: boolean }>('api/session/archive', { sessionId: session.id, archived })
+      if (result.archived !== archived) throw new Error(archived ? 'Pi 未确认归档会话。' : 'Pi 未确认恢复会话。')
+    })
   }
   return <div className="app">
     <header className="app-header">
@@ -87,39 +248,45 @@ function App() {
     <Approvals />
     {settingsError && <p role="alert">工作台设置写入失败：{settingsError}</p>}
     <div className="app-body">
-      {sidebar && <aside aria-label="工作台和会话">
-        <button onClick={() => go(standalone(undefined, undefined, true, true))}>新建工作台</button>
-        {error && <p role="alert">{error}</p>}
-        {groups.map((group) => <details key={group.id} open={group.id === intent.runId || undefined}>
-          <summary title={group.sourceCwd}>{group.title}</summary>
-          <button onClick={() => openGroup(group)}>打开工作台</button>
-          {group.members.map((member) => <button key={member.sessionId} disabled={!!member.unavailable}
-            onClick={() => openSession(member.sessionId)}>{member.title}</button>)}
-        </details>)}
-        {sessions.length > 0 && <details>
-          <summary>会话</summary>
-          {sessions.map((session) => <button key={session.id} title={session.cwd} onClick={() => openSession(session.id)}>
-            {session.title || session.cwd.split('/').at(-1) || session.cwd}
-          </button>)}
-        </details>}
-      </aside>}
+      {sidebar && <PiProjectSidebar
+        groups={groups} projects={projects} sessions={sessions}
+        currentGroup={view === 'workbench' ? runId : undefined}
+        currentSession={view === 'session' ? sessionId : undefined}
+        error={actionError || loadError} status={archiveStatus} archiving={archiving}
+        onNew={cwd => go(standalone(cwd, undefined, true, true))}
+        onOpenGroup={openGroup} onOpenSession={openSession} onToggleArchive={group => void toggleGroupArchived(group)}
+        onDissolve={group => deleteDialog.current?.open(group.id, 'dissolve', group.title)}
+        onDelete={group => deleteDialog.current?.open(group.id, 'group', group.title)} />}
       <main>
+        {view === 'home' && <div className="app-header">
+          <button onClick={() => go(standalone(undefined, undefined, true, true))}>新建工作台</button>
+        </div>}
         {view === 'workbench' && <Comparison key={intent.key} intent={intent}
-          onVisibleSession={(_key, id) => { if (id) setSessionId(id) }}
+          onVisibleSession={noteVisibleSession} onVisibleRun={noteVisibleRun}
           onOpen={(id, runId, continueRoute) => go({ ...task(id, runId, !!intent.nativeWorkbench), continueRoute })}
           onOpenGroup={openGroup} onOpenSession={openSession}
-          onStandaloneRun={(id) => setIntent((old) => ({ ...old, runId: id }))}
+          onStandaloneRun={id => {
+            closingRunRemoved.current = id ? undefined : intent.key
+            setIntent(old => ({ ...old, runId: id || undefined }))
+          }}
           onStandalone={(cwd) => go(standalone(cwd, undefined, !!intent.nativeWorkbench))}
           onOrdinary={() => go(standalone())} onWeb={() => setView('web')}
-          onExit={() => sessionId ? openSession(sessionId) : go(standalone())} />}
+          onExit={leaveWorkbench} />}
         {view === 'session' && <section className="single-session">
           <header className="app-header">
-            <button onClick={() => go(task(sessionId))}>从此会话请外援</button>
-            <button onClick={() => void core<WorkbenchGroup[]>('comparison.workbenches', { sessionId }).then((rows) => {
+            <button disabled={currentSession?.archived} onClick={() => go(task(sessionId))}>从此会话请外援</button>
+            <button onClick={() => void core<WorkbenchGroup[]>('comparison.workbenches', { sessionId, archiveFilter: 'all' }).then((rows) => {
               if (rows.length) openGroup(rows[0])
-              else go(task(sessionId))
-            }).catch((error) => setError(error.message))}>打开所属工作台</button>
+              else if (!currentSession?.archived) go(task(sessionId))
+            }).catch((error) => setActionError(error.message))}>打开所属工作台</button>
+            {currentSession && <button disabled={archiving} onClick={() => void toggleSessionArchived(currentSession)}>
+              {currentSession.archived ? '恢复会话' : '归档会话'}
+            </button>}
+            <button onClick={() => setReviewedSessionId(sessionId)}>工作树改动</button>
+            <button onClick={() => deleteDialog.current?.open(sessionId)}>删除会话</button>
           </header>
+          {!sidebar && actionError && <p role="alert">{actionError}</p>}
+          {!sidebar && archiveStatus && <p role="status">{archiveStatus}</p>}
           <NativeConversation sessionId={sessionId} />
         </section>}
         {view === 'web' && <div className="web-view">
@@ -128,6 +295,7 @@ function App() {
         </div>}
       </main>
     </div>
+    {reviewedSessionId && <PiWorkspaceChanges sessionId={reviewedSessionId} onClose={() => setReviewedSessionId(undefined)} />}
   </div>
 }
 

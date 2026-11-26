@@ -150,6 +150,21 @@ test('two native worktrees start at the exact source commit without copying stag
   assert.equal(await readFile(join(src, 'app.txt'), 'utf8'), 'unstaged user edit\n')
 })
 
+test('source inspection invalidates the capture fingerprint when checkout settings change', async (t) => {
+  const { source } = await repository(t)
+  await writeFile(join(source, 'src', 'app.txt'), 'original\r\n')
+  const reviewed = await inspectSnapshotSource(source)
+  assert.equal(reviewed.dirty, true)
+
+  git(source, 'config', 'core.autocrlf', 'true')
+  const refreshed = await inspectSnapshotSource(source)
+  assert.equal(refreshed.dirty, false)
+  assert.equal(refreshed.contentFingerprint, reviewed.contentFingerprint)
+  assert.notEqual(refreshed.fingerprint, reviewed.fingerprint)
+  await assert.rejects(captureComparisonSnapshot(source, {expectedFingerprint: reviewed.fingerprint}),
+    /source changed since snapshot inspection/i)
+})
+
 test('result versions include route commits, renames, binary changes, and untracked files', async (t) => {
   const { source } = await repository(t)
   const base = await captureComparisonSnapshot(source)

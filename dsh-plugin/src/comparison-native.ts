@@ -1,11 +1,13 @@
+import { mergeTestExecution } from './merge-test-execution.js'
 import { createNativeSessionDeletion } from './session-delete-native.js'
 import { latestSafeBoundary, validateBoundary } from '../../workbench-core/src/native-events.js'
 import { ADOPTION_CONTEXT_RECORD, adoptionContextText, type AdoptionContextInput } from '../../workbench-core/src/host.js'
+import { AsyncLocalStorage } from 'node:async_hooks'
 export { latestSafeBoundary, validateBoundary } from '../../workbench-core/src/native-events.js'
-import { lstatSync, realpathSync } from 'node:fs'
+import { lstatSync, readlinkSync, realpathSync } from 'node:fs'
 import { realpath, stat } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { dirname, isAbsolute, relative, resolve, sep } from 'node:path'
+import { basename, dirname, isAbsolute, relative, resolve, sep } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
 import type { PersistedEvent } from './broadcast-results.js'
 import type { ComparisonChild, ComparisonMode, ComparisonModel } from './comparison-types.js'
@@ -17,6 +19,30 @@ export type ComparisonNativeEvent = PersistedEvent & {
   data: NonNullable<PersistedEvent['data']> & Record<string, any>
   surfaceOp?: 'append' | { op: 'replace'; startSeq: number; endSeq: number }
   ignorable?: true
+}
+
+// DSH's Gateway resolves a Remote method from its service instance for each
+// invocation. Keep its receiver (including the authenticated invocation scope)
+// and restore the exact descriptor when the plugin unloads.
+export function wrapNativeWorktreeMethod(
+  service: object | undefined,
+  name: string,
+  intercept: (args: unknown[], next: () => Promise<unknown>) => Promise<unknown>,
+): (() => void) | undefined {
+  if (!service) return
+  const own = Object.getOwnPropertyDescriptor(service, name)
+  const original: unknown = own?.value ?? Reflect.get(Object.getPrototypeOf(service) ?? {}, name)
+  if (typeof original !== 'function' || own?.configurable === false) return
+  const delegate = original
+  function wrapped(this: unknown, ...args: unknown[]) {
+    return intercept(args, async () => Reflect.apply(delegate, this, args))
+  }
+  Object.defineProperty(service, name, {value: wrapped, configurable: true, writable: true, enumerable: own?.enumerable ?? false})
+  return () => {
+    if (Object.getOwnPropertyDescriptor(service, name)?.value !== wrapped) return
+    if (own) Object.defineProperty(service, name, own)
+    else Reflect.deleteProperty(service, name)
+  }
 }
 
 type PermissionMode = 'read-only' | 'workspace-write' | 'danger-full-access'
@@ -59,6 +85,8 @@ interface CandidateInput extends CandidateConfiguration {
   runId: string
   standalone?: boolean
   implementationContinuation?: true
+  mergeContinuation?: true
+  workspaceContinuation?: true
   layoutManaged?: boolean
   restoredPlan?: boolean
   nativeWorkbench?: true
@@ -81,7 +109,7 @@ interface CandidateArchiveInput {
   runId: string
 }
 
-type CandidateArchiveOptions = { allowMissing?: boolean }
+type CandidateArchiveOptions = { allowMissing?: boolean; worktree?: true }
 
 interface DeliveryInput {
   sessionId: string
@@ -144,7 +172,7 @@ export function isNativeSubagent(agent: any): boolean {
 }
 
 type ComparisonAdapterSetting = 'comparisonNativeTrialSandbox' | 'comparisonChildApproval' |
-  'comparisonRequireLiveModel' | 'comparisonDelegationLabel'
+  'comparisonRequireLiveModel'
 
 export function comparisonAdapterSetting(ctx: any, key: ComparisonAdapterSetting): any {
   try { return ctx.get?.(key) ?? ctx[key] }
@@ -169,7 +197,15 @@ function ownIdentity(header: any, event?: ComparisonNativeEvent): CandidateIdent
     (data.chatOnly !== undefined && (data.chatOnly !== true || data.nativeWorkbench !== true || data.taskMode !== 'plan')) ||
     (data.implementationContinuation !== undefined && (data.implementationContinuation !== true || data.nativeWorkbench !== true ||
       data.mode !== 'trial' || data.taskMode !== 'trial' || data.chatOnly || data.atSeq < 0)) ||
-    (data.standalone === true && !data.implementationContinuation ? data.atSeq !== -1 : data.atSeq < (data.nativeWorkbench ? -1 : 0)) ||
+    (data.mergeContinuation !== undefined && (data.mergeContinuation !== true || data.nativeWorkbench !== true ||
+      data.standalone !== true || data.mode !== 'plan' || data.cwd !== repoRoot || data.atSeq < 0 ||
+      data.implementationContinuation !== undefined || data.workspaceContinuation !== undefined || data.restoredPlan !== undefined ||
+      data.taskMode !== undefined || data.chatOnly !== undefined)) ||
+    (data.workspaceContinuation !== undefined && (data.workspaceContinuation !== true || data.nativeWorkbench !== true ||
+      data.mode !== 'plan' || data.atSeq < 0 || data.implementationContinuation !== undefined || data.restoredPlan !== undefined ||
+      data.taskMode !== (data.chatOnly ? 'plan' : undefined))) ||
+    (data.standalone === true && !data.implementationContinuation && !data.mergeContinuation && !data.workspaceContinuation
+      ? data.atSeq !== -1 : data.atSeq < (data.nativeWorkbench ? -1 : 0)) ||
     (data.layoutManaged !== undefined && (data.layoutManaged !== true || data.standalone !== true || data.version !== 2)) ||
     (data.taskModelManaged !== undefined && (data.taskModelManaged !== true || data.nativeWorkbench !== true || data.standalone === true || data.version !== 2)) ||
     (data.restoredPlan !== undefined && (data.restoredPlan !== true || data.standalone === true || data.mode !== 'plan' || data.version !== 2)) ||
@@ -331,6 +367,24 @@ function contains(root: string, path: string) {
   return offset === '' || (offset !== '..' && !offset.startsWith('..' + sep) && !isAbsolute(offset))
 }
 
+// The checkout is absent at the final branch check, so realpath alone would miss
+// references through surviving ancestor symlinks and now-dangling aliases.
+function resolvedReferencePath(path: string, remaining = 40): string | undefined {
+  if (remaining === 0) return undefined
+  try { return realpathSync.native(path) } catch (error) {
+    if (!['ENOENT', 'ENOTDIR'].includes(errorCode(error) ?? '')) return undefined
+  }
+  const parent = dirname(path)
+  if (parent === path) return undefined
+  try {
+    return resolvedReferencePath(resolve(parent, readlinkSync(path)), remaining - 1)
+  } catch (error) {
+    if (!['ENOENT', 'ENOTDIR', 'EINVAL'].includes(errorCode(error) ?? '')) return undefined
+  }
+  const realParent = resolvedReferencePath(parent, remaining - 1)
+  if (realParent) return resolve(realParent, basename(path))
+}
+
 function isCandidatePath(identity: CandidateIdentity, path: unknown) {
   if (typeof path !== 'string' || !path.trim() || path.includes('\0') || path.startsWith('~')) return false
   try {
@@ -430,14 +484,30 @@ export function nativeCandidateLifecycleDisposer(ctx: any, sessionId: string): (
 
 export function createComparisonNative(ctx: any, resolveLegacyConfiguration?: (
   identity: Pick<CandidateIdentity, 'runId' | 'sessionId'>,
-) => Promise<CandidateConfiguration | undefined>, appendRecord?: (session: any, type: string, data: any) => number) {
+) => Promise<CandidateConfiguration | undefined>, appendRecord?: (session: any, type: string, data: any) => number,
+  isMergeTest?: (cwd: string, command: string) => Promise<boolean>) {
   const service = (key: string) => ctx.get?.(key) ?? ctx[key]
   const controller = () => service('sessionController')
   const sandbox = () => service('sandboxPolicy')
   const childApproval = () => comparisonAdapterSetting(ctx, 'comparisonChildApproval') === 'ask' ? 'ask' : 'never'
-  const creations = new Map<string, Promise<{ sessionId: string }>>()
+  const creations = new Map<string, { pending: Promise<{ sessionId: string }>; directories: Set<string> }>()
   const candidateResumes = new Map<string, Promise<any>>()
   const deliveries = new Map<string, Promise<unknown>>()
+  const nativePrompts = new Map<string, number>()
+  const clientAdmissions = new AsyncLocalStorage<readonly string[]>()
+
+  async function withNativePrompt<T>(sessionId: string, next: () => Promise<T>): Promise<T> {
+    nativePrompts.set(sessionId, (nativePrompts.get(sessionId) ?? 0) + 1)
+    try { return await next() } finally {
+      const count = nativePrompts.get(sessionId)!
+      if (count === 1) nativePrompts.delete(sessionId)
+      else nativePrompts.set(sessionId, count - 1)
+    }
+  }
+
+  function withNativePromptHints<T>(sessionIds: readonly string[], next: () => T): T {
+    return clientAdmissions.run(sessionIds, next)
+  }
   // The factory disposer is the only public capability that releases an Agent's
   // writer handle and registry entries together. Do not detach live stores by hand.
   const ownedDisposers = new Map<string, {agent: any; dispose: () => Promise<void>}>()
@@ -472,10 +542,7 @@ export function createComparisonNative(ctx: any, resolveLegacyConfiguration?: (
   let recordWriter = appendRecord
   let recordSessionClass: any
 
-  async function prepareAdoptionContext(sessionId?: string) {
-    if (!adoptionContextInstalled || typeof service('sessions')?.flush !== 'function') {
-      throw new Error('当前 DSH 无法持久保存采纳上下文，请更新宿主后重试')
-    }
+  async function prepareRecordWriter() {
     if (!recordWriter) {
       // Resolve the host-owned module lazily. Never install a second Session
       // implementation: appendPluginRecord accesses the host Session instance.
@@ -507,6 +574,13 @@ export function createComparisonNative(ctx: any, resolveLegacyConfiguration?: (
       recordWriter = module.appendPluginRecord
       recordSessionClass = module.Session
     }
+  }
+
+  async function prepareAdoptionContext(sessionId?: string) {
+    if (!adoptionContextInstalled || typeof service('sessions')?.flush !== 'function') {
+      throw new Error('当前 DSH 无法持久保存采纳上下文，请更新宿主后重试')
+    }
+    await prepareRecordWriter()
     if (sessionId && recordSessionClass) {
       const { agent } = await getDeliverySession(sessionId, true)
       if (!(agent.session instanceof recordSessionClass)) {
@@ -580,7 +654,7 @@ export function createComparisonNative(ctx: any, resolveLegacyConfiguration?: (
     const teamCall = TEAM_TOOLS.has(name) || args?.target !== undefined || (name === 'list_agents' && Boolean(teams))
     const parentMessage = child && name === 'send_message' &&
       (teamCall ? args?.target?.trim?.() === 'lead' : args?.agent_id === agent.session.header.parentSession)
-    if (!canDelegate(identity) && !parentMessage) return '请先采用此路线并启用实施权限。'
+    if (!canDelegate(identity) && !parentMessage) return '请先采纳此路线并启用实施权限。'
 
     if (DELEGATION_TOOLS.has(name)) {
       const providers = subagents?.list?.()
@@ -650,6 +724,10 @@ export function createComparisonNative(ctx: any, resolveLegacyConfiguration?: (
       assertWritable(identity, session)
       delegateOwners.set(session, owner)
     }
+    if (isMergeTest) scope.on?.('tools/execute', mergeTestExecution(isMergeTest, async (session, type, data) => {
+      await prepareRecordWriter()
+      if (!recordSessionClass || session instanceof recordSessionClass) recordWriter!(session, type, data)
+    }))
     scope.on?.('agent/created', prepareAgent)
     tools.guard((execution: any) => {
       const agent = execution.agent
@@ -664,7 +742,7 @@ export function createComparisonNative(ctx: any, resolveLegacyConfiguration?: (
       }
       if (name === 'start_comparison') {
         if (!child && isNewContinuationTurn(session)) return
-        return '只在已采用路线收到新的用户请求后才可以再次发起方案对比。'
+        return '只在已采纳路线收到新的用户请求后才可以再次发起方案对比。'
       }
       if (name === 'get_comparison' && continuations.has(session.id)) return
       if (args?.sandbox_permissions !== undefined || args?.justification !== undefined) {
@@ -789,6 +867,40 @@ export function createComparisonNative(ctx: any, resolveLegacyConfiguration?: (
     })
     promptInstalled = true
   }
+  function reserveCandidateSessions() {
+    const nativeAgents = controller()?.agents
+    const createSession = nativeAgents?.createSession
+    if (typeof createSession !== 'function') return
+    const install = () => {
+      const createWithoutCandidateReuse = function (this: unknown, request: {
+        sessionId?: string
+        reusable?: (sessionId: string) => boolean
+      }) {
+        const { sessionId, reusable } = request
+        if (!sessionId?.startsWith('session-comparison-') || typeof reusable !== 'function') {
+          return createSession.call(this, request)
+        }
+        return (async () => {
+          const live = service('sessions')?.get?.(sessionId)
+          const saved = live ? undefined : await findExisting(sessionId)
+          const owner = live ? candidateOf(live)
+            : saved && ownIdentity(saved.header, saved.events[saved.inheritedEventCount + 1])
+          if (!owner) return createSession.call(this, request)
+          // DSH validates the named session's directory before calling reusable.
+          // Omit only that name so the host creates a normal session with the requested preset.
+          const { sessionId: _reserved, ...fresh } = request
+          return createSession.call(this, fresh)
+        })()
+      }
+      nativeAgents.createSession = createWithoutCandidateReuse
+      return () => {
+        if (nativeAgents.createSession === createWithoutCandidateReuse) nativeAgents.createSession = createSession
+      }
+    }
+    if (typeof ctx.effect === 'function') ctx.effect(install, 'qask: reserve workbench sessions during native creation')
+    else install()
+  }
+  reserveCandidateSessions()
   try { activateTools() } catch (error) {
     service('logger')?.warn?.(`方案对比工具约束初始化失败：${(error as Error).message}`)
   }
@@ -816,35 +928,27 @@ export function createComparisonNative(ctx: any, resolveLegacyConfiguration?: (
     throw new Error('当前 DSH 未提供带审批的工作区写入预设。')
   }
 
-  async function setTaskMode(sessionId: string, cwd: string, mode: ComparisonMode, verifiedRepoRoot?: string): Promise<void> {
-    if (mode !== 'plan' && mode !== 'trial') throw new Error('本次窗口的运行方式无效。')
+  /**
+   * Implementing in an existing worktree must not change permissions: the window's
+   * sandbox already comes from its worktree. Verify that, and tell the user to
+   * re-open the window's worktree if the sandbox is still bound to the source.
+   */
+  async function assertRouteWritable(sessionId: string, cwd: string, verifiedRepoRoot: string): Promise<void> {
     const { agent, identity } = await getCandidateAgent(sessionId)
-    if (!identity.nativeWorkbench || (identity.chatOnly && mode === 'trial')) throw new Error('请为此只读窗口创建独立工作树后继续。')
+    if (!identity.nativeWorkbench || identity.chatOnly) throw new Error('请为此只读窗口创建独立工作树后继续。')
     const root = await realpath(cwd)
     if (canonical(service('workingDirectory').get(agent.session)) !== root) throw new Error('无法验证外援工作目录。')
-    const repoRoot = verifiedRepoRoot ? await realpath(verifiedRepoRoot) : identity.repoRoot
-    if (mode === 'trial' && !contains(repoRoot, root)) throw new Error('外援工作目录不在已验证工作树中。')
-    const currentIdentity = { ...identity, cwd: root, repoRoot }
-    if (mode === 'trial' && canonical(agent.session.header.cwd) !== repoRoot) {
+    const repoRoot = await realpath(verifiedRepoRoot)
+    if (!contains(repoRoot, root)) throw new Error('外援工作目录不在已验证工作树中。')
+    if (canonical(agent.session.header.cwd) !== repoRoot) {
       throw new Error('DSH 写入沙箱仍属于创建窗口时的目录，请先切回该窗口原来的独立工作树再试做。')
     }
     if (agent.status !== 'idle' || agent.inbox.hasPending || deliveries.has(sessionId)) {
-      throw new Error('请等此窗口和待发消息完成后切换运行方式。')
+      throw new Error('请等此窗口和待发消息完成后开始实施。')
     }
-    const preset = taskPermissionPreset(mode)
-    if (mode === 'trial') assertWritable(currentIdentity, agent.session)
-    if (preset) service('permissionPresets').set(agent.session, preset)
-    else {
-      // DSH ships no named read-only preset. Its durable native knobs still
-      // support planning without changing the user's new-session default.
-      agent.session.append('permission/preset', { preset: 'custom' })
-      agent.session.append('sandbox/mode', { mode: 'read-only' })
-      agent.session.append('approval/policy', { policy: 'never' })
-    }
+    assertWritable({ ...identity, cwd: root, repoRoot }, agent.session)
     const policy = (agent.ctx.get('sandboxPolicy') ?? sandbox())?.resolve({session: agent.session})
-    if (policy?.mode !== (mode === 'plan' ? 'read-only' : 'workspace-write') ||
-      service('approval').effectivePolicy(agent.session) !== (mode === 'trial' ? 'ask' : 'never')) throw new Error('DSH 未确认窗口权限已切换。')
-    if (mode === 'trial') assertWritable(currentIdentity, agent.session)
+    if (policy?.mode !== 'workspace-write') throw new Error('DSH 未确认窗口可写。')
     await service('sessions').flush(agent.session)
   }
 
@@ -1000,8 +1104,8 @@ export function createComparisonNative(ctx: any, resolveLegacyConfiguration?: (
 
   async function findExisting(sessionId: string) {
     try {
-      return await withObservation(sessionId, ({ header, events, inheritedEventCount }) =>
-        ({ header, events, inheritedEventCount }))
+      return await withObservation(sessionId, ({ header, events, inheritedEventCount, projections }) =>
+        ({ header, events, inheritedEventCount, cwd: projections?.values?.workingDirectory }))
     } catch (error) {
       if (errorCode(error) !== 'SESSION_QUERY_SESSION_NOT_FOUND') throw error
       return undefined
@@ -1064,6 +1168,29 @@ export function createComparisonNative(ctx: any, resolveLegacyConfiguration?: (
     return { agent }
   }
 
+  function mergePermissions(header: { id: string; cwd: string }, events: ComparisonNativeEvent[], agent?: any) {
+    const session = agent?.session ?? service('sessions')?.get?.(header.id)
+    const approvalService = agent?.ctx.get('approval') ?? service('approval')
+    const policy = (agent?.ctx.get('sandboxPolicy') ?? sandbox())?.resolve(session ? { session } : {})
+    const latest = (type: string) => {
+      for (let index = events.length - 1; index >= 0; index -= 1) {
+        const event = events[index]
+        if (event.type === type) return event.data
+      }
+    }
+    // A detached observation has no runtime grants. Its log supplies overrides to the host defaults.
+    const mode = session ? policy?.mode : latest('sandbox/mode')?.mode ?? policy?.mode
+    const approval = session ? approvalService?.effectivePolicy?.(session) :
+      latest('approval/policy')?.policy ?? (approvalService?.config && (approvalService.config.policy ?? 'ask'))
+    if (!policy || !['read-only', 'workspace-write', 'danger-full-access'].includes(mode) ||
+        (approval !== 'ask' && approval !== 'never') ||
+        (session && (session.header.id !== header.id || policy.workspaceRoot !== header.cwd))) {
+      throw new Error('无法验证 DSH 合入接续的原生权限。')
+    }
+    const preset = latest('permission/preset')?.preset
+    return { mode, approval, preset, additionalWritableRoots: policy.additionalWritableRoots ?? [] }
+  }
+
   async function createCandidate(input: CandidateInput): Promise<{ sessionId: string }> {
     const nativeWorkbench = input.nativeWorkbench === true
     if (nativeWorkbench) {
@@ -1079,6 +1206,9 @@ export function createComparisonNative(ctx: any, resolveLegacyConfiguration?: (
     if (!contains(repoRoot, cwd) || !(await stat(cwd)).isDirectory()) throw new Error('候选工作目录不可用')
     const standalone = input.standalone === true
     const implementationContinuation = input.implementationContinuation === true
+    const mergeContinuation = input.mergeContinuation === true
+    const workspaceContinuation = input.workspaceContinuation === true
+    const directoryContinuation = mergeContinuation || workspaceContinuation
     const layoutManaged = input.layoutManaged === true
     const restoredPlan = input.restoredPlan === true
     if (input.taskMode !== undefined && (!nativeWorkbench || !['plan', 'trial'].includes(input.taskMode)) ||
@@ -1089,7 +1219,17 @@ export function createComparisonNative(ctx: any, resolveLegacyConfiguration?: (
     if (implementationContinuation && (!nativeWorkbench || input.mode !== 'trial' || input.taskMode !== 'trial' || input.chatOnly || input.atSeq < 0)) {
       throw new Error('实施会话缺少已确认的继承起点。')
     }
-    if (standalone && !implementationContinuation && (input.atSeq !== -1 || typeof input.sourceCwd !== 'string' || !isAbsolute(input.sourceCwd))) {
+    if (input.mergeContinuation !== undefined && (!mergeContinuation || !nativeWorkbench || !standalone || input.mode !== 'plan' ||
+        input.atSeq < 0 || cwd !== repoRoot || input.implementationContinuation !== undefined || input.restoredPlan !== undefined ||
+        input.workspaceContinuation !== undefined || input.taskMode !== undefined || input.chatOnly !== undefined)) {
+      throw new Error('合入接续需要独立工作台窗口的历史起点和目标目录。')
+    }
+    if (input.workspaceContinuation !== undefined && (!workspaceContinuation || !nativeWorkbench || input.mode !== 'plan' ||
+        input.atSeq < 0 || implementationContinuation || restoredPlan || input.taskMode !== (input.chatOnly ? 'plan' : undefined))) {
+      throw new Error('工作树切换需要已验证的工作台会话历史。')
+    }
+    const emptyStandalone = standalone && !implementationContinuation && !directoryContinuation
+    if (emptyStandalone && (input.atSeq !== -1 || typeof input.sourceCwd !== 'string' || !isAbsolute(input.sourceCwd))) {
       throw new Error('独立候选缺少有效的工作目录或空会话起点')
     }
     const { sessionId, sourceSessionId, atSeq, model, mode, runId } = input
@@ -1100,6 +1240,14 @@ export function createComparisonNative(ctx: any, resolveLegacyConfiguration?: (
         const owner = source && ownIdentity(source.header, source.events[source.inheritedEventCount + 1])
         if (!owner?.nativeWorkbench || owner.runId !== runId || atSeq < source.inheritedEventCount + 2) {
           throw new Error('无法确认实施会话的原窗口归属。')
+        }
+      }
+      if (directoryContinuation) {
+        const owner = source && ownIdentity(source.header, source.events[source.inheritedEventCount + 1])
+        if (source?.header.id !== sourceSessionId || !owner?.nativeWorkbench || Boolean(owner.standalone) !== standalone ||
+            (owner.chatOnly && !input.chatOnly) ||
+            owner.runId !== runId || atSeq < source.inheritedEventCount + 1) {
+          throw new Error('无法确认工作目录接续的原窗口归属。')
         }
       }
       if (restoredPlan) {
@@ -1117,6 +1265,8 @@ export function createComparisonNative(ctx: any, resolveLegacyConfiguration?: (
         ...(source?.header.cwd ? { sourceHeaderCwd: source.header.cwd } : {}),
         ...(standalone ? { standalone: true } : {}),
         ...(implementationContinuation ? { implementationContinuation: true } : {}),
+        ...(mergeContinuation ? { mergeContinuation: true } : {}),
+        ...(workspaceContinuation ? { workspaceContinuation: true } : {}),
         ...(layoutManaged ? { layoutManaged: true } : {}),
         ...(restoredPlan ? { restoredPlan: true } : {}),
         ...(nativeWorkbench ? { nativeWorkbench: true } : {}),
@@ -1127,6 +1277,28 @@ export function createComparisonNative(ctx: any, resolveLegacyConfiguration?: (
       }
       if (typeof identity.sourceCwd !== 'string' || !isAbsolute(identity.sourceCwd)) throw new Error('无法验证来源工作目录')
       const prefix: ComparisonNativeEvent[] = source ? source.events.slice(0, atSeq + 1) : []
+      const verifyContinuation = (header: any, events: ComparisonNativeEvent[], inherited: number, actualCwd: string, agent?: any) => {
+        const owner = ownIdentity(header, events[inherited + 1])
+        if (header.id !== sessionId || header.cwd !== repoRoot || actualCwd !== cwd || inherited !== prefix.length ||
+            events[inherited]?.type !== 'session/end-seed' || events[inherited]?.data.inherited !== true ||
+            !(workspaceContinuation ? owner?.workspaceContinuation : owner?.mergeContinuation) ||
+            !isDeepStrictEqual(prefix, events.slice(0, inherited))) {
+          throw new Error('DSH 未确认接续会话的目标目录和继承历史。')
+        }
+        const actual = mergePermissions(header, events, agent)
+        if (input.chatOnly) {
+          if (actual.mode !== 'read-only' || actual.approval !== 'never') throw new Error('DSH 未确认共享目录的只读权限。')
+          return
+        }
+        const sourceAgent = service('agents')?.get?.(sourceSessionId)
+        const sourceSession = sourceAgent?.session ?? service('sessions')?.get?.(sourceSessionId)
+        const sourcePermissions = mergePermissions(source.header, sourceSession?.snapshotEvents() ?? source.events, sourceAgent)
+        if (actual.mode !== sourcePermissions.mode || actual.approval !== sourcePermissions.approval ||
+            (sourcePermissions.preset !== undefined && actual.preset !== sourcePermissions.preset) ||
+            !isDeepStrictEqual(actual.additionalWritableRoots, sourcePermissions.additionalWritableRoots)) {
+          throw new Error('DSH 无法保留来源窗口的原生权限。')
+        }
+      }
       const existing = await findExisting(sessionId)
       const native = controller()
       if (existing) {
@@ -1136,6 +1308,8 @@ export function createComparisonNative(ctx: any, resolveLegacyConfiguration?: (
           Boolean(owner.standalone) !== standalone || Boolean(owner.layoutManaged) !== layoutManaged ||
           Boolean(owner.restoredPlan) !== restoredPlan || Boolean(owner.nativeWorkbench) !== nativeWorkbench ||
           Boolean(owner.implementationContinuation) !== implementationContinuation ||
+          Boolean(owner.mergeContinuation) !== mergeContinuation || Boolean(owner.workspaceContinuation) !== workspaceContinuation ||
+          (directoryContinuation && (owner.sourceHeaderCwd !== identity.sourceHeaderCwd || owner.sourceCwd !== identity.sourceCwd)) ||
           owner.taskMode !== identity.taskMode || owner.chatOnly !== identity.chatOnly ||
           (standalone && owner.sourceCwd !== identity.sourceCwd) ||
           (owner.version === 2 && (owner.instruction !== identity.instruction || owner.testCommand !== identity.testCommand)) ||
@@ -1143,6 +1317,7 @@ export function createComparisonNative(ctx: any, resolveLegacyConfiguration?: (
           !isDeepStrictEqual(prefix, existing.events.slice(0, atSeq + 1))) {
           throw new Error('候选会话 ID 已被占用，无法确认归属')
         }
+        if (directoryContinuation) verifyContinuation(existing.header, existing.events, existing.inheritedEventCount, existing.cwd, service('agents')?.get?.(sessionId))
       } else {
         const requireNativeTrialSandbox = nativeWorkbench && mode === 'trial' && comparisonAdapterSetting(ctx, 'comparisonNativeTrialSandbox') === true
         if (mode === 'trial' && (!nativeWorkbench || requireNativeTrialSandbox)) assertWritable(identity)
@@ -1205,6 +1380,10 @@ export function createComparisonNative(ctx: any, resolveLegacyConfiguration?: (
             await composition.setup?.(agentCtx, agent)
             prepareModelSelection(agent)
             assertReady(agent, identity, { expectedModel: model, allowUnselected: !model })
+            if (directoryContinuation) {
+              const { session } = agent
+              verifyContinuation(session.header, session.snapshotEvents(), session.inheritedEventCount, cwd, agent)
+            }
             if (input.taskMode) {
               const policy = (agent.ctx.get('sandboxPolicy') ?? sandbox())?.resolve({ session: agent.session })
               if (policy?.mode !== (input.taskMode === 'plan' ? 'read-only' : 'workspace-write')) {
@@ -1234,7 +1413,7 @@ export function createComparisonNative(ctx: any, resolveLegacyConfiguration?: (
       }
       return { sessionId }
     }
-    return standalone && !implementationContinuation ? create() : withObservation(input.sourceSessionId, create)
+    return emptyStandalone ? create() : withObservation(input.sourceSessionId, create)
   }
 
   function assertReady(agent: any, identity: CandidateIdentity, {
@@ -1392,7 +1571,171 @@ export function createComparisonNative(ctx: any, resolveLegacyConfiguration?: (
     try { return await operation } finally { deliveries.delete(sessionId) }
   }
 
-  async function readSessionReferences(cwd: string): Promise<Array<{ sessionId: string; archived: boolean }>> {
+  async function readSessionDirectory(sessionId: string): Promise<string | undefined> {
+    const agent = service('agents')?.get?.(sessionId)
+    if (agent) {
+      const path = (agent.ctx?.get?.('workingDirectory') ?? service('workingDirectory'))?.get?.(agent.session)
+      if (typeof path === 'string' && isAbsolute(path)) return path
+    }
+    return withObservation(sessionId, ({header, projections}) => {
+      const path = projections?.values?.workingDirectory ?? header.cwd
+      return header.id === sessionId && typeof path === 'string' && isAbsolute(path) ? path : undefined
+    })
+  }
+
+  async function readActiveWorktreeReferences(cwd: string): Promise<string[]> {
+    const registered = service('agents')?.list?.()
+    if (!Array.isArray(registered)) throw new Error('当前 DSH 无法核对工作树的实时会话状态')
+    const root = canonical(resolve(cwd))
+    const refersToRoot = (path: string) => contains(root, resolve(path)) || contains(root, canonical(path))
+    const active = new Set<string>()
+    const incoming = new Set([...nativePrompts.keys(), ...(clientAdmissions.getStore() ?? [])])
+    for (const agent of registered) {
+      const { id, session, inbox, status } = agent
+      const admitting = incoming.delete(id)
+      // DSH parks a directory-change notice until someone starts the next turn.
+      const onlyDirectoryNotices = Array.isArray(inbox?.nextTurn) && inbox.nextTurn.length === 0 &&
+        Array.isArray(inbox.nextStep) && inbox.nextStep.length > 0 &&
+        inbox.nextStep.every((message: PendingMessage) => message.source?.kind === 'working-directory')
+      if (status === 'idle' && (inbox?.hasPending === false || onlyDirectoryNotices) && !deliveries.has(id) && !admitting) continue
+      const workingDirectory = agent.ctx?.get?.('workingDirectory') ?? service('workingDirectory')
+      const path = workingDirectory?.get?.(session)
+      if (typeof id !== 'string' || typeof path !== 'string' || !isAbsolute(path)) {
+        throw new Error('当前 DSH 无法核对运行中会话的工作目录')
+      }
+      if (refersToRoot(path)) active.add(id)
+    }
+    await Promise.all([...incoming].map(async id => {
+      // Only the few named submissions in flight are consulted. A failed or
+      // withdrawn submission may refer to a session that no longer exists.
+      const path = await readSessionDirectory(id).catch(() => undefined)
+      if (path && refersToRoot(path)) active.add(id)
+    }))
+    for (const [id, { directories }] of creations) {
+      if ([...directories].some(refersToRoot)) active.add(id)
+    }
+    return [...active]
+  }
+
+  type SessionDirectorySnapshot = { header: { id: string; cwd?: string }; revision: string }
+  const savedDirectories = new Map<string, { revision: string; cwd: string }>()
+  let directoryRefresh: ReturnType<typeof setTimeout> | undefined
+  let refreshingDirectories = false
+  const directoryLifetime = new AbortController()
+
+  function scheduleDirectoryRefresh(): void {
+    const signal = directoryLifetime.signal
+    if (directoryRefresh || refreshingDirectories || signal.aborted) return
+    const persistence = service('sessionPersistence')
+    if (typeof persistence?.list !== 'function' || typeof persistence?.open !== 'function') return
+    directoryRefresh = setTimeout(() => {
+      directoryRefresh = undefined
+      refreshingDirectories = true
+      void refreshSavedDirectories(persistence, signal).catch(() => undefined).finally(() => {
+        refreshingDirectories = false
+      })
+    }, 0)
+    directoryRefresh.unref?.()
+  }
+
+  async function refreshSavedDirectories(persistence: any, signal: AbortSignal): Promise<void> {
+    const snapshots: SessionDirectorySnapshot[] = await persistence.list({signal})
+    const records = new Set(snapshots.map(({header}) => header.id))
+    for (const id of savedDirectories.keys()) if (!records.has(id)) savedDirectories.delete(id)
+    const liveIds = new Set<string>(service('sessions')?.list?.().map((session: {id: string}) => session.id))
+    const pending = snapshots.filter(({header, revision}) =>
+      !liveIds.has(header.id) && savedDirectories.get(header.id)?.revision !== revision)
+    for (let i = 0; i < pending.length && !signal.aborted; i += 4) {
+      await Promise.allSettled(pending.slice(i, i + 4).map(async ({header, revision}) => {
+        if (typeof revision !== 'string') return
+        const handle = await persistence.open(header.id, 'read', {signal})
+        try {
+          if (handle.header?.id !== header.id) return
+          const {events} = await handle.read(undefined, undefined, {signal})
+          if (!Array.isArray(events) || (handle.header.isSeeded &&
+              (!Number.isSafeInteger(handle.inheritedEventCount) || handle.inheritedEventCount < 0 ||
+                handle.inheritedEventCount > events.length))) return
+          let cwd = handle.header.cwd ?? service('workingDirectory')?.defaultDirectory
+          // Persistence returns the complete logical log from seq 0, including
+          // fork-inherited events that the native directory projection folds.
+          for (let index = events.length - 1; index >= 0; index -= 1) {
+            const event = events[index] as ComparisonNativeEvent | null
+            if (!event || event.seq !== index || typeof event.type !== 'string') return
+            if (event.type !== 'working-directory/change') continue
+            cwd = event.data?.cwd
+            break
+          }
+          if (!signal.aborted && typeof cwd === 'string' && isAbsolute(cwd)) savedDirectories.set(header.id, {revision, cwd})
+        } finally { await handle.close() }
+      }))
+    }
+  }
+
+  if (typeof ctx.effect === 'function') {
+    ctx.effect(() => {
+      scheduleDirectoryRefresh()
+      return () => {
+        directoryLifetime.abort()
+        clearTimeout(directoryRefresh)
+        savedDirectories.clear()
+      }
+    }, 'qask: index saved session working directories')
+    ctx.on?.('session/disposed', scheduleDirectoryRefresh)
+  }
+
+  async function worktreeDirectoriesWithoutSessionReferences(cwds: readonly string[]): Promise<string[]> {
+    if (!cwds.length) return []
+    try {
+      const persistence = service('sessionPersistence')
+      const sessions = service('sessions')
+      const directories = service('workingDirectory')
+      if (typeof persistence?.list !== 'function' || typeof sessions?.list !== 'function' || typeof directories?.get !== 'function') return []
+      const snapshots: SessionDirectorySnapshot[] = await persistence.list()
+      const liveSessions: any[] = sessions.list()
+      const liveIds = new Set(liveSessions.map(session => session.id))
+      const paths = new Set<unknown>()
+      for (const session of liveSessions) {
+        paths.add(directories.get(session))
+        if (session.header?.cwd !== undefined) paths.add(session.header.cwd)
+      }
+      for (const creation of creations.values()) {
+        for (const path of creation.directories) paths.add(path)
+      }
+      for (const {header, revision} of snapshots) {
+        if (typeof header?.id !== 'string' || typeof revision !== 'string') return []
+        // DSH can fall back to the immutable header's directory during resume.
+        if (header.cwd !== undefined) paths.add(header.cwd)
+        if (liveIds.has(header.id)) continue
+        const saved = savedDirectories.get(header.id)
+        if (saved?.revision !== revision) {
+          scheduleDirectoryRefresh()
+          return []
+        }
+        paths.add(saved.cwd)
+      }
+      const referenced = new Set<string>()
+      for (const path of paths) {
+        if (typeof path !== 'string' || !isAbsolute(path)) return []
+        const canonicalPath = resolvedReferencePath(path)
+        if (!canonicalPath) return []
+        for (const start of [resolve(path), canonicalPath]) {
+          for (let folder = start; !referenced.has(folder); folder = dirname(folder)) {
+            referenced.add(folder)
+          }
+        }
+      }
+      return cwds.filter(cwd => {
+        const root = isAbsolute(cwd) && resolvedReferencePath(cwd)
+        return root && !referenced.has(root)
+      })
+    } catch { return [] }
+  }
+
+  async function canDeleteWorktreeBranch(cwd: string): Promise<boolean> {
+    return (await worktreeDirectoriesWithoutSessionReferences([cwd])).length !== 0
+  }
+
+  async function readSessionReferences(cwd: string): Promise<Array<{ sessionId: string; archived: boolean; historical?: true }>> {
     const query = service('sessionQuery')
     const workspace = service('workspaceRegistry')
     if (typeof query?.listSessions !== 'function' || !Array.isArray(workspace?.archivedSessionIds)) {
@@ -1402,17 +1745,21 @@ export function createComparisonNative(ctx: any, resolveLegacyConfiguration?: (
     const refersToRoot = (path: unknown) => typeof path === 'string' && isAbsolute(path) &&
       (contains(root, resolve(path)) || contains(root, canonical(path)))
     const rows: Array<{ header: { id: string; cwd?: string } }> = await query.listSessions()
-    const referenced: string[] = []
-    for (let index = 0; index < rows.length; index += 8) {
-      const matches = await Promise.all(rows.slice(index, index + 8).map(async ({ header }) =>
-        refersToRoot(header.cwd) || withObservation(header.id, ({ header: current, projections }) => {
-          if (current.id !== header.id) throw new Error('DSH 会话目录与历史记录不一致')
-          return refersToRoot(current.cwd) || refersToRoot(projections?.values?.workingDirectory)
-        })))
-      matches.forEach((matched, offset) => { if (matched) referenced.push(rows[index + offset].header.id) })
-    }
     const archived = new Set<string>(workspace.archivedSessionIds)
-    return referenced.map(sessionId => ({ sessionId, archived: archived.has(sessionId) }))
+    const referenced: Array<{ sessionId: string; archived: boolean; historical?: true }> = []
+    for (let index = 0; index < rows.length; index += 8) {
+      const matches = await Promise.all(rows.slice(index, index + 8).map(({ header }) =>
+        withObservation(header.id, ({ header: current, projections }) => {
+          if (current.id !== header.id) throw new Error('DSH 会话目录与历史记录不一致')
+          const effective = projections?.values?.workingDirectory ?? current.cwd
+          const active = refersToRoot(effective)
+          if (!active && !refersToRoot(header.cwd) && !refersToRoot(current.cwd)) return
+          return {sessionId: header.id, archived: archived.has(header.id),
+            ...(!active && typeof effective === 'string' && isAbsolute(effective) ? {historical: true as const} : {})}
+        })))
+      for (const match of matches) if (match) referenced.push(match)
+    }
+    return referenced
   }
 
   async function verifyArchiveIdentity({ sessionId, cwd, runId }: CandidateArchiveInput, allowMissing: boolean) {
@@ -1423,16 +1770,16 @@ export function createComparisonNative(ctx: any, resolveLegacyConfiguration?: (
     const existing = await findExisting(sessionId)
     const owner = existing && ownIdentity(existing.header, existing.events[existing.inheritedEventCount + 1])
     if (!owner || owner.cwd !== expectedCwd || owner.runId !== runId || canonical(owner.repoRoot) !== owner.repoRoot) {
-      throw new Error('无法验证归档候选会话的工作目录和归属')
+      throw new Error('无法验证窗口会话的工作目录和归属')
     }
     return owner
   }
 
-  async function candidateArchiveTree(input: CandidateArchiveInput, { allowMissing = false }: CandidateArchiveOptions = {}) {
+  async function candidateArchiveTree(input: CandidateArchiveInput, { allowMissing = false, worktree }: CandidateArchiveOptions = {}) {
     const owner = await verifyArchiveIdentity(input, allowMissing)
     const { sessionId, repoRoot } = owner
     const rows = await service('subagents')?.listDescendants?.(sessionId)
-    if (!Array.isArray(rows)) throw new Error('候选子任务状态未确认，无法归档')
+    if (!Array.isArray(rows)) throw new Error(worktree ? '无法确认子任务状态，请保留工作树' : '候选子任务状态未确认，无法归档')
     const sessionIds = [sessionId]
     const seen = new Set(sessionIds)
     for (const row of rows) {
@@ -1463,8 +1810,9 @@ export function createComparisonNative(ctx: any, resolveLegacyConfiguration?: (
       const lastTurn = (events as ComparisonNativeEvent[]).slice(inheritedEventCount)
         .reverse().find(event => event.type === 'turn/start' || event.type === 'turn/end')
       if (lastTurn?.type === 'turn/start' || hasPending(foldInbox(events)) || agent?.inbox?.hasPending ||
-        (agent && agent.status !== 'idle') || deliveries.has(id) || creations.has(id) || candidateResumes.has(id) || retiringSessions.has(id) || continuations.has(id)) {
-        throw new Error('候选会话或子任务仍被使用，无法归档')
+        (agent && agent.status !== 'idle') || deliveries.has(id) || creations.has(id) || candidateResumes.has(id) ||
+        retiringSessions.has(id) || (!worktree && continuations.has(id))) {
+        throw new Error(worktree ? '窗口或子任务仍在运行或有待发消息，请稍后重试' : '候选会话或子任务仍被使用，无法归档')
       }
     })
     await verifyMember(sessionId)
@@ -1511,7 +1859,8 @@ export function createComparisonNative(ctx: any, resolveLegacyConfiguration?: (
 
   return {
     activateTools,
-    setTaskMode,
+    workbenchSessionDeletion: sessionDeletion,
+    assertRouteWritable,
     allowComparisonSource(sessionId: string, allowed = true, selectedAtMs = Date.now(), implementationEnabled = false) {
       if (allowed && Number.isFinite(selectedAtMs)) continuations.set(sessionId, { selectedAt: selectedAtMs, implementationEnabled })
       else continuations.delete(sessionId)
@@ -1519,10 +1868,29 @@ export function createComparisonNative(ctx: any, resolveLegacyConfiguration?: (
     capabilities,
     canCreateWorkbench,
     observe,
+    readActiveWorktreeReferences,
+    readSessionDirectory,
+    withNativePrompt,
+    withNativePromptHints,
+    worktreeDirectoriesWithoutSessionReferences,
+    canDeleteWorktreeBranch,
     readSessionReferences,
     async readCandidateArchiveTree(input: CandidateArchiveInput, options?: CandidateArchiveOptions) {
       const { sessionIds } = await candidateArchiveTree(input, options)
       return { sessionIds }
+    },
+    async setWorkbenchMemberArchived({ sessionId, runId, archived }: { sessionId: string; runId: string; archived: boolean }): Promise<boolean> {
+      const existing = await findExisting(sessionId)
+      const owner = existing && ownIdentity(existing.header, existing.events[existing.inheritedEventCount + 1])
+      if (!owner || owner.runId !== runId || owner.sessionId !== sessionId) return false
+      try {
+        return (await setCandidateArchive([sessionId], archived)).length > 0
+      } catch (error) {
+        if (error instanceof Error && error.name === 'WorkspaceActiveSessionError') {
+          throw new Error('组合中的会话仍在运行。请等待会话空闲后再归档。', { cause: error })
+        }
+        throw error
+      }
     },
     async previewAdoptionSessions(input: CandidateArchiveInput) {
       const { sessionIds } = await candidateArchiveTree(input, { allowMissing: true })
@@ -1578,8 +1946,11 @@ export function createComparisonNative(ctx: any, resolveLegacyConfiguration?: (
       deletionParents.delete(sessionId)
       } finally { retiringSessions.delete(sessionId) }
     },
-    async archiveCandidate(input: CandidateArchiveInput): Promise<{ archivedSessionIds: string[] }> {
+    async archiveCandidate(input: CandidateArchiveInput & {expectedSessionIds?: string[]}): Promise<{ archivedSessionIds: string[] }> {
       const { repoRoot, sessionIds } = await candidateArchiveTree(input)
+      if (input.expectedSessionIds && !isDeepStrictEqual(sessionIds, input.expectedSessionIds)) {
+        throw new Error('候选会话或子任务已变化，请重新预览。')
+      }
       const refs = await readSessionReferences(repoRoot)
       if (refs.some(ref => !sessionIds.includes(ref.sessionId))) throw new Error('其他会话仍引用此候选目录')
       return { archivedSessionIds: await setCandidateArchive(sessionIds.reverse(), true) }
@@ -1607,6 +1978,11 @@ export function createComparisonNative(ctx: any, resolveLegacyConfiguration?: (
         await handle.close()
       }
     },
+    async sessionExists(sessionId: string) {
+      if (creations.has(sessionId) || service('sessions')?.get?.(sessionId) || service('agents')?.get?.(sessionId)) return true
+      const persistence = service('sessionPersistence')
+      return Boolean(await persistence.stat(sessionId) || await findExisting(sessionId))
+    },
     validateBoundary,
     getAgent,
     async isCandidate(sessionId: string) {
@@ -1617,9 +1993,10 @@ export function createComparisonNative(ctx: any, resolveLegacyConfiguration?: (
       if (retiringSessions.has(input.sessionId)) throw new Error('此窗口正在永久删除，暂时无法打开')
       // A later call rechecks its own intent after any in-flight creation.
       const previous = creations.get(input.sessionId)
-      const pending = (previous?.catch(() => undefined) ?? Promise.resolve()).then(() => createCandidate(input))
-      creations.set(input.sessionId, pending)
-      const release = () => { if (creations.get(input.sessionId) === pending) creations.delete(input.sessionId) }
+      const pending = (previous?.pending.catch(() => undefined) ?? Promise.resolve()).then(() => createCandidate(input))
+      const creation = { pending, directories: new Set([...(previous?.directories ?? []), input.cwd]) }
+      creations.set(input.sessionId, creation)
+      const release = () => { if (creations.get(input.sessionId) === creation) creations.delete(input.sessionId) }
       void pending.then(release, release)
       return pending
     },
@@ -1710,25 +2087,6 @@ export function createComparisonNative(ctx: any, resolveLegacyConfiguration?: (
       }
       await service('sessions').flush(agent.session)
       return !queuedRequest(agent, requestId)
-    },
-    async enableImplementation(sessionId: string, cwd: string): Promise<void> {
-      const root = await realpath(cwd)
-      const { agent, identity } = await getCandidateAgent(sessionId)
-      if (identity.nativeWorkbench) throw new Error('请在 DSH 会话中管理工作权限')
-      if (identity.cwd !== root || agent.session.header.cwd !== identity.repoRoot ||
-        service('workingDirectory').get(agent.session) !== root) throw new Error('无法验证候选工作目录')
-      if (agent.status !== 'idle' || agent.inbox.hasPending || deliveries.has(sessionId)) {
-        throw new Error('请等候选路线空闲后再启用实施')
-      }
-      if (identity.mode === 'plan' && !finishedPlan(identity, ownEvents(agent.session))) {
-        throw new Error('请先完成只读方案轮次')
-      }
-      const preset = workspacePreset()
-      if (!preset) throw new Error('当前 DSH 无法启用带原生审批的候选写入权限')
-      assertWritable(identity, agent.session)
-      service('permissionPresets').set(agent.session, preset)
-      assertReady(agent, identity, { allowImplementation: true })
-      await service('sessions').flush(agent.session)
     },
   }
 }

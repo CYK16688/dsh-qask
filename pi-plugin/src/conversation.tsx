@@ -1,10 +1,10 @@
-import React, { useEffect, useRef, useState } from 'react'
+import React, { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react'
 import type { ComparisonModel } from '../../workbench-core/src/comparison-types.js'
-import { createBroadcastComposer, prepareBroadcastAttachments, type BroadcastFile } from '../../workbench-ui/src/broadcast-composer.js'
+import { createBroadcastComposer, prepareBroadcastAttachments } from '../../workbench-ui/src/broadcast-composer.js'
 import { core, fileUpload, value } from './api.js'
+import { beginDraftSubmission, changeNativeDraft, nativeDraft, subscribeNativeDraft } from './conversation-drafts.js'
 
 const Composer = createBroadcastComposer(React)
-const drafts = new Map<string, string>()
 type Model = ComparisonModel & { name?: string }
 type Session = {
   model?: Model
@@ -15,12 +15,6 @@ type Session = {
   archived?: boolean
   connection?: 'connected' | 'disconnected'
   teamMember?: boolean
-}
-
-export function appendNativeDraft(id: string, text: string) {
-  drafts.set(id, [drafts.get(id), text].filter(Boolean).join('\n\n'))
-  window.dispatchEvent(new CustomEvent('qask-draft', { detail: id }))
-  return true
 }
 
 function modelKey(model?: Model) {
@@ -44,8 +38,8 @@ function Conversation({ sessionId, onReady, layoutManaged, taskModelManaged }: {
   const [session, setSession] = useState<Session>()
   const [models, setModels] = useState<Model[]>([])
   const [liveModels, setLiveModels] = useState<Model[]>([])
-  const [text, setText] = useState(drafts.get(sessionId) ?? '')
-  const [files, setFiles] = useState<BroadcastFile[]>([])
+  const subscribe = useCallback((listener: () => void) => subscribeNativeDraft(sessionId, listener), [sessionId])
+  const { text, files } = useSyncExternalStore(subscribe, () => nativeDraft(sessionId))
   const [pending, setPending] = useState(false)
   const [error, setError] = useState('')
   const end = useRef<HTMLDivElement>(null)
@@ -70,14 +64,9 @@ function Conversation({ sessionId, onReady, layoutManaged, taskModelManaged }: {
     void poll()
     void loadModels().then((rows) => { if (!controller.signal.aborted) setModels(rows) })
       .catch((error) => { if (!controller.signal.aborted) setError(error.message) })
-    const update = (event: Event) => {
-      if ((event as CustomEvent).detail === sessionId) setText(drafts.get(sessionId) ?? '')
-    }
-    window.addEventListener('qask-draft', update)
     return () => {
       controller.abort()
       clearTimeout(timer)
-      window.removeEventListener('qask-draft', update)
     }
   }, [sessionId])
   useEffect(() => {
@@ -147,15 +136,20 @@ function Conversation({ sessionId, onReady, layoutManaged, taskModelManaged }: {
       : session?.teamMember ? <p role="status">请通过所属团队向此子会话发送消息。</p>
       : <Composer nativeInput text={text} files={files} busy={!editable || pending || !current}
       recipients={[]} selectedPaneIds={[sessionId]} onSelectRecipient={() => {}}
-      onTextChange={(value: string) => { setText(value); drafts.set(sessionId, value) }} onFilesChange={setFiles}
+      onTextChange={text => { changeNativeDraft(sessionId, { text }) }}
+      onFilesChange={files => { changeNativeDraft(sessionId, { files }) }}
       onSend={(mode) => void act(async () => {
-        const uploaded = await prepareBroadcastAttachments(fileUpload, [{ id: sessionId, sessionId }], files)
-        if (uploaded.errors[sessionId]) throw new Error(uploaded.errors[sessionId])
-        const reply = await value('api/session/send', { sessionId, text, mode, receipts: uploaded.attachmentReceipts[sessionId] })
-        if (!reply?.accepted) throw new Error('会话未接收消息')
-        setText('')
-        setFiles([])
-        drafts.delete(sessionId)
+        const submission = beginDraftSubmission(sessionId)
+        if (!submission) return
+        const { text, files } = submission.draft
+        let accepted = false
+        try {
+          const uploaded = await prepareBroadcastAttachments(fileUpload, [{ id: sessionId, sessionId }], files)
+          if (uploaded.errors[sessionId]) throw new Error(uploaded.errors[sessionId])
+          const reply = await value('api/session/send', { sessionId, text, mode, receipts: uploaded.attachmentReceipts[sessionId] })
+          if (!reply?.accepted) throw new Error('会话未接收消息')
+          accepted = true
+        } finally { submission.finish(accepted) }
       })} />}
   </section>
 }

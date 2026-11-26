@@ -1,29 +1,55 @@
 /** DSH slot contributions. Use the host's React so our hooks share its renderer. */
+import { BRAND_NAME } from '../../workbench-core/src/brand.js'
+import { setPlatformName } from '../../workbench-core/src/platform.js'
+import type { ReactHost } from '../../workbench-ui/src/comparison-client-helpers.js'
 import { createBroadcastComposer } from './broadcast-composer.js'
-import { createComparisonWorkbench, type ComparisonOpenIntent } from './comparison-client.js'
+import { createBroadcastSuggestions } from './broadcast-suggestions.js'
+import { createBroadcastVoiceInput } from './broadcast-voice.js'
+import { createComparisonWorkbench, type ComparisonOpenIntent, type ComparisonWebReturnView, type PaneMenuAction, type ToolsMenuAction } from './comparison-client.js'
 import { hasWorkbenchConversation, type WorkbenchGroup } from './comparison-types.js'
 import { BRAND_ICON_URL } from './brand.js'
 import { createNativeConversation, NATIVE_SLOT_CHILDREN, type NativeConversationKit } from './native-conversation.js'
-import { mountProjectWorkbenchSidebar } from './project-workbench-sidebar.js'
+import { createNativeConversationDrafts } from './native-conversation-drafts.js'
+import { createNativeWorkspaceClient, installNativeWorkbenchInput } from './native-workbench-client.js'
+import { mountProjectWorkbenchSidebar, type PendingSessionInteraction } from './project-workbench-sidebar.js'
 import { createSessionDeleteDialog } from './session-delete-dialog.js'
-import { WORKBENCH_LABEL } from './workbench-controls.js'
 import { createWebChatWorkbench } from './web-chat.js'
-import { lastViewedWorkbench } from './workbench-groups.js'
-import { createOrdinaryWorkbench, type HubChoice, type ReactApi } from './ordinary-workbench.js'
+import { parseLocalizedReply, setWorkbenchLanguage, translateDiagnostic, translateMessage } from './locale.js'
+import { lastViewedWorkbench, WORKBENCHES_CHANGED_EVENT, type OpenWorkbenchGroupMenu, type WorkbenchGroupMenuActions } from './workbench-groups.js'
 
-export { paneListOf } from './ordinary-workbench.js'
-
-declare const require: (id: string) => ReactApi
+declare const require: (id: string) => ReactHost
 declare const __MULTIPANE_CSS__: string
 const G: any = globalThis
 const API_PREFIX = '/multipane/api'
 const POLL_INTERVAL_MS = 2_000
 const workbenchMutationMethods = new Set([
   'comparison.start', 'comparison.standalone.open', 'comparison.restore',
+  'comparison.forget', 'comparison.dismiss', 'comparison.dismiss.cleanup',
   'comparison.followup.reserve', 'comparison.followup', 'comparison.workbench.rename',
-  'comparison.workbench.window.add', 'comparison.workbench.window.detach', 'comparison.workbench.window.attach',
-  'comparison.workbench.resize',
+  'comparison.workbench.window.detach', 'comparison.workbench.window.attach',
+  'comparison.workbench.resize', 'comparison.workbench.close',
+  'comparison.cleanup.delete', 'comparison.cleanup.project.delete',
+  'comparison.cleanup.purge', 'comparison.cleanup.project.purge',
+  'comparison.worktree.set', 'comparison.worktree.branch', 'comparison.worktree.cancel', 'comparison.worktree.resume',
+  'comparison.task.adoption.recovery.resolve',
   'comparison.implementation.start',
+  'comparison.git.merge.continue',
+  'comparison.git.integration.continue',
+  'comparison.git.integration.cleanup',
+  'comparison.git.integration.alternatives.cleanup',
+  'comparison.adoption.cleanup.apply',
+])
+const worktreeRemovalMethods = new Set([
+  'comparison.dismiss.preview', 'comparison.dismiss.cleanup',
+  'comparison.cleanup.project.delete.preview', 'comparison.cleanup.project.delete',
+  'comparison.cleanup.delete.preview', 'comparison.cleanup.delete',
+  'comparison.cleanup.project.purge', 'comparison.cleanup.purge',
+  'comparison.selection.cleanup.preview', 'comparison.select',
+  'comparison.adoption.cleanup.preview', 'comparison.adoption.cleanup.apply',
+  'comparison.task.adoption.preview', 'comparison.task.adoption.confirm', 'comparison.task.adoption.recovery.resolve',
+  'comparison.workbench.window.detach', 'comparison.workbench.resize.preview', 'comparison.workbench.resize',
+  'comparison.git.integration.cleanup',
+  'comparison.git.integration.alternatives.preview', 'comparison.git.integration.alternatives.cleanup',
 ])
 
 export interface ApiError { code: string; message: string }
@@ -31,12 +57,12 @@ export type Reply = { ok: true; value: any } | { ok: false; error: ApiError }
 
 export function parseReply(text: string, status: number): Reply {
   let payload: any
-  try { payload = JSON.parse(text) } catch {}
+  try { payload = parseLocalizedReply(text) } catch {}
   if (status >= 200 && status < 300 && payload?.ok === true) return { ok: true, value: payload.value }
   if (typeof payload?.error?.message === 'string') {
     return { ok: false, error: { code: String(payload.error.code ?? 'unknown'), message: payload.error.message } }
   }
-  return { ok: false, error: { code: 'bad-reply', message: '接口返回异常（HTTP ' + status + '）' } }
+  return { ok: false, error: { code: 'bad-reply', message: translateMessage('接口返回异常（HTTP {0}）', status) } }
 }
 
 async function callHost(method: string, payload: object, signal?: any): Promise<Reply> {
@@ -49,31 +75,36 @@ async function callHost(method: string, payload: object, signal?: any): Promise<
     })
     return parseReply(await response.text(), response.status)
   } catch (error) {
-    return { ok: false, error: { code: 'network', message: error instanceof Error ? error.message : String(error) } }
+    return { ok: false, error: { code: 'network', message: translateDiagnostic(error instanceof Error ? error.message : String(error)) } }
   }
 }
 
 interface SessionSummary {
   title?: string
   displayTitle?: string
+  updatedAt?: string | number
+  blank?: boolean
   running?: boolean
   retainedBy?: { mainView?: number }
 }
-interface SessionList { ids?: string[]; byId?: Record<string, SessionSummary>; current?: string }
+interface SessionList {
+  byId?: Record<string, SessionSummary>
+  current?: string
+  projectionsBySession?: Record<string, { values: { subagentCatalog?: readonly { id: string }[] } }>
+}
+interface SessionStatusStore {
+  getSnapshot(): ReadonlyMap<string, {
+    running?: boolean
+    completionUnread: boolean
+    pendingInteraction?: { kind: PendingSessionInteraction }
+  }>
+  subscribe(listener: () => void): () => void
+}
 interface WorkbenchProps extends NativeConversationKit {
   sessionId?: string
   useSessions?: (selector: (snapshot: SessionList) => SessionList) => SessionList
 }
 const selectSessions = (snapshot: SessionList) => snapshot
-
-export function sessionChoices(snapshot?: SessionList): HubChoice[] {
-  const byId = snapshot?.byId ?? {}
-  const ids = Array.isArray(snapshot?.ids) ? snapshot.ids : Object.keys(byId)
-  return ids.filter((id) => typeof id === 'string' && id !== '').map((id) => ({
-    id,
-    title: byId[id]?.displayTitle || byId[id]?.title || id.slice(0, 8),
-  }))
-}
 
 function activeSession(snapshot?: SessionList): string | undefined {
   if (typeof snapshot?.current === 'string' && snapshot.current !== '') return snapshot.current
@@ -93,18 +124,27 @@ function installStyles(ctx: any): void {
 
 export const name = 'dsh-multipane'
 const PANEL_ID = 'multipane'
-const TASK_PANEL_ID = 'multipane-task'
-const ORDINARY_PANEL_ID = 'multipane-ordinary'
 const WEB_PANEL_ID = 'multipane-web'
 export const SLOT = 'main'
 export const SIDEBAR_SLOT = 'sidebar.panellist'
 const SESSION_MENU_SLOT = 'sidebar.workspaces.session.menu.item'
+const WORKBENCH_MENU_TARGET = 'qask.workbench'
+const PANE_MENU_TARGET = 'qask.window'
+const TOOLS_MENU_TARGET = 'qask.tools'
 export const inject = ['slots', 'layout', 'sessions', 'fileUpload']
 
 /** Each plugin activation has its own open state and registrations. */
 export function apply(ctx: any): void {
+  setPlatformName('DSH')
+  const locale = ctx.get?.('locale')
+  const activeLanguage = () => locale?.getSnapshot?.()?.active
+  setWorkbenchLanguage(activeLanguage)
   const React = require('react')
   const h = React.createElement
+  function useWorkbenchLanguage(): void {
+    const [, setLanguage] = React.useState(activeLanguage)
+    React.useEffect(() => locale?.subscribe?.(() => setLanguage(activeLanguage())), [locale])
+  }
   async function pickerRequest(method: string, payload: object): Promise<any> {
     const reply = await callHost(method, payload)
     if (!reply.ok) throw Object.assign(new Error(reply.error.message), { code: reply.error.code })
@@ -116,23 +156,57 @@ export function apply(ctx: any): void {
     readTaskModel: (sessionId) => pickerRequest('comparison.task.model.get', { sessionId }),
     selectTaskModel: (sessionId, selection) => pickerRequest('comparison.task.model.select', { sessionId, selection }),
   })
-  const BroadcastComposer = createBroadcastComposer(React)
-  let MarkdownText: any, Modal: any, Button: any, MenuItemButton: any
-  try { ({ MarkdownText, Modal, Button, MenuItemButton } = require('@deepseek-ai/dsh-client-ui-primitives') as any) } catch { /* Older hosts keep the local fallbacks. */ }
-  const WebChatWorkbench = createWebChatWorkbench(React, Modal, 'DSH 会话', () => G.dshDesktop?.browser)
+  let primitives: any = {}
+  try { primitives = require('@deepseek-ai/dsh-client-ui-primitives') } catch { /* Older hosts keep the local fallbacks. */ }
+  const { MarkdownText, Modal, Button, MenuItemButton } = primitives
+  async function prepareNativeWorktree(sessionId: string, signal: AbortSignal): Promise<boolean> {
+    const reply = await callHost('native.worktree.prepare', {sessionId}, signal)
+    return reply.ok && reply.value?.restored === true
+  }
+  const catalogs = installNativeWorkbenchInput(ctx, prepareNativeWorktree, primitives.rankByName)
+  const BroadcastVoiceInput = createBroadcastVoiceInput(React, ctx.slots, locale)
+  const BroadcastComposer = createBroadcastComposer(React, createBroadcastSuggestions(catalogs, primitives), BroadcastVoiceInput)
+  const WebChatWorkbench = createWebChatWorkbench(React, Modal, () => 'DSH 会话', () => G.dshDesktop?.browser, translateDiagnostic)
   let projectWorkbenchSidebar: ReturnType<typeof mountProjectWorkbenchSidebar> | undefined
+  let sessionStatus: SessionStatusStore | undefined
+  const viewedWorkbenchCompletions = new Set<string>()
+  let workbenchMenu: { group: WorkbenchGroup; actions?: WorkbenchGroupMenuActions } | undefined
+  // Only offer the host trigger once its menu contribution is actually registered;
+  // the factory hides unhooked targets, which would silently drop the overflow menu.
+  let nativeToolsMenu = false
   const sessionDelete = G.document?.body && createSessionDeleteDialog(G.document, {
-    preview: (sessionId) => pickerRequest('session.delete.preview', { sessionId }),
-    async remove(sessionId, token) {
-      const result = await pickerRequest('session.delete', { sessionId, token })
-      projectWorkbenchSidebar?.refresh()
-      return result
+    session: {
+      preview: (sessionId) => pickerRequest('native.session.delete.preview', { sessionId }),
+      async remove(sessionId, token) {
+        const result = await pickerRequest('native.session.delete', { sessionId, token })
+        projectWorkbenchSidebar?.refresh()
+        return result
+      },
+    },
+    group: {
+      preview: (runId) => pickerRequest('comparison.workbench.delete.preview', { runId }),
+      async remove(runId, token) {
+        const result = await pickerRequest('comparison.workbench.delete', { runId, token })
+        if (result.status === 'removed') closeDeletedWorkbench(runId)
+        projectWorkbenchSidebar?.refresh()
+        return result
+      },
+    },
+    async dissolve(runId) {
+      const result = await pickerRequest('comparison.workbench.dissolve', { runId })
+      if (result?.dissolved !== true) throw new Error('宿主未确认解散组合。')
+      closeDeletedWorkbench(runId)
+      G.dispatchEvent?.(new G.Event(WORKBENCHES_CHANGED_EVENT))
     },
   })
   if (sessionDelete) ctx.effect?.(() => () => sessionDelete.dispose(), 'multipane: session deletion dialog')
+
+  const { submittingSessionIds, ...nativeDraftActions } = createNativeConversationDrafts(ctx)
+  const { canOpenSession, openNativeSession, ...nativeWorkspaceActions } = createNativeWorkspaceClient(ctx)
   const publishedWorkbenches = new Set<string>()
   async function requestComparison(method: string, payload: object, signal?: AbortSignal): Promise<Reply> {
-    const reply = await callHost(method, payload, signal)
+    const admittingSessionIds = worktreeRemovalMethods.has(method) ? submittingSessionIds() : []
+    const reply = await callHost(method, admittingSessionIds.length ? {...payload, admittingSessionIds} : payload, signal)
     if (reply.ok && workbenchMutationMethods.has(method)) projectWorkbenchSidebar?.refresh()
     if (reply.ok && method === 'comparison.get' && Array.isArray(reply.value?.routes) &&
       !publishedWorkbenches.has(reply.value.id) && hasWorkbenchConversation(reply.value)) {
@@ -141,93 +215,109 @@ export function apply(ctx: any): void {
     }
     return reply
   }
-  function directoryPicker(): (() => Promise<string | undefined>) | undefined {
-    const desktop = G.__DSH_DIRECTORY_PICKER__
-    if (typeof desktop?.pick === 'function') return async () => (await desktop.pick()) ?? undefined
-    const workspace = ctx.get?.('uiWorkspace')
-    if (typeof workspace?.pickDirectory === 'function') return async () => (await workspace.pickDirectory()) ?? undefined
-    const remote = ctx.get?.('remote')?.directoryPicker
-    if (typeof remote?.pick !== 'function') return
-    return async () => {
-      const picked = await remote.pick()
-      if (!picked.ok) throw new Error(picked.error?.message || '无法打开目录选择器。')
-      return picked.value ?? undefined
-    }
-  }
   const ComparisonWorkbench = createComparisonWorkbench(React, { request: requestComparison, NativeConversation, BroadcastComposer,
-    MarkdownText, Modal, Button, fileUpload: ctx.fileUpload, directoryPicker,
-    appendNativeDraft: (sessionId, prompt) => {
-      const binding = ctx.sessions?.binding?.(sessionId)
-      if (!binding) return false
-      const input = ctx.get?.('conversation')?.input
-      return input?.requestDraftInitialization?.(binding, { prompt, whenDraftExists: 'append' }) === 'applied'
-    },
-    openWorkspaceDirectory: path => openWorkspaceDirectory?.(path) ?? Promise.resolve(false),
-    canReviewWorkspaceChanges,
-    reviewWorkspaceChanges,
-    nativeStopLabel: () => ctx.get?.('locale')?.bind('conversation')('input.stop') || '停止生成' })
-  let comparison: ComparisonOpenIntent | null = null
-  let openWorkspaceDirectory: ((path: string) => Promise<boolean>) | undefined
+    localizeLabel: translateMessage,
+    requireWorkbenchWorktrees: true, workbenchArchiving: true, directWorktreeCleanupOnly: true,
+    openSessionMenu, canOpenGroupMenu, openGroupMenu, openPaneMenu, dissolveGroup: sessionDelete ? openDissolveGroup : undefined,
+    onWorkbenchArchived: notifyWorkbenchArchived,
+    MarkdownText, Modal, Button, fileUpload: ctx.fileUpload, ...nativeDraftActions, ...nativeWorkspaceActions })
+  let workbenchIntent: ComparisonOpenIntent | undefined
   let intentId = 0
-  type StandaloneIntent = Extract<ComparisonOpenIntent, { entry: 'standalone' }>
-  let standaloneIntent: StandaloneIntent | null = null
-  let explicitStandaloneSelection = false
-  let visibleHub = ''
-  let visibleComparisonSession: string | undefined
-  let visibleStandaloneSession: string | undefined
+  let webReturn: ComparisonOpenIntent | undefined
+  let explicitWorkbenchSelection = false
+  let visibleWorkbenchSession: string | undefined
+  const visibleRuns = new Map<number, string>()
   let updateVisibility = () => {}
-  const comparisonListeners = new Set<(intent: ComparisonOpenIntent | null) => void>()
-  const standaloneListeners = new Set<(intent: StandaloneIntent) => void>()
+  const workbenchListeners = new Set<(intent: ComparisonOpenIntent | undefined) => void>()
   const handledNotifications = new Set<string>()
-  const OrdinaryWorkspace = createOrdinaryWorkbench(React, {
-    request: callHost, NativeConversation, fileUpload: ctx.fileUpload,
-    onHubVisible(hub) {
-      visibleHub = hub
-      updateVisibility()
-    },
-  })
   installStyles(ctx)
 
-  function setComparison(intent: ComparisonOpenIntent | null): void {
-    comparison = intent
-    visibleComparisonSession = undefined
+  function setWorkbenchIntent(intent?: ComparisonOpenIntent): void {
+    workbenchIntent = intent
+    visibleWorkbenchSession = undefined
+    for (const listener of workbenchListeners) listener(intent)
     updateVisibility()
-    for (const listener of comparisonListeners) listener(intent)
+    projectWorkbenchSidebar?.refreshSessionPresentation()
   }
 
   function setVisibleComparisonSession(key: number, sessionId?: string): void {
-    if (standaloneIntent?.key === key) visibleStandaloneSession = sessionId
-    else if (comparison?.key === key) visibleComparisonSession = sessionId
-    else return
+    if (workbenchIntent?.key !== key) return
+    visibleWorkbenchSession = sessionId
     updateVisibility()
+    refreshWorkbenchCompletionStatus()
   }
 
-  function setStandalone(intent: StandaloneIntent): void {
-    standaloneIntent = intent
-    visibleStandaloneSession = undefined
-    for (const listener of standaloneListeners) listener(intent)
-    updateVisibility()
+  function refreshWorkbenchCompletionStatus(): void {
+    const statuses = sessionStatus?.getSnapshot()
+    for (const id of viewedWorkbenchCompletions) {
+      if (!statuses?.get(id)?.completionUnread) viewedWorkbenchCompletions.delete(id)
+    }
+    // Embedded panes do not have the host's mainView retention. Acknowledge
+    // only the current completion when its conversation is being viewed here.
+    if (visibleWorkbenchSession && ctx.layout.panelInfo?.getSnapshot()?.activePanelId === PANEL_ID &&
+        G.document?.visibilityState !== 'hidden' && statuses?.get(visibleWorkbenchSession)?.completionUnread) {
+      viewedWorkbenchCompletions.add(visibleWorkbenchSession)
+    }
+    projectWorkbenchSidebar?.refreshSessionPresentation()
   }
 
-  function selectStandalonePanel(): void {
-    explicitStandaloneSelection = true
+  function setVisibleRun(key: number, runId?: string): void {
+    if (runId) visibleRuns.set(key, runId)
+    else visibleRuns.delete(key)
+    if (workbenchIntent?.key === key) projectWorkbenchSidebar?.refreshSessionPresentation()
+  }
+
+  function closeNativeWorkbench(): void {
+    ctx.layout.selectPanel(null)
+    if (workbenchIntent) setWorkbenchIntent()
+  }
+
+  function exitTaskWorkbench(sourceSessionId: string): void {
+    closeNativeWorkbench()
+    openNativeSession(sourceSessionId)
+  }
+
+  function closeDeletedWorkbench(runId: string): void {
+    const intent = ctx.layout.panelInfo?.getSnapshot()?.activePanelId === PANEL_ID ? workbenchIntent : undefined
+    if (!intent || visibleRuns.get(intent.key) !== runId) return
+    if (intent.entry === 'task') exitTaskWorkbench(intent.sourceSessionId)
+    else closeNativeWorkbench()
+  }
+
+  function defaultWorkbenchIntent(contextSessionId?: string): ComparisonOpenIntent {
+    return { entry: 'standalone', nativeWorkbench: true, key: ++intentId,
+      contextSessionId: activeSession(sessionList?.getSnapshot()) ?? contextSessionId }
+  }
+
+  function openNativeWorkbench(intent: ComparisonOpenIntent): void {
+    setWorkbenchIntent(intent)
+    explicitWorkbenchSelection = true
     try { ctx.layout.selectPanel(PANEL_ID) }
-    finally { explicitStandaloneSelection = false }
+    finally { explicitWorkbenchSelection = false }
   }
 
   function openStandalone(cwd: string, fresh = false): void {
-    setStandalone({ entry: 'standalone', cwd, fresh, nativeWorkbench: true, key: ++intentId })
-    selectStandalonePanel()
+    openNativeWorkbench({ entry: 'standalone', cwd, fresh, nativeWorkbench: true, key: ++intentId })
   }
 
-  function openComparison(sourceSessionId: string, runId?: string, continueRoute = false): void {
+  function openWeb(intent: ComparisonOpenIntent, runId: string, view: ComparisonWebReturnView): void {
+    webReturn = { ...intent, runId: runId || undefined, continueRoute: undefined, webReturnView: view }
+    ctx.layout.selectPanel(WEB_PANEL_ID)
+  }
+
+  function backFromWeb(): void {
+    const origin = webReturn
+    webReturn = undefined
+    openNativeWorkbench(origin ? { ...origin, key: ++intentId } : defaultWorkbenchIntent())
+  }
+
+  function openComparison(sourceSessionId: string, runId?: string, continueRoute = false, freshLaunch?: true, focusRouteId?: string): void {
     if (!sourceSessionId) return
     if (runId) {
       handledNotifications.add(runId)
       projectWorkbenchSidebar?.refresh()
     }
-    setComparison({ entry: 'task', sourceSessionId, runId, continueRoute, nativeWorkbench: true, key: ++intentId })
-    ctx.layout.selectPanel(TASK_PANEL_ID)
+    openNativeWorkbench({ entry: 'task', sourceSessionId, runId, continueRoute, freshLaunch, focusRouteId, nativeWorkbench: true, key: ++intentId })
   }
 
   function openWorkbenchGroup(group: WorkbenchGroup): void {
@@ -235,44 +325,48 @@ export function apply(ctx: any): void {
       openComparison(group.sourceSessionId, group.id)
       return
     }
-    setStandalone({ entry: 'standalone', cwd: group.sourceCwd, runId: group.id, nativeWorkbench: true, key: ++intentId })
-    selectStandalonePanel()
+    openNativeWorkbench({ entry: 'standalone', cwd: group.sourceCwd, runId: group.id, nativeWorkbench: true, key: ++intentId })
   }
 
-  function openNativeSession(sessionId: string): boolean {
-    const workspace = ctx.get?.('uiWorkspace')
-    if (!sessionId || typeof workspace?.openSession !== 'function') return false
-    try {
-      workspace.openSession(sessionId)
-      return true
-    } catch {
-      return false
-    }
-  }
-
-  function canReviewWorkspaceChanges(): boolean {
-    const sidebar = ctx.get?.('sidebarRight')
-    return typeof sidebar?.openResource === 'function' && typeof sidebar?.mounted?.subscribe === 'function' &&
-      Boolean(ctx.get?.('sidebarRightTabs')?.get?.('forge-changes'))
-  }
-
-  function reviewWorkspaceChanges(sessionId: string): boolean {
-    if (!canReviewWorkspaceChanges()) return false
-    const sidebar = ctx.get('sidebarRight')
-    let release: (() => void) | undefined
-    let timer: ReturnType<typeof setTimeout> | undefined
-    const stop = () => { release?.(); clearTimeout(timer) }
-    const open = () => {
-      if (sidebar.mounted.getSnapshot() !== sessionId) return
-      stop()
-      try { sidebar.openResource(`dsh-resource://forge-changes/${encodeURIComponent(sessionId)}/local`) }
-      catch { /* The native session remains open if its review tab is unavailable. */ }
-    }
-    release = sidebar.mounted.subscribe(() => queueMicrotask(open))
-    timer = setTimeout(stop, 3_000)
-    if (!openNativeSession(sessionId)) { stop(); return false }
-    open()
+  function openSessionMenu(sessionId: string, displayTitle: string, point: { x: number; y: number }): boolean {
+    const menus = ctx.get?.('contextMenus')
+    if (typeof menus?.open !== 'function') return false
+    menus.open({ kind: 'session', value: { sessionId, displayTitle } }, point)
     return true
+  }
+
+  function canOpenGroupMenu(): boolean {
+    const menus = ctx.get?.('contextMenus')
+    return typeof menus?.open === 'function' && typeof menus?.register === 'function'
+  }
+
+  function openGroupMenu(...[group, point, actions]: Parameters<OpenWorkbenchGroupMenu>): boolean {
+    if (!canOpenGroupMenu()) return false
+    workbenchMenu = { group, actions }
+    ctx.get('contextMenus').open({ kind: WORKBENCH_MENU_TARGET, value: { runId: group.id, displayTitle: group.title } }, point)
+    return true
+  }
+
+  function openPaneMenu(actions: PaneMenuAction[], point: { x: number; y: number }): boolean {
+    if (!actions.length || !canOpenGroupMenu()) return false
+    ctx.get('contextMenus').open({ kind: PANE_MENU_TARGET, value: { actions } }, point)
+    return true
+  }
+
+  function openDissolveGroup(group: WorkbenchGroup): void {
+    if (!group.deletionPending) sessionDelete?.open(group.id, 'dissolve', group.title)
+  }
+
+  function notifyWorkbenchArchived(group: WorkbenchGroup, archivedAt: string): void {
+    ctx.get?.('contextMenus')?.notify?.(`已归档「${group.title}」`, true, {
+      label: '撤销',
+      failureLabel: '无法撤销归档，请从工作台列表恢复。',
+      async run() {
+        const result = await pickerRequest('comparison.workbench.unarchive', { runId: group.id, archivedAt })
+        if (result?.id !== group.id || result.archivedAt !== undefined) throw new Error('宿主未确认恢复工作台。')
+        G.dispatchEvent?.(new G.Event(WORKBENCHES_CHANGED_EVENT))
+      },
+    })
   }
 
   function SessionWorkbenchMenu({ sessionId, useMenuOpenState }: {
@@ -282,12 +376,13 @@ export function apply(ctx: any): void {
     const [open, setOpen] = useMenuOpenState()
     const [target, setTarget] = React.useState<{ sessionId: string; group: WorkbenchGroup } | undefined>(undefined)
     React.useEffect(() => {
+      setTarget(undefined)
       if (!open || !sessionId) return
       const controller = new G.AbortController()
       void callHost('comparison.workbenches', { sessionId, includePending: true }, controller.signal).then(reply => {
         if (controller.signal.aborted || !reply.ok || !Array.isArray(reply.value)) return
-        const groups = (reply.value as WorkbenchGroup[]).filter(group => group.members?.some(
-          member => member.sessionId === sessionId && !member.unavailable))
+        const groups = (reply.value as WorkbenchGroup[]).filter(group => !group.deletionPending && group.members?.some(
+          member => member.sessionId === sessionId && !member.archived && !member.unavailable))
         const group = groups.find(group => group.pendingPreparation)
           ?? groups.find(group => lastViewedWorkbench(group.sourceCwd) === group.id) ?? groups[0]
         setTarget(group ? { sessionId, group } : undefined)
@@ -321,59 +416,150 @@ export function apply(ctx: any): void {
   ctx.inject?.(['commandUi'], (scope: any) => {
     const commandUi = scope.get('commandUi')
     scope.effect(() => commandUi.register({
-      name: 'solution-compare', label: () => WORKBENCH_LABEL,
+      name: 'solution-compare', label: () => translateMessage(BRAND_NAME),
       available: (session: any) => Boolean(session?.sessionId),
       ui: { kind: 'action', run: (session: any) => openComparison(session?.sessionId) },
     }), 'multipane: solution comparison action')
   })
-  ctx.inject?.(['remote', 'remote.session'], (scope: any) => {
-    scope.effect(() => {
-      openWorkspaceDirectory = async path => {
-        try {
-          const result = await scope.remote.session.openWorkspacePath({ path }, G.AbortSignal.timeout(10_000))
-          return result?.ok === true && result.value?.opened === true
-        } catch { return false }
-      }
-      return () => { openWorkspaceDirectory = undefined }
-    }, 'multipane: open workspace path')
-  })
   ctx.inject?.(['contextMenus'], (scope: any) => {
     const menus = scope.get('contextMenus')
+    scope.effect(() => {
+      const dispose = menus.register({
+        id: 'multipane.tools', target: TOOLS_MENU_TARGET, order: 100,
+        resolve: ({ actions }: { actions: ToolsMenuAction[] }) => actions.map((action, index) => ({ id: String(index), label: action.label,
+          run: action.run, disabled: action.disabled })),
+      })
+      nativeToolsMenu = true
+      return () => { nativeToolsMenu = false; dispose?.() }
+    }, 'multipane: workbench tools menu')
+    scope.effect(() => menus.register({
+      id: 'multipane.window.actions', target: PANE_MENU_TARGET, order: 100,
+      resolve: ({ actions }: { actions: PaneMenuAction[] }) => actions.map((action, index) => ({ id: String(index), ...action })),
+    }), 'multipane: window actions')
     scope.effect(() => menus.register({
       id: 'multipane.workspace.assist', target: 'workspace', order: 85,
-      resolve: ({ path }: { path?: string }) => path ? [{
-        id: 'assist', label: WORKBENCH_LABEL, run: () => openStandalone(path),
-      }] : [],
+      resolve: ({ path }: { path?: string }) => path ? [
+        {id: 'assist', label: translateMessage(BRAND_NAME), run: () => openStandalone(path)},
+        {id: 'cleanup', label: '清理工作树', run: () => {
+          openNativeWorkbench({entry: 'standalone', cwd: path, nativeWorkbench: true, cleanupOnly: true, key: ++intentId})
+        }},
+      ] : [],
     }), 'multipane: workspace assist action')
+    scope.effect(() => {
+      const unregister = menus.register({
+        id: 'multipane.workbench.actions', target: WORKBENCH_MENU_TARGET, order: 100,
+        resolve: ({ runId }: { runId: string }) => {
+          const sidebar = projectWorkbenchSidebar
+          const entry = workbenchMenu?.group.id === runId ? workbenchMenu : undefined
+          const group = entry?.group ?? sidebar?.group(runId)
+          if (!group) return []
+          const rename = entry?.actions?.rename ?? (!group.archivedAt && sidebar ? () => sidebar.rename(runId) : undefined)
+          const changeArchive = entry?.actions?.setArchived
+          const actions = group.deletionPending ? [] : [
+            ...(rename ? [{ id: 'rename', label: '重命名', icon: { key: 'workspace.rename' }, run: rename }] : []),
+            ...(changeArchive || (!group.archivedAt && sidebar) ? [{
+              id: group.archivedAt ? 'unarchive' : 'archive', label: group.archivedAt ? '恢复' : '归档', icon: { key: 'workspace.archive' },
+              failureLabel: group.archivedAt ? '无法恢复组合会话，请重试。' : '无法归档组合会话，请重试。', run: async () => {
+                try {
+                  if (changeArchive) await changeArchive(!group.archivedAt)
+                  else await sidebar?.archive(runId)
+                }
+                catch (error) {
+                  if (!(error instanceof Error) || !menus.notify) throw error
+                  menus.notify(error.message)
+                }
+              },
+            }] : []),
+            ...(sessionDelete ? [{
+              id: 'dissolve', label: '解散组合，保留会话', separatorBefore: true, run: () => openDissolveGroup(group),
+            }] : []),
+          ]
+          return sessionDelete ? [...actions, {
+            id: 'delete', label: '永久删除组合会话', danger: true, separatorBefore: actions.length > 0,
+            run: () => sessionDelete.open(runId, 'group'),
+          }] : actions
+        },
+      })
+      projectWorkbenchSidebar?.refresh()
+      return () => {
+        unregister()
+        projectWorkbenchSidebar?.refresh()
+      }
+    }, 'multipane: workbench actions')
   })
 
   const panelInfo = ctx.layout?.panelInfo
   const sessionList = ctx.sessions?.list
   if (G.document?.body && typeof ctx.effect === 'function') {
+    ctx.inject?.(['uiSession'], (scope: any) => {
+      scope.effect(() => {
+        sessionStatus = scope.get('uiSession')?.sessionStatus
+        const unsubscribe = sessionStatus?.subscribe(refreshWorkbenchCompletionStatus)
+        refreshWorkbenchCompletionStatus()
+        return () => {
+          unsubscribe?.()
+          sessionStatus = undefined
+          refreshWorkbenchCompletionStatus()
+        }
+      }, 'multipane: sidebar session status')
+    })
     ctx.effect(() => {
       const workspaceList = (ctx.get?.('workspaces') ?? ctx.workspaces)?.list
       const sidebar = mountProjectWorkbenchSidebar({
         async loadGroups(signal) {
-          const reply = await callHost('comparison.workbenches', {}, signal)
+          const reply = await callHost('comparison.workbenches', { archiveFilter: 'all' }, signal)
           if (!reply.ok) throw Object.assign(new Error(reply.error.message), { code: reply.error.code })
           if (!Array.isArray(reply.value)) throw new Error('无法读取工作台列表。')
           return reply.value as WorkbenchGroup[]
         },
         openGroup: openWorkbenchGroup,
         openSession: openNativeSession,
-        canOpenSession: () => typeof ctx.get?.('uiWorkspace')?.openSession === 'function',
-        openSessionMenu(sessionId, displayTitle, point) {
-          const menus = ctx.get?.('contextMenus')
-          if (typeof menus?.open !== 'function') return false
-          menus.open({ kind: 'session', value: { sessionId, displayTitle } }, point)
-          return true
-        },
+        canOpenSession,
+        openSessionMenu,
+        canOpenSessionMenu: () => typeof ctx.get?.('contextMenus')?.open === 'function',
+        canOpenGroupMenu,
+        openGroupMenu,
+        dissolveGroup: sessionDelete ? openDissolveGroup : undefined,
         pinnedSessionIds: () => workspaceList?.getSnapshot()?.pinnedSessionIds,
+        relativeTime: typeof primitives.relativeTime === 'function' ? primitives.relativeTime : undefined,
+        translateTime: locale?.bind?.('workspace'),
+        language: activeLanguage,
+        activeRunId() {
+          if (panelInfo?.getSnapshot()?.activePanelId === PANEL_ID && workbenchIntent) {
+            return visibleRuns.get(workbenchIntent.key)
+          }
+        },
+        activeSessionId: () => panelInfo?.getSnapshot()?.activePanelId === null
+          ? activeSession(sessionList?.getSnapshot()) : undefined,
         sessionPresentation(sessionId) {
-          const summary = sessionList?.getSnapshot()?.byId?.[sessionId]
-          return summary && { title: summary.displayTitle || summary.title, running: summary.running }
+          const list: SessionList | undefined = sessionList?.getSnapshot()
+          const statuses = sessionStatus?.getSnapshot()
+          const summary = list?.byId?.[sessionId]
+          const status = statuses?.get(sessionId)
+          const subagents = list?.projectionsBySession?.[sessionId]?.values?.subagentCatalog ?? []
+          return {
+            title: summary?.displayTitle || summary?.title,
+            updatedAt: summary?.blank ? undefined : summary?.updatedAt,
+            running: status?.running ?? summary?.running,
+            completionUnread: status?.completionUnread && !viewedWorkbenchCompletions.has(sessionId),
+            pendingInteraction: status?.pendingInteraction?.kind,
+            runningSubagentIds: subagents.filter(child => statuses?.get(child.id)?.running ?? list?.byId?.[child.id]?.running)
+              .map(child => child.id),
+          }
         },
         deleteSession: sessionDelete ? (sessionId) => sessionDelete.open(sessionId) : undefined,
+        deleteGroup: sessionDelete ? (runId) => sessionDelete.open(runId, 'group') : undefined,
+        async archiveGroup(runId) {
+          const result = await pickerRequest('comparison.workbench.archive', { runId })
+          if (result?.id !== runId || typeof result.archivedAt !== 'string' || !result.archivedAt) {
+            throw new Error('宿主未确认组合会话归档。')
+          }
+          G.dispatchEvent?.(new G.Event(WORKBENCHES_CHANGED_EVENT))
+          const group = sidebar.group(runId)
+          if (group) notifyWorkbenchArchived(group, result.archivedAt)
+          return { archivedAt: result.archivedAt }
+        },
+        reportArchiveFailure: message => ctx.get?.('contextMenus')?.notify?.(message),
         async renameGroup(runId, title) {
           const reply = await requestComparison('comparison.workbench.rename', { runId, title })
           if (!reply.ok) throw Object.assign(new Error(reply.error.message), { code: reply.error.code })
@@ -387,10 +573,27 @@ export function apply(ctx: any): void {
       })
       projectWorkbenchSidebar = sidebar
       const refresh = () => sidebar.refresh()
-      const unsubscribeSessions = sessionList?.subscribe?.(refresh)
-      const unsubscribeWorkspaces = workspaceList?.subscribe?.(refresh)
+      G.addEventListener?.(WORKBENCHES_CHANGED_EVENT, refresh)
+      G.document.addEventListener?.('visibilitychange', refreshWorkbenchCompletionStatus)
+      const unsubscribeSessions = sessionList?.subscribe?.(() => {
+        sidebar.refreshSessionPresentation()
+        refresh()
+      })
+      const unsubscribeLanguage = locale?.subscribe?.(sidebar.refreshSessionPresentation)
+      const readArchived = () => new Set<string>(workspaceList?.getSnapshot()?.archivedSessionIds)
+      let archived = readArchived()
+      const unsubscribeWorkspaces = workspaceList?.subscribe?.(() => {
+        const next = readArchived()
+        const changed = next.size !== archived.size || [...next].some(id => !archived.has(id))
+        archived = next
+        if (changed) G.dispatchEvent?.(new G.Event(WORKBENCHES_CHANGED_EVENT))
+        refresh()
+      })
       return () => {
+        G.removeEventListener?.(WORKBENCHES_CHANGED_EVENT, refresh)
+        G.document.removeEventListener?.('visibilitychange', refreshWorkbenchCompletionStatus)
         unsubscribeSessions?.()
+        unsubscribeLanguage?.()
         unsubscribeWorkspaces?.()
         sidebar.dispose()
         if (projectWorkbenchSidebar === sidebar) projectWorkbenchSidebar = undefined
@@ -402,13 +605,12 @@ export function apply(ctx: any): void {
       let previousPanel = panelInfo.getSnapshot().activePanelId
       return panelInfo.subscribe(() => {
         const panel = panelInfo.getSnapshot().activePanelId
-        if (panel === PANEL_ID && previousPanel !== PANEL_ID && !explicitStandaloneSelection) {
-          setStandalone({ entry: 'standalone', nativeWorkbench: true, key: ++intentId,
-            contextSessionId: activeSession(sessionList?.getSnapshot()) })
-        }
+        if (previousPanel === WEB_PANEL_ID && panel !== WEB_PANEL_ID) webReturn = undefined
+        if (panel === PANEL_ID && previousPanel !== PANEL_ID && !explicitWorkbenchSelection) setWorkbenchIntent(defaultWorkbenchIntent())
+        else if (previousPanel === PANEL_ID && panel !== PANEL_ID) setWorkbenchIntent()
         previousPanel = panel
-        if (comparison && panel !== TASK_PANEL_ID) setComparison(null)
         updateVisibility()
+        refreshWorkbenchCompletionStatus()
       })
     }, 'multipane: panel selection')
   }
@@ -426,9 +628,7 @@ export function apply(ctx: any): void {
         if (G.document?.visibilityState === 'hidden') return undefined
         const panel = panelInfo.getSnapshot().activePanelId
         if (panel === null) return activeSession(sessionList.getSnapshot())
-        if (panel === TASK_PANEL_ID) return visibleComparisonSession
-        if (panel === PANEL_ID) return visibleStandaloneSession
-        if (panel === ORDINARY_PANEL_ID) return visibleHub
+        if (panel === PANEL_ID) return visibleWorkbenchSession
       }
       function trackVisibility(): void {
         const source = visibleSource()
@@ -449,7 +649,7 @@ export function apply(ctx: any): void {
         const since = visibleSince
         const version = visibilityVersion
         const panel = panelInfo.getSnapshot().activePanelId
-        const priorIntent = comparison
+        const priorIntentKey = workbenchIntent?.key
         polling = true
         try {
           const signal = G.AbortSignal?.any
@@ -458,15 +658,16 @@ export function apply(ctx: any): void {
           if (!reply.ok || signal.aborted) return
           const notice = reply.value?.run
           // The source composer can still restore its panel while the tool turn ends.
-          // Keep polling the same ID until the host has a closed source boundary or an actionable error.
+          // Wait for the source boundary unless there is already a choice or error the user can act on.
           if (notice && !notice.gitSetupRequired && (notice.phase === 'waiting_source' ||
-            (notice.phase !== 'needs_attention' && notice.phase !== 'cancelled' && !Number.isSafeInteger(notice.sourceAtSeq)))) return
+            (notice.phase !== 'waiting_layout' && notice.phase !== 'needs_attention' && notice.phase !== 'cancelled'
+              && !Number.isSafeInteger(notice.sourceAtSeq)))) return
           if (typeof reply.value?.cursor === 'string') cursors.set(sourceSessionId, reply.value.cursor)
           if (visibleSource() !== sourceSessionId || visibilityVersion !== version
-            || panelInfo.getSnapshot().activePanelId !== panel || comparison !== priorIntent) return
+            || panelInfo.getSnapshot().activePanelId !== panel || workbenchIntent?.key !== priorIntentKey) return
           if (notice?.sourceSessionId === sourceSessionId && notice.phase !== 'cancelled' && typeof notice.id === 'string'
             && Date.parse(notice.createdAt) >= since
-            && !handledNotifications.has(notice.id)) openComparison(sourceSessionId, notice.id)
+            && !handledNotifications.has(notice.id)) openComparison(sourceSessionId, notice.id, false, true)
         } finally { polling = false }
       }
       const timer = G.setInterval(poll, POLL_INTERVAL_MS)
@@ -486,94 +687,61 @@ export function apply(ctx: any): void {
   }
 
   function Workbench(props: WorkbenchProps): any {
-    const [intent, setIntent] = React.useState(() => standaloneIntent ?? {
-      entry: 'standalone' as const, nativeWorkbench: true as const, key: ++intentId,
-      contextSessionId: activeSession(sessionList?.getSnapshot()) ?? props.sessionId,
-    })
+    useWorkbenchLanguage()
+    const [intent, setIntent] = React.useState<ComparisonOpenIntent | undefined>(() => workbenchIntent ?? defaultWorkbenchIntent(props.sessionId))
     React.useEffect(() => {
-      if (standaloneIntent) setIntent(standaloneIntent)
-      else standaloneIntent = intent
-      standaloneListeners.add(setIntent)
-      return () => { standaloneListeners.delete(setIntent) }
+      if (workbenchIntent) setIntent(workbenchIntent)
+      else workbenchIntent = intent
+      workbenchListeners.add(setIntent)
+      return () => { workbenchListeners.delete(setIntent) }
     }, [])
+    if (!intent) return null
+    if (intent.entry === 'task' && typeof props.useSessions === 'function') {
+      return h(TaskWorkbenchFromSessions, { ...props, intent })
+    }
+    return renderWorkbench(props, intent)
+  }
+
+  function TaskWorkbenchFromSessions(props: WorkbenchProps & { intent: Extract<ComparisonOpenIntent, { entry: 'task' }> }
+    & Required<Pick<WorkbenchProps, 'useSessions'>>): any {
+    const source = props.useSessions(selectSessions)?.byId?.[props.intent.sourceSessionId]
+    return renderWorkbench(props, props.intent, source?.displayTitle || source?.title)
+  }
+
+  function renderWorkbench(props: NativeConversationKit, intent: ComparisonOpenIntent, sourceTitle?: string): any {
     return h(ComparisonWorkbench, {
       key: intent.key, intent,
       SessionProvider: props.SessionProvider, renderFactorySlot: props.renderFactorySlot,
-      onOpen: openComparison, onVisibleSession: setVisibleComparisonSession,
+      renderToolsTrigger: (actions: ToolsMenuAction[], label: string, fallback: any) => {
+        if (!nativeToolsMenu) return undefined
+        return props.renderFactorySlot?.('contextMenu.button', {
+          target: { kind: TOOLS_MENU_TARGET, value: { actions } }, label, size: 'sm' }, { fallback })
+      },
+      onOpen: openComparison, onVisibleSession: setVisibleComparisonSession, onVisibleRun: setVisibleRun,
       onOpenGroup: openWorkbenchGroup, onOpenSession: openNativeSession,
       onStandalone: (cwd: string) => openStandalone(cwd, true),
+      sourceTitle,
       onStandaloneRun: (runId: string) => {
-        if (standaloneIntent?.key === intent.key) standaloneIntent = { ...standaloneIntent, runId: runId || undefined }
+        if (workbenchIntent?.entry === 'standalone' && workbenchIntent.key === intent.key) {
+          workbenchIntent = { ...workbenchIntent, runId: runId || undefined }
+        }
       },
-      onOrdinary: () => ctx.layout.selectPanel(ORDINARY_PANEL_ID),
-      onWeb: () => ctx.layout.selectPanel(WEB_PANEL_ID),
-      onExit: () => ctx.layout.selectPanel(null),
+      onWeb: (runId: string, view: ComparisonWebReturnView) => openWeb(intent, runId, view),
+      onExit: () => intent.entry === 'task' ? exitTaskWorkbench(intent.sourceSessionId) : closeNativeWorkbench(),
     })
   }
 
   function WebEntry(): any {
-    return h(WebChatWorkbench, { onBack: selectStandalonePanel })
+    useWorkbenchLanguage()
+    return h(WebChatWorkbench, { onBack: backFromWeb })
   }
 
-  function OrdinaryEntry(props: WorkbenchProps): any {
-    const entry = { ...props, onBack: selectStandalonePanel, onComparison: openComparison,
-      onExit: () => ctx.layout.selectPanel(null) }
-    return typeof props.useSessions === 'function'
-      ? h(OrdinaryFromSessions, entry)
-      : h(OrdinaryWorkspace, { ...entry, active: props.sessionId, choices: [] })
-  }
-
-  function OrdinaryFromSessions(props: WorkbenchProps & { onBack(): void } & Required<Pick<WorkbenchProps, 'useSessions'>>): any {
-    const sessions = props.useSessions(selectSessions)
-    return h(OrdinaryWorkspace, { ...props, active: props.sessionId || activeSession(sessions), choices: sessionChoices(sessions) })
-  }
-
-  function TaskWorkbench(props: WorkbenchProps): any {
-    const [intent, setIntent] = React.useState(comparison)
-    React.useEffect(() => {
-      comparisonListeners.add(setIntent)
-      setIntent(comparison)
-      return () => { comparisonListeners.delete(setIntent) }
-    }, [])
-    if (!intent?.sourceSessionId) return null
-    return typeof props.useSessions === 'function'
-      ? h(TaskWorkbenchFromSessions, { ...props, intent })
-      : h(TaskComparison, { ...props, intent })
-  }
-
-  function TaskWorkbenchFromSessions(props: WorkbenchProps & { intent: ComparisonOpenIntent } & Required<Pick<WorkbenchProps, 'useSessions'>>): any {
-    const sessions = props.useSessions(selectSessions)
-    const source = props.intent.sourceSessionId ? sessions?.byId?.[props.intent.sourceSessionId] : undefined
-    return h(TaskComparison, { ...props, sourceTitle: source?.displayTitle || source?.title })
-  }
-
-  function TaskComparison({ intent, sourceTitle, SessionProvider, renderFactorySlot }: NativeConversationKit & {
-    intent: ComparisonOpenIntent; sourceTitle?: string
-  }): any {
-    return h(ComparisonWorkbench, {
-      key: intent.key, intent, SessionProvider, renderFactorySlot,
-      onOpen: openComparison,
-      onOpenGroup: openWorkbenchGroup, onOpenSession: openNativeSession,
-      onWeb: () => ctx.layout.selectPanel(WEB_PANEL_ID),
-      onStandalone: (cwd: string) => openStandalone(cwd, true),
-      onVisibleSession: setVisibleComparisonSession,
-      sourceTitle,
-      onExit: () => {
-        setComparison(null)
-        ctx.layout.selectPanel(null)
-        if (intent.sourceSessionId) ctx.get?.('uiWorkspace')?.openSession?.(intent.sourceSessionId)
-      },
-    })
-  }
-
-  for (const [key, component] of [[PANEL_ID, Workbench], [TASK_PANEL_ID, TaskWorkbench], [ORDINARY_PANEL_ID, OrdinaryEntry]] as const) {
-    ctx.slots.inject(SLOT, () => ctx.slots.register({
-      name: SLOT, key, children: { [key + '.session-anchor']: NATIVE_SLOT_CHILDREN['multipane.session-anchor'] },
-    }, component))
-  }
+  ctx.slots.inject(SLOT, () => ctx.slots.register({
+    name: SLOT, key: PANEL_ID, children: NATIVE_SLOT_CHILDREN,
+  }, Workbench))
   ctx.slots.inject(SLOT, () => ctx.slots.register({ name: SLOT, key: WEB_PANEL_ID }, WebEntry))
   ctx.slots.inject(SIDEBAR_SLOT, () => ctx.slots.register({
-    name: SIDEBAR_SLOT, id: PANEL_ID, order: 30, label: () => WORKBENCH_LABEL,
+    name: SIDEBAR_SLOT, id: PANEL_ID, order: 30, label: () => translateMessage(BRAND_NAME),
   }, SidebarGlyph))
   ctx.slots.inject(SESSION_MENU_SLOT, () => ctx.slots.register({
     name: SESSION_MENU_SLOT, id: 'multipane.open-workbench', order: 550,

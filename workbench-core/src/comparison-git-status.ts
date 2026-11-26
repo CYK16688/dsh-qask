@@ -1,6 +1,7 @@
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import type { ComparisonRun } from './comparison-types.js'
+import { runGitText } from './safe-git.js'
 import { gitWorktreeRoot } from './worktree.js'
 
 const exec = promisify(execFile)
@@ -14,6 +15,7 @@ export interface ComparisonGitStatus {
   changed: number
   conflicts: number
   files: ChangedFile[]
+  includedInTarget?: boolean
   shared?: boolean
 }
 
@@ -51,8 +53,8 @@ export async function readGitStatus(cwd: string): Promise<ComparisonGitStatus | 
   return status
 }
 
-export async function comparisonGitStatus(run: ComparisonRun): Promise<Record<string, ComparisonGitStatus>> {
-  const targets = run.routes.flatMap(route => !route.cleanedAt && route.cwd
+export async function comparisonGitStatus(run: ComparisonRun, sharedCheckouts?: ReadonlySet<string>): Promise<Record<string, ComparisonGitStatus>> {
+  const targets = run.routes.flatMap(route => !route.cleanedAt && !route.releasedWorktree && route.cwd
     ? [{ sessionId: route.sessionId, directory: route.repoRoot ?? route.cwd }] : [])
   if (run.mainline?.cwd && run.mainline.phase !== 'unavailable') {
     targets.push({ sessionId: run.mainline.sessionId, directory: run.mainline.cwd })
@@ -67,9 +69,23 @@ export async function comparisonGitStatus(run: ComparisonRun): Promise<Record<st
     if (sessions) sessions.push(sessionId)
     else byDirectory.set(root, [sessionId])
   }
-  const entries = await Promise.all([...byDirectory].map(async ([directory, sessionIds]) => {
-    const value = await readGitStatus(directory)
-    return value ? sessionIds.map(id => [id, { ...value, shared: sessionIds.length > 1 }] as const) : []
+  const entries = await Promise.all([...byDirectory].map(async ([directory, sessionIds]) =>
+    ({directory, sessionIds, status: await readGitStatus(directory)})))
+  // Use the branch actually checked out, including changes made outside the plugin.
+  const target = run.mergeTarget
+  const branches = [...new Set(entries.flatMap(({status}) => status?.branch ? ['refs/heads/' + status.branch] : []))]
+  const included = target?.branch && branches.length
+    ? await runGitText(target.cwd, ['for-each-ref', '--merged=refs/heads/' + target.branch,
+      '--format=%(refname) %(objectname)', '--', ...branches], { timeout: 4000 })
+      .then(output => new Map(output.split('\n').map(line => {
+        const [ref, oid] = line.split(' ')
+        return [ref, oid] as const
+      }))).catch(() => undefined)
+    : undefined
+  return Object.fromEntries(entries.flatMap(({directory, sessionIds, status: value}) => {
+    if (included && value?.branch && value.commit) {
+      value.includedInTarget = included.get('refs/heads/' + value.branch)?.startsWith(value.commit) ?? false
+    }
+    return value ? sessionIds.map(id => [id, { ...value, shared: sessionIds.length > 1 || sharedCheckouts?.has(directory) === true }] as const) : []
   }))
-  return Object.fromEntries(entries.flat())
 }

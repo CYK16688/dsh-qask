@@ -2,24 +2,15 @@ import { createHash } from 'node:crypto'
 import { lstat, readdir, realpath, unlink } from 'node:fs/promises'
 import { basename, dirname, isAbsolute, join, relative, sep } from 'node:path'
 
-export class NativeSessionDeleteError extends Error {
-  constructor(readonly code: 'busy' | 'stale' | 'not-found' | 'unsupported', message: string) {
-    super(message)
-    this.name = 'NativeSessionDeleteError'
-  }
-}
+import {
+  NativeSessionDeleteError,
+  type NativeSessionDeletionOptions,
+  type NativeSessionDeletionPort,
+  type NativeSessionDeletionPreview,
+} from '../../workbench-core/src/session-deletion-port.js'
 
-export interface NativeSessionDeletionPreview {
-  sessionId: string
-  title: string
-  cwd: string
-  artifactDirectories: string[]
-  revision: string
-  requiresRestart: boolean
-  blockedReason?: string
-}
+export { NativeSessionDeleteError, type NativeSessionDeletionPreview } from '../../workbench-core/src/session-deletion-port.js'
 
-type DeleteOptions = { expectedRevision?: string }
 const logFilename = /^session(?:\.v([1-9]\d*))?\.jsonl(?:\.zstd)?$/
 const busyText = '此会话或其子任务仍在运行，或有待处理消息。请先结束再删除。'
 const restartText = 'DSH 仍持有此会话的写入锁。请完全退出并重新打开 DSH 后重试。'
@@ -47,7 +38,7 @@ export interface NativeSessionDeletionLifecycle {
   allowSubagent?(sessionId: string, parentSessionId: string | undefined): boolean
 }
 
-export function createNativeSessionDeletion(ctx: any, lifecycle: NativeSessionDeletionLifecycle = {}) {
+export function createNativeSessionDeletion(ctx: any, lifecycle: NativeSessionDeletionLifecycle = {}): NativeSessionDeletionPort {
   const service = (key: string) => ctx.get?.(key) ?? ctx[key]
   const persistence = () => {
     const store = service('sessionPersistence')
@@ -105,7 +96,7 @@ export function createNativeSessionDeletion(ctx: any, lifecycle: NativeSessionDe
     return { info, path, recordDirectory }
   }
 
-  async function inspect(id: string, store = persistence()): Promise<NativeSessionDeletionPreview> {
+  async function inspect(id: string, store = persistence(), parentSessionId?: string): Promise<NativeSessionDeletionPreview> {
     const target = await location(id, store)
     if (!target) throw new NativeSessionDeleteError('not-found', '找不到此 DSH 会话。')
     const query = service('sessionQuery')
@@ -114,7 +105,10 @@ export function createNativeSessionDeletion(ctx: any, lifecycle: NativeSessionDe
     try {
       const { header, events, projections } = observation
       if (header?.id !== id || !Array.isArray(events)) throw new NativeSessionDeleteError('unsupported', storageText)
-      if (header.origin === 'subagent' && !lifecycle.allowSubagent?.(id, header.parentSession)) {
+      if (parentSessionId !== undefined && (header.origin !== 'subagent' || header.parentSession !== parentSessionId)) {
+        throw new NativeSessionDeleteError('stale', '子会话的宿主归属已变化，请重新确认删除。')
+      }
+      if (header.origin === 'subagent' && parentSessionId === undefined && !lifecycle.allowSubagent?.(id, header.parentSession)) {
         throw new NativeSessionDeleteError('unsupported', '此子任务由上级会话管理，当前 DSH 无法单独永久删除。')
       }
       const values = projections?.values
@@ -171,12 +165,37 @@ export function createNativeSessionDeletion(ctx: any, lifecycle: NativeSessionDe
   }
 
   return {
-    async preview(sessionId: string) {
+    async descendants(sessionId: string, confirmed: ReadonlyMap<string, string | undefined>):
+    Promise<Array<{sessionId: string; parentSessionId: string; external?: true}>> {
+      const rows = await service('subagents')?.listDescendants?.(sessionId)
+      if (!Array.isArray(rows)) throw new NativeSessionDeleteError('unsupported', '当前 DSH 无法核对子会话。')
+      const seen = new Set([sessionId])
+      const result: Array<{sessionId: string; parentSessionId: string; external?: true}> = []
+      for (const row of rows) {
+        const {id, parentId, kind, mode, reason} = row ?? {}
+        if (typeof id !== 'string' || !id || seen.has(id) || !seen.has(parentId)) {
+          throw new NativeSessionDeleteError('unsupported', '无法核对组合中的子会话归属。')
+        }
+        if (kind === 'diagnostic' && reason === 'unavailable' && confirmed.get(id) === parentId &&
+            !await persistence().stat(id)) {
+          result.push({sessionId: id, parentSessionId: parentId})
+          continue
+        }
+        if (kind !== 'child' || !['one-shot', 'continuable', 'external'].includes(mode)) {
+          throw new NativeSessionDeleteError('unsupported', '无法核对组合中的子会话归属。')
+        }
+        result.push({sessionId: id, parentSessionId: parentId, ...(mode === 'external' ? {external: true} : {})})
+        if (mode === 'external') continue
+        seen.add(id)
+      }
+      return result
+    },
+    async preview(sessionId: string, options: NativeSessionDeletionOptions = {}) {
       validSessionId(sessionId)
       workspace()
-      return inspect(sessionId)
+      return inspect(sessionId, undefined, options.parentSessionId)
     },
-    async archive(sessionId: string, options: DeleteOptions = {}) {
+    async archive(sessionId: string, options: NativeSessionDeletionOptions = {}) {
       validSessionId(sessionId)
       const preview = await inspect(sessionId)
       expectRevision(preview.revision, options.expectedRevision)
@@ -188,7 +207,7 @@ export function createNativeSessionDeletion(ctx: any, lifecycle: NativeSessionDe
         throw error
       }
     },
-    async remove(sessionId: string, options: DeleteOptions = {}) {
+    async remove(sessionId: string, options: NativeSessionDeletionOptions = {}) {
       validSessionId(sessionId)
       if (inflight.has(sessionId)) throw new NativeSessionDeleteError('busy', '正在删除此会话。')
       inflight.add(sessionId)
@@ -196,7 +215,7 @@ export function createNativeSessionDeletion(ctx: any, lifecycle: NativeSessionDe
         const store = persistence()
         const registry = workspace()
         if (live(sessionId) && lifecycle.canReleaseIdle?.(sessionId) && lifecycle.releaseIdle) {
-          const beforeRelease = await inspect(sessionId, store)
+          const beforeRelease = await inspect(sessionId, store, options.parentSessionId)
           expectRevision(beforeRelease.revision, options.expectedRevision)
           if (beforeRelease.blockedReason) throw new NativeSessionDeleteError('busy', beforeRelease.blockedReason)
           await lifecycle.releaseIdle(sessionId)
@@ -227,7 +246,7 @@ export function createNativeSessionDeletion(ctx: any, lifecycle: NativeSessionDe
           if (!target || target.recordDirectory !== first.recordDirectory) {
             throw new NativeSessionDeleteError('stale', '会话记录位置已经变化，请重新查看删除确认。')
           }
-          const preview = await inspect(sessionId, store)
+          const preview = await inspect(sessionId, store, options.parentSessionId)
           expectRevision(preview.revision, options.expectedRevision)
           if (preview.blockedReason) throw new NativeSessionDeleteError('busy', preview.blockedReason)
           const logs: string[] = []

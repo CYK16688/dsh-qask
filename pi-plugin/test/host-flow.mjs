@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { execFileSync } from 'node:child_process'
 import { createServer } from 'node:http'
 import { once } from 'node:events'
 import { mkdtemp, mkdir, readFile, realpath, rm, writeFile } from 'node:fs/promises'
@@ -68,16 +69,31 @@ test('packaged host opens a layout, remembers its models and restores a broadcas
     const html = await (await fetch(host.url)).text()
     const token = html.match(/name="qask-token" content="([^"]+)"/)?.[1]
     assert.ok(token)
-    return async (path, data = {}) => {
-      const reply = await (await fetch(new URL(path, host.url), {
-        method: 'POST', headers: { 'content-type': 'application/json', 'x-qask-token': token }, body: JSON.stringify(data),
-      })).json()
+    const post = (path, data = {}) => fetch(new URL(path, host.url), {
+      method: 'POST', headers: { 'content-type': 'application/json', 'x-qask-token': token }, body: JSON.stringify(data),
+    })
+    const api = async (path, data) => {
+      const reply = await (await post(path, data)).json()
       assert.equal(reply.ok, true, JSON.stringify(reply))
       return reply.value
     }
+    return { api, post }
   }
-  let api = await client()
+  const initialClient = await client()
+  let api = initialClient.api
   assert.deepEqual(await api('api/models'), [{ ...model, name: 'Fixture' }])
+  for (const endpoint of [
+    'comparison.workbench.window.add',
+    'comparison.task.adoption.cleanup.preview',
+    'comparison.task.adoption.cleanup.confirm',
+    'comparison.implement',
+  ]) {
+    const response = await initialClient.post('multipane/api/' + endpoint)
+    const reply = await response.json()
+    assert.equal(response.status, 404, endpoint)
+    assert.equal(reply.ok, false, endpoint)
+    assert.equal(reply.error?.code, 'not-found', endpoint)
+  }
   let core = (method, data) => api('multipane/api/comparison.' + method, data)
   const opened = await core('standalone.open', { cwd, layout: 'dual', nativeWorkbench: true, clientRequestId: 'test-layout' })
   const run = await until(() => core('get', { runId: opened.id }), (run) => run.phase === 'ready' && run.routes.every(({ cwd }) => cwd))
@@ -92,12 +108,26 @@ test('packaged host opens a layout, remembers its models and restores a broadcas
   await core('workbench.rename', { runId: run.id, title: '双窗格恢复验证' })
   await host.close()
   host = await startWorkbench(options)
-  api = await client()
+  api = (await client()).api
   const [group] = await core('workbenches', { cwd })
   assert.equal(group.title, '双窗格恢复验证')
   assert.deepEqual(group.members.map((item) => item.sessionId), run.routes.map((route) => route.sessionId))
   const restored = await core('get', { runId: run.id })
   assert.deepEqual(restored.routes.map((route) => route.result.id), finished.routes.map((route) => route.result.id))
+
+  const archived = await core('workbench.archive', {runId: run.id})
+  assert.ok(archived.archivedAt)
+  assert.equal((await core('workbenches', {cwd, archiveFilter: 'active'})).length, 0)
+  assert.deepEqual((await core('workbenches', {cwd, archiveFilter: 'archived'})).map(group => group.id), [run.id])
+  const managed = group.members.filter(member => member.createdByWorkbench)
+  assert.ok(managed.length > 0)
+  for (const {sessionId} of managed) assert.equal((await api('api/session/get', {sessionId})).archived, true)
+  await core('workbench.unarchive', {runId: run.id, archivedAt: archived.archivedAt})
+  for (const {sessionId} of managed) assert.equal((await api('api/session/get', {sessionId})).archived, false)
+  assert.deepEqual(await core('workbench.dissolve', {runId: run.id}), {dissolved: true})
+  for (const {sessionId} of group.members) {
+    assert.match(JSON.stringify((await api('api/session/get', {sessionId})).events), /独立回复/)
+  }
 
   const settings = await core('settings.get')
   await core('settings.save', { settings: { ...settings, defaultPresetId: '', standalonePresetId: '', taskPresetId: 'test-preset',
@@ -108,6 +138,11 @@ test('packaged host opens a layout, remembers its models and restores a broadcas
   await api('api/session/model', {sessionId: sourceSessionId, selection: model})
   const accepted = await api('api/session/send', { sessionId: sourceSessionId, text: '请外援工具测试' })
   assert.equal(accepted.accepted, true)
+  const {run: choosingLayout} = await until(() => core('notifications', {sourceSessionId}),
+    (notice) => notice.run?.phase === 'waiting_layout')
+  assert.equal(choosingLayout.routes[0].sessionId, sourceSessionId)
+  assert.ok(choosingLayout.routes.slice(1).every(route => !route.cwd))
+  await core('confirmLayout', {runId: choosingLayout.id, layout: 'dual'})
   const { run: waiting } = await until(() => core('notifications', { sourceSessionId }), (notice) => notice.run?.gitSetupRequired === true)
   assert.equal(waiting.routes[0].sessionId, sourceSessionId)
   assert.equal(waiting.routes[1].cwd, undefined, 'the candidate must not receive the request before Git confirmation')
@@ -136,7 +171,7 @@ test('packaged host opens a layout, remembers its models and restores a broadcas
   // the record must still supply it to the next native Pi SDK turn.
   await host.close()
   host = await startWorkbench(options)
-  api = await client()
+  api = (await client()).api
   await api('api/session/send', {sessionId: sourceSessionId, text: '根据刚才采纳的结果继续解释，不执行工具'})
   await until(() => api('api/session/get', {sessionId: sourceSessionId}), session => session.status === 'idle')
   assert.equal(calls.length, beforeAdoption + 1)
@@ -145,4 +180,84 @@ test('packaged host opens a layout, remembers its models and restores a broadcas
   assert.ok(nextContext.includes(JSON.stringify({requestId: records[0].data.requestId,
     cwd: records[0].data.cwd, result: records[0].data.text})),
     'the real Pi SDK request must include the persisted adopted context: ' + nextContext)
+})
+
+test('Pi lists the original project of workbench sessions and keeps ordinary linked checkout projects', async (t) => {
+  const tmp = await realpath(await mkdtemp(join(tmpdir(), 'qask-pi-projects-')))
+  let host
+  t.after(async () => {
+    await host?.close()
+    await rm(tmp, { recursive: true, force: true })
+  })
+  const cwd = join(tmp, 'project')
+  const agentDir = join(tmp, 'agent')
+  const dataDir = join(tmp, 'workbench')
+  await Promise.all([mkdir(cwd), mkdir(agentDir)])
+  const git = (...args) => execFileSync('git', ['-C', cwd, ...args], { stdio: 'pipe' })
+  git('init', '-q')
+  await writeFile(join(cwd, 'README.md'), 'project\n')
+  git('add', 'README.md')
+  git('-c', 'user.name=Qask Test', '-c', 'user.email=qask@example.invalid', 'commit', '-qm', 'fixture')
+  const [candidatePath, manualPath] = ['candidate', 'manual'].map(branch => {
+    const path = join(tmp, branch)
+    git('worktree', 'add', '-qb', branch, path)
+    return path
+  })
+  const options = { dataDir, agentDir }
+  let token
+  async function start() {
+    host = await startWorkbench(options)
+    token = (await (await fetch(host.url)).text()).match(/name="qask-token" content="([^"]+)"/)?.[1]
+    assert.ok(token)
+  }
+  async function api(path, payload = {}) {
+    const response = await fetch(new URL(path, host.url), { method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-qask-token': token }, body: JSON.stringify(payload) })
+    const reply = await response.json()
+    assert.equal(reply.ok, true, JSON.stringify(reply))
+    return reply.value
+  }
+  const core = (name, payload) => api('multipane/api/comparison.' + name, payload)
+  const projectPaths = async () => (await core('projects')).map(project => project.path).sort()
+  await start()
+  const manual = await api('api/session/create', { cwd: manualPath })
+  assert.deepEqual(await projectPaths(), [manualPath])
+  const opened = await core('standalone.open', { cwd, layout: 'dual', nativeWorkbench: true, mode: 'plan', clientRequestId: 'project-list' })
+  const run = await until(() => core('get', { runId: opened.id }), result => result.phase === 'ready')
+  assert.equal(run.routes[0].cwd, cwd)
+  assert.notEqual(run.routes[1].cwd, cwd)
+  const moved = await core('worktree.set', { runId: run.id, routeId: run.routes[0].id,
+    workspace: { mode: 'existing', path: candidatePath } })
+  assert.equal(moved.routes[0].cwd, candidatePath)
+  assert.notEqual(moved.routes[0].sessionId, run.routes[0].sessionId)
+  assert.deepEqual(await projectPaths(), [manualPath, cwd])
+
+  const sourceSessionId = moved.routes[0].sessionId
+  const nested = await core('start', { sourceSessionId, nativeWorkbench: true, mode: 'plan', question: '',
+    windowCount: 2, startFrom: 'latest-completed', clientRequestId: 'nested-project-list' })
+  const nestedRun = await until(() => core('get', { runId: nested.id }), result => result.phase === 'ready')
+  const nestedCandidate = nestedRun.routes.find(route => route.id !== 'mainline')
+  assert.ok(nestedCandidate?.cwd)
+  assert.equal(nestedRun.sourceCwd, candidatePath)
+  assert.deepEqual(await projectPaths(), [manualPath, cwd])
+
+  await host.close()
+  host = undefined
+  await start()
+  assert.deepEqual(await projectPaths(), [manualPath, cwd])
+  const prepare = sessionId => core('standalone.prepare', { contextSessionId: sessionId, layoutManaged: true, nativeWorkbench: true })
+  assert.equal((await prepare(sourceSessionId)).source.cwd, cwd, 'the candidate reopens its original project after a restart')
+  assert.equal((await prepare(nestedCandidate.sessionId)).source.cwd, cwd, 'a nested window follows the original project')
+  assert.equal((await prepare(manual.sessionId)).source.cwd, manualPath, 'a user-owned linked checkout remains its own project')
+
+  const workbenchSessions = (await api('api/sessions')).filter(session => session.id !== manual.sessionId)
+  await host.close()
+  host = undefined
+  for (const { id } of workbenchSessions) {
+    const path = join(dataDir, 'sessions', id + '.json')
+    const session = JSON.parse(await readFile(path, 'utf8'))
+    await writeFile(path, JSON.stringify({ ...session, archived: true }))
+  }
+  await start()
+  assert.deepEqual(await projectPaths(), [manualPath], 'archived workbench sessions do not keep a project in the list')
 })

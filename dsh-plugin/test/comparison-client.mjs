@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { webcrypto } from 'node:crypto'
 import { test } from 'node:test'
-import { comparisonRecipients, comparisonSections, comparisonWindowTitle, frozenVersions, matchComparisonAttachments, comparisonAttachmentManifest } from '../lib/comparison-client.js'
+import { createComparisonWorkbench, comparisonRecipients, comparisonSections, comparisonWindowTitle, frozenVersions, matchComparisonAttachments, comparisonAttachmentManifest, canForgetEntry, roundChangeCell, nextStepHint } from '../lib/comparison-client.js'
 import { LAYOUT_PRESET_LIST } from '../lib/layout.js'
 import { loadClient } from './client-smoke.mjs'
 
@@ -12,7 +12,8 @@ const latest = { id: 'latest', status: 'completed', createdAt: date, replies: ['
   roundDiff: { source: 'dsh-turn', files: ['module.ts'], patch: '+ round addition' },
   patch: '+ addition', snapshotId: 'snapshot-latest', endSeq: 15 }
 const implemented = { ...latest, id: 'implemented', snapshotId: 'snapshot-implemented', endSeq: 25 }
-const teamResult = { ...implemented, id: 'team-result', replies: ['官方实施回复'] }
+const legacyImplementation = { purpose: 'implementation', phase: 'completed', question: '内部实施指令 /routes/a',
+  result: { ...implemented, id: 'team-result', replies: ['官方实施回复'] } }
 const routeA = { id: 'a', title: '路线 A', phase: 'completed', sessionId: 'candidate-a', cwd: '/routes/a', attempt: 1,
   model: { provider: 'provider', model: 'alpha' }, instruction: '检查最小改动',
   dispatches: [{ question: 'Compare this', result: first }, { question: 'Follow up', result: latest }], result: latest }
@@ -30,6 +31,9 @@ const makeRun = (overrides = {}) => ({
 
 test('frozen results preserve original dispatches and recipient resolution respects adoption', async () => {
   assert.deepEqual(frozenVersions(routeA).map(({ result }) => result.id), ['latest', 'first'])
+  const [historicalImplementation] = frozenVersions({ ...routeA, dispatches: [...routeA.dispatches, legacyImplementation] })
+  assert.equal(historicalImplementation.question, '实施与验证')
+  assert.deepEqual(historicalImplementation.result.replies, ['官方实施回复'])
   assert.equal(comparisonWindowTitle('', 0), '窗口 1')
   assert.equal(comparisonWindowTitle('方案 A', 0), '窗口 1')
   assert.equal(comparisonWindowTitle('路线 B', 1), '窗口 2')
@@ -83,25 +87,47 @@ test('broadcast attachment retry checks bytes even when file metadata matches', 
   assert.equal(await matchComparisonAttachments(manifest, [changed]), undefined)
 })
 
-test('sidebar presets reopen independently while task actions and notifications retain the real source', async () => {
+async function exerciseComparisonClient({ mergeOnly = false, orderOnly = false, endOnly = false, decisionOnly = false, piMergeOnly = false,
+  mergeCleanupOnly = false, paneActionsOnly = false, alternativesCleanupOnly = false, mainlineContinuationOnly = false,
+  adoptionCleanupOnly = false, adoptionConflictOnly = false, adoptionRecoveryOnly = false } = {}) {
+  const advancedMergeHead = '1234567890abcdef1234567890abcdef12345678'
   const hooks = new Map()
+  const workbenchEvents = new EventTarget()
   let component, cursor, dirty, visited, effects, screen, panelComponents
+  let sessionMenu, menuSessionId, sessionMenuItem
   let focusedPane, selectedPanel = null, activeSession = 'A'
-  let command, projectMenu, projectRun, responseGate, notice, run = makeRun({ mainline, contextPartial: true, snapshotCapturedAt: date, snapshotId: 'baseline', routes: [
+  let focusedComposer
+  let cleanupHeadingFocuses = 0
+  let toolsMenu, toolsMenuTarget, toolsFactoryAvailable = false
+  let clipboardBlocked = false
+  const clipboardWrites = []
+  let command, projectMenu, paneMenu, openedPaneMenu, projectRun, responseGate, notice, run = makeRun({ mainline, contextPartial: true, snapshotCapturedAt: date, snapshotId: 'baseline', routes: [
     routeA, { ...routeB, dispatches: [{ question: 'Compare this', phase: 'failed' }] },
   ] })
   let startResponseLost = true
+  let initialPreviewFailure = false
+  let initialPreviewGate
+  let releaseInitialPreview
   let previewBlocked = true
   let sourceBoundary = 32
   let sourceActive = true
   const standaloneRoutes = [routeA, routeB].map(({ error, ...route }) => ({ ...route, phase: 'idle', result: undefined,
     sessionId: 'standalone-' + route.id, cwd: '/standalone/' + route.id, dispatches: [] }))
+  const releaseWorktree = (route, fingerprint) => ({...route, releasedWorktree: {
+    path: route.repoRoot ?? route.cwd, branch: route.branch, commit: 'abcdef012345', repositoryIdentity: 'fixture-git',
+    fingerprint, sessionIds: [route.sessionId],
+  }})
   let standaloneRun = makeRun({ entry: 'standalone', id: 'standalone-run', taskId: 'standalone-run', sourceSessionId: 'standalone-run',
-    sourceCwd: '/standalone', sourceAtSeq: -1, baseCommit: 'abcdef012345', question: '', routes: standaloneRoutes })
+    sourceCwd: '/standalone', sourceAtSeq: -1, baseCommit: 'abcdef012345', question: '', routes: standaloneRoutes, gitWarning: 'dirty' })
   const projectRuns = new Map()
   const reservedSubmissions = new Map()
   let loseBroadcastReservation = false
+  const reserveFailures = []
   const saveProjectRun = (run) => { projectRuns.set(run.id, run); return run }
+  const groupFor = (pair, hasConversation) => ({ id: pair.id, entry: pair.entry, layout: pair.layout,
+    sourceSessionId: pair.sourceSessionId, sourceCwd: pair.sourceCwd, title: pair.question || '空白工作台',
+    createdAt: pair.createdAt, updatedAt: pair.updatedAt, phase: pair.phase, archivedAt: pair.archivedAt, hasConversation,
+    members: pair.routes.map((route, index) => ({ sessionId: route.sessionId, title: '窗口 ' + (index + 1) })) })
   const modelDirectories = new Map()
   function directoryFor(sessionId) {
     if (!modelDirectories.has(sessionId)) {
@@ -118,39 +144,83 @@ test('sidebar presets reopen independently while task actions and notifications 
   let firstStandaloneOpen = true
   let unifiedHost = false
   let savedGroups
+  let forgetBlockedOnce = true
+  let archiveBlockedOnce = false
   const gitStates = new Map()
+  const expansionGit = new Map()
+  let expansionHeadBeforeApply
+  const initialPreviewFiles = new Map()
+  const emptyGitRoot = '/empty-git-workbench'
   let mergePreview
+  let conflictPreview = false
+  let integrationFailure = false
+  let alternativesPreview = []
+  let adoptionRecoveryItems = []
+  let endCleanupPreview = []
+  let endCleanupAttempts = 0
   const openedSessions = []
+  const paneBounds = new Map()
   const reviewedResources = []
   let mountedSession
   let candidateDraft = '候选已有草稿'
   let loseSettingsResponse = true
   let worktreeOccupied = true
   let worktreeOptions
+  let worktreeOptionsGate
+  let worktreeListSignal
+  let worktreeGitStatus = {}
+  let switchBranchConflict = true
+  let blockPaneWorktreeDelete = false
+  let paneWorktreePreviewGate
+  let blockTargetedWorktreeDelete = false
+  let targetedWorktreeBranchEligible = false
+  let rejectTargetedBranchDelete = false
+  let targetedWorktreePreviewGate
+  let failWorktreeCreation = true
   const oldModel = { provider: 'provider', model: 'retired' }
   const obsoletePreset = { id: 'obsolete', name: '旧预设', mode: 'plan',
     slots: [{ title: '旧版检查', model: oldModel, instruction: '' }] }
   let standaloneSettings = { automatic: 'explicit', defaultPresetId: 'preset', presets: [{ id: 'preset', name: '双路线', mode: 'plan',
     testCommand: 'npm test', slots: standaloneRoutes.map(({ title, model, instruction }) => ({ title, model, instruction })) }, obsoletePreset],
-    stopOthersOnSelect: false, startupBehavior: 'resume' }
+    stopOthersOnSelect: false, startupBehavior: 'resume', agentAutoLayout: 'triple' }
   let standaloneHistoryAvailable = false
   let purgePending = false
   let taskHandoffUnconfirmed = false
-  let taskCleanupBlocked = false
-  let taskCleanupPartial = false
-  let adoptionPreviewFailure = false
-  let adoptionDeleteStale = false
   const storage = new Map([['dsh-multipane.hub-session-id', 'A']])
   const requests = []
+  const webDeliveries = new Map()
+  const webCalls = []
   const retained = []
   const uploads = []
   let mainlineDraft = '已有草稿'
   let windowOneDraft = '窗口已有草稿'
   const intervals = new Map()
+  const gitStatusIntervals = new Map()
+  const document = Object.assign(new EventTarget(), {
+    visibilityState: 'visible', head: { appendChild() {} }, createElement: () => ({ dataset: {}, remove() {} }),
+  })
+  const timeouts = new Map()
   const disposers = []
+  const contextMenus = {
+    open(target, point) { openedPaneMenu = { target, point } },
+    register(spec) {
+      if (spec.target === 'workspace') projectMenu = spec
+      else if (spec.target === 'qask.window') paneMenu = spec
+      else if (spec.target === 'qask.tools') toolsMenu = spec
+      return () => {}
+    },
+  }
   const panelListeners = new Set()
   const sessionListeners = new Set()
   let time = Date.now()
+  function advanceTime(ms) {
+    time += ms
+    for (const [id, { callback, due }] of timeouts) {
+      if (due > time) continue
+      timeouts.delete(id)
+      callback()
+    }
+  }
   const layout = {
     panelInfo: {
       getSnapshot: () => ({ activePanelId: selectedPanel }),
@@ -201,10 +271,36 @@ test('sidebar presets reopen independently while task actions and notifications 
     if (node.type === 'article' && typeof node.props.ref === 'function') {
       node.props.ref({
         scrollIntoView() {},
-        querySelectorAll: () => [{ getAttribute: () => '停止生成', focus() { focusedPane = '停止 ' + node.props['aria-label'] } }],
-        querySelector: (selector) => selector.includes('data-multipane-native-conversation')
-          ? { focus() { focusedPane = node.props['aria-label'] } } : null,
+        focus() { focusedPane = node.props['aria-label'] },
+        getBoundingClientRect: () => paneBounds.get(node.props['data-pane-order-id']),
+        querySelector: (selector) => selector === '[data-multipane-native-conversation] [data-composer-input]'
+          ? { focus() { focusedPane = focusedComposer = node.props['aria-label'] } } : null,
       })
+    }
+    if (node.type === 'h2' && node.props.ref && node.children[0] === '清理工作树') {
+      node.props.ref.current = { focus() { cleanupHeadingFocuses++ } }
+    }
+    if (node.props['data-multipane-web-guest'] !== undefined && !node.props.ref.current) {
+      node.props.ref.current = {
+        ownerDocument: { createElement() {
+          let url
+          const listeners = new Map()
+          return {
+            style: {}, setAttribute() {}, remove() {},
+            addEventListener: (name, callback) => listeners.set(name, callback),
+            ready: () => listeners.get('dom-ready')(),
+            async loadURL(value) { url = value },
+            getURL: () => url,
+            async executeJavaScript() {
+              webCalls.push(url)
+              const result = webDeliveries.get(url)
+              if (result instanceof Error) throw result
+              return result
+            },
+          }
+        } },
+        appendChild(element) { element.ready() },
+      }
     }
     return { ...node, children: node.children.map((child, index) => evaluate(child, path + '.' + (child?.props?.key ?? index))) }
   }
@@ -216,6 +312,70 @@ test('sidebar presets reopen independently while task actions and notifications 
   }
   const byName = (name) => find(screen, (node) => node.props['aria-label'] === name)
   const byText = (label, tag = 'button') => find(screen, (node) => node.type === tag && node.children.includes(label))
+  const buttonIn = (scope, label) => find(scope, node => node.type === 'button' && node.children.includes(label))
+  const adoptionDialog = () => byName('采纳窗口')
+  const adoptedIndicator = (title) => find(byName(title), node =>
+    (node.type === 'span' || node.type === 'button') && node.children.includes('已采纳'))
+  async function confirmPaneAdoption() {
+    const confirm = buttonIn(adoptionDialog(), '确认采纳')
+    assert.ok(confirm)
+    assert.equal(confirm.props.disabled, false)
+    confirm.props.onClick()
+    await settle()
+  }
+  async function openPaneMenuAction(title, label) {
+    const pane = byName(title)
+    const trigger = find(pane, node => typeof node.props.onContextMenu === 'function')
+    if (trigger) {
+      trigger.props.onContextMenu({ clientX: 16, clientY: 32, preventDefault() {}, stopPropagation() {} })
+      const action = paneMenu.resolve(openedPaneMenu.target.value).find(item => item.label === label)
+      assert.ok(action, `${label} is available inside ${title}'s native window menu`)
+      await action.run()
+    } else {
+      const menu = find(pane, node => node.type === 'details' && node.children[0]?.props['aria-label'] === '窗口操作 · ' + title)
+      const action = buttonIn(menu, label)
+      assert.ok(action, `${label} is available inside ${title}'s fallback window menu`)
+      action.props.onClick()
+    }
+    await settle()
+  }
+  const broadcastHistory = () => find(screen, node => (node.type === 'dialog' || node.props.role === 'dialog')
+    && node.props['aria-label'] === '广播记录')
+  const broadcastPicker = () => find(screen, node => node.type === 'select' && node.props['aria-label'] === '广播记录')
+  const rawReply = (card) => find(card, node => node.type === 'details'
+    && node.children[0]?.type === 'summary' && node.children[0].children.includes('原始回复'))
+  function openInitialCommitFiles() {
+    const toggle = byText('查看或调整文件')
+    assert.equal(toggle.props['aria-expanded'], false)
+    assert.equal(byName('首个提交的文件'), undefined)
+    toggle.props.onClick()
+    render()
+    assert.equal(byText('查看或调整文件').props['aria-expanded'], true)
+    assert.ok(byName('首个提交的文件'))
+  }
+  function openLatestWindowResults() {
+    const menu = find(screen, node => node.type === 'details' && node.children.some(child =>
+      child?.props?.['aria-label'] === '更多操作'))
+    const action = buttonIn(menu, '各窗口最新结果')
+    assert.ok(action, 'per-window results are available under 更多操作')
+    action.props.onClick()
+  }
+  const launchWarning = '原目录有未提交改动，新窗口不会包含这些改动。'
+  function assertLaunchWarning(visible) {
+    const header = find(screen, (node) => node.type === 'header' &&
+      node.children.some((child) => child?.props?.className === 'dsh-comparison__launch-notice'))
+    const notice = header?.children.find((node) => node?.props?.className === 'dsh-comparison__launch-notice')
+    const status = find(notice, (node) => node.props.role === 'status')
+    assert.equal(status?.props.role, 'status')
+    assert.deepEqual(status.children.filter(Boolean), visible ? [launchWarning] : [])
+    assert.equal(status.props.tabIndex, undefined)
+    assert.equal(status.props.onClick, undefined)
+    const close = find(notice, node => node.props['aria-label'] === '关闭未提交改动提示')
+    assert.equal(close?.props.type, visible ? 'button' : undefined)
+    assert.equal(byText('新窗口从共同提交开始，不包含原目录的未提交改动。原目录及其改动会保留。', 'span'), undefined)
+    assert.equal(byText('查看原目录改动'), undefined)
+    assert.equal(byText('打开原项目目录'), undefined)
+  }
   function change(node, value) { node.props.onChange({ currentTarget: { value } }) }
   function render() {
     do {
@@ -225,11 +385,23 @@ test('sidebar presets reopen independently while task actions and notifications 
       screen = panelComponents.has(selectedPanel) ? evaluate(React.createElement(panelComponents.get(selectedPanel), {
         useSessions: (select) => select(list.getSnapshot()),
         SessionProvider: ({ children }) => children[0],
-        renderFactorySlot: () => React.createElement('textarea', { 'data-composer-input': true }),
+        renderFactorySlot: (name, props, options) => {
+          if (name !== 'contextMenu.button') return React.createElement('textarea', { 'data-composer-input': true })
+          toolsMenuTarget = props.target
+          // DSH returns a FactoryOutlet element even when the requested factory is missing.
+          return React.createElement(() => toolsFactoryAvailable
+            ? React.createElement('button', { 'aria-label': props.label, 'data-host-menu': true })
+            : options?.fallback ?? null)
+        },
       }), 'main') : null
+      sessionMenuItem = menuSessionId ? evaluate(React.createElement(sessionMenu, {
+        sessionId: menuSessionId, useMenuOpenState: () => [true, () => { menuSessionId = undefined }],
+      }), 'session-menu') : null
       for (const [key, scope] of hooks) {
         if (visited.has(key)) continue
-        for (const entry of scope) entry?.cleanup?.()
+        for (const entry of scope) {
+          if (typeof entry?.cleanup === 'function') entry.cleanup()
+        }
         hooks.delete(key)
       }
       effects.forEach((effect) => effect())
@@ -242,12 +414,35 @@ test('sidebar presets reopen independently while task actions and notifications 
     }
     render()
   }
-  const { panels } = await loadClient(React, {
-    AbortController, crypto: webcrypto, AbortSignal, setTimeout, clearTimeout,
+  const globals = {
+    AbortController, crypto: webcrypto, AbortSignal, Event, document,
+    ...(mergeCleanupOnly ? { navigator: { clipboard: { async writeText(text) {
+      if (clipboardBlocked) throw new Error('clipboard blocked')
+      clipboardWrites.push(text)
+    } } } } : {}),
+    addEventListener: workbenchEvents.addEventListener.bind(workbenchEvents),
+    removeEventListener: workbenchEvents.removeEventListener.bind(workbenchEvents),
+    dispatchEvent: workbenchEvents.dispatchEvent.bind(workbenchEvents),
+    setTimeout(callback, ms) {
+      const id = Symbol()
+      timeouts.set(id, { callback, due: time + ms })
+      return id
+    },
+    clearTimeout: (id) => timeouts.delete(id),
+    dshDesktop: { browser: {
+      acquire: async () => ({ lease: 'web-test', partition: 'persist:test' }),
+      release: async () => {},
+      onOpenRequested: () => () => {},
+    } },
     Date: class extends Date { static now() { return time } },
     localStorage: { getItem: (key) => storage.get(key), setItem: (key, value) => storage.set(key, value), removeItem: (key) => storage.delete(key) },
-    setInterval: (fn, ms) => { const id = Symbol(); if (ms === 2000) intervals.set(id, fn); return id },
-    clearInterval: (id) => intervals.delete(id),
+    setInterval: (fn, ms) => {
+      const id = Symbol()
+      if (ms === 2000) intervals.set(id, fn)
+      if (ms === 4000) gitStatusIntervals.set(id, fn)
+      return id
+    },
+    clearInterval: (id) => { intervals.delete(id); gitStatusIntervals.delete(id) },
     async fetch(path, init) {
       const method = path.split('/').at(-1)
       const payload = JSON.parse(init.body)
@@ -261,7 +456,7 @@ test('sidebar presets reopen independently while task actions and notifications 
             source: { sessionId: '', cwd, active: false },
             models: [routeA.model, routeB.model], capabilities: { plan: true, trial: true },
             settings: standaloneSettings, workspaceRequired: suggested,
-            ...(unifiedHost ? { nativeWorkbench: true } : {}),
+            ...(unifiedHost || gitStates.has(cwd) ? { nativeWorkbench: true } : {}),
             git: gitStates.get(cwd),
           }
           break
@@ -272,7 +467,7 @@ test('sidebar presets reopen independently while task actions and notifications 
             loseSettingsResponse = false
             return { status: 400, text: async () => JSON.stringify({ ok: false, error: { code: 'bad-request', message: '设置暂未保存' } }) }
           }
-          for (const { layout, index, model } of payload.layoutModelChanges) {
+          for (const { layout, index, model } of payload.layoutModelChanges ?? []) {
             const changed = (payload.settings.layoutModels ??= {})[layout] ??= []
             changed[index] = model
           }
@@ -281,22 +476,23 @@ test('sidebar presets reopen independently while task actions and notifications 
         case 'comparison.projects': value = [{ path: '/another-project', name: '另一个项目' }]; break
         case 'comparison.standalone.open': {
           assert.ok(payload.clientRequestId)
+          assert.equal(payload.chatOnly, undefined)
           const preset = LAYOUT_PRESET_LIST.find(({ id }) => id === payload.layout)
           assert.ok(preset)
           if (firstStandaloneOpen) {
             firstStandaloneOpen = false
             await openStandaloneResponse
-            // An existing run from before layout memory keeps its visual-only switches.
+            // This fixture leaves layout unset to exercise visual-only switches.
             value = standaloneRun
           } else {
             const id = payload.cwd === '/standalone' ? 'fresh-workbench' : `project-run-${projectRuns.size}`
             value = projectRun = saveProjectRun({ ...standaloneRun, id, layout: payload.layout, question: '', sourceCwd: payload.cwd, sourceAtSeq: -1,
-              ...(unifiedHost ? { nativeWorkbench: true } : {}),
-              chatOnly: payload.chatOnly,
+              ...(unifiedHost ? { nativeWorkbench: true, snapshotId: 'baseline' } : {}),
+              gitWarning: undefined,
               dismissedAt: undefined, routes: Array.from({ length: preset.count }, (_, index) => ({
                 id: String.fromCharCode(97 + index), title: `窗口 ${index + 1}`, phase: 'idle', attempt: 1, dispatches: [],
                 model: standaloneSettings.layoutModels?.[payload.layout]?.[index] ?? undefined,
-                sessionId: id + '-' + index, cwd: payload.chatOnly ? payload.cwd : payload.cwd + '/tree-' + index,
+                sessionId: id + '-' + index, cwd: payload.cwd + '/tree-' + index,
               })) })
           }
           break
@@ -314,22 +510,72 @@ test('sidebar presets reopen independently while task actions and notifications 
           if (!savedGroups) return { status: 404, text: async () => JSON.stringify({
             ok: false, error: { code: 'not-found', message: 'unknown method' },
           }) }
-          value = savedGroups.filter(group => !payload.cwd || group.sourceCwd === payload.cwd)
+          value = savedGroups.filter(group => (!payload.cwd || group.sourceCwd === payload.cwd) &&
+            (payload.archiveFilter === 'all' || Boolean(group.archivedAt) === (payload.archiveFilter === 'archived')))
           break
+        case 'comparison.workbench.archive':
+        case 'comparison.workbench.unarchive': {
+          if (archiveBlockedOnce) {
+            archiveBlockedOnce = false
+            return { status: 409, text: async () => JSON.stringify({ ok: false,
+              error: { code: 'busy', message: '工作台正在删除，请稍后重试。' },
+            }) }
+          }
+          const archivedAt = method === 'comparison.workbench.archive' ? date : undefined
+          savedGroups = savedGroups.map(group => group.id === payload.runId ? { ...group, archivedAt } : group)
+          const updated = projectRuns.get(payload.runId)
+          if (updated) saveProjectRun({ ...updated, archivedAt })
+          value = { id: payload.runId, archivedAt }
+          break
+        }
         case 'comparison.workbench.rename':
           savedGroups = savedGroups.map(group => group.id === payload.runId ? { ...group, title: payload.title } : group)
           value = savedGroups.find(group => group.id === payload.runId)
           break
+        case 'comparison.forget':
+          assert.equal(payload.runId, 'forget-historical')
+          if (forgetBlockedOnce) {
+            forgetBlockedOnce = false
+            return { status: 409, text: async () => JSON.stringify({ ok: false,
+              error: { code: 'busy', message: '会话仍在执行，请稍后重试。' },
+            }) }
+          }
+          savedGroups = savedGroups.filter(group => group.id !== payload.runId)
+          value = { forgotten: true }
+          break
+        case 'comparison.workbench.window.order': {
+          const current = projectRuns.get(payload.runId)
+          assert.deepEqual(payload.expectedWindowIds, current.windowOrder ?? current.routes.map(route => route.id))
+          value = saveProjectRun({ ...current, windowOrder: payload.windowIds })
+          break
+        }
+        case 'comparison.workbench.resize.preview': {
+          const current = projectRuns.get(payload.runId) ?? run
+          const windows = current.routes.filter(route => !route.cleanedAt && !route.detachedAt)
+          assert.deepEqual(payload.windowIds, windows.map(route => route.id))
+          value = {git: expansionGit.get(payload.runId)}
+          break
+        }
         case 'comparison.workbench.resize': {
           const current = projectRuns.get(payload.runId) ?? run
           const windows = current.routes.filter(route => !route.cleanedAt && !route.detachedAt)
           assert.deepEqual(payload.windowIds, windows.map(route => route.id))
-          const count = {dual: 2, triple: 3, quad: 4, hexa: 6}[payload.layout]
+          const count = {single: 1, dual: 2, triple: 3, quad: 4, hexa: 6}[payload.layout]
           assert.equal(payload.removeIds.length, Math.max(0, windows.length - count))
+          if (expansionHeadBeforeApply) {
+            expansionGit.set(payload.runId, {...expansionGit.get(payload.runId), latestCommit: expansionHeadBeforeApply})
+            expansionHeadBeforeApply = undefined
+          }
+          const git = expansionGit.get(payload.runId)
+          if (payload.base?.choice === 'latest' && payload.base.commit !== git?.latestCommit) {
+            return {status: 409, text: async () => JSON.stringify({ok: false,
+              error: {code: 'stale', message: '主线提交已更新。'}})}
+          }
           const added = Array.from({length: Math.max(0, count - windows.length)}, (_, offset) => {
             const index = current.routes.length + offset + 1
-            return { id: `added-${index}`, title: `窗口 ${index}`, phase: 'idle', attempt: 1, dispatches: [],
-              sessionId: `added-session-${index}`, cwd: current.sourceCwd + '/added-' + index }
+            const preparing = payload.runId === 'expand-original'
+            return { id: `added-${index}`, title: `窗口 ${index}`, phase: preparing ? 'pending' : 'idle', attempt: 1, dispatches: [],
+              sessionId: `added-session-${index}`, cwd: preparing ? undefined : current.sourceCwd + '/added-' + index }
           })
           value = { ...current, layout: payload.layout, routes: [...current.routes.map(route =>
             payload.removeIds.includes(route.id) ? { ...route, detachedAt: date } : route), ...added] }
@@ -359,18 +605,35 @@ test('sidebar presets reopen independently while task actions and notifications 
           run = { ...run, routes: run.routes.map(route => route.id === payload.routeId ? { ...route, taskMode: payload.mode } : route) }
           value = run
           break
-        case 'comparison.git.status': value = {}; break
+        case 'comparison.cancelLayout':
+          run = {...run, phase: 'cancelled', pendingLayout: undefined}
+          value = run
+          break
+        case 'comparison.confirmLayout':
+          assert.equal(payload.runId, run.id)
+          run = { ...run, phase: 'ready', layout: payload.layout, waitingLayout: undefined, pendingLayout: undefined }
+          value = run
+          break
+        case 'comparison.git.status': value = worktreeGitStatus; break
         case 'comparison.git.inspect': value = gitStates.get(payload.cwd); break
         case 'comparison.git.initial.preview': {
+          if (initialPreviewGate) await initialPreviewGate
+          if (initialPreviewFailure) return { status: 400, text: async () => JSON.stringify({
+            ok: false, error: { code: 'bad-request', message: '项目文件太多，请先在 Git 中确认首个提交。' } }) }
           const git = gitStates.get(payload.cwd)
           assert.ok(git && git.status !== 'ready')
-          value = { ...git, fingerprint: 'initial-files', files: [
+          value = { ...git, ...(git.root !== git.cwd ? {requiredDirectory: git.cwd.slice(git.root.length + 1)} : {}),
+            fingerprint: 'initial-files', files: initialPreviewFiles.get(payload.cwd) ?? [
             { path: 'app.js', selected: true }, { path: 'optional.txt', selected: true, staged: true },
           ] }
           break
         }
         case 'comparison.git.initial.commit': {
-          assert.deepEqual(payload, { cwd: '/no-git-workbench', fingerprint: 'initial-files', paths: ['app.js'] })
+          const paths = new Map([
+            [emptyGitRoot, []], ['/no-git-workbench', ['app.js']], ['/source/b', ['app.js', 'optional.txt']],
+          ])
+          assert.ok(paths.has(payload.cwd), 'only the confirmed project can receive a first commit')
+          assert.deepEqual(payload, { cwd: payload.cwd, fingerprint: 'initial-files', paths: paths.get(payload.cwd) })
           value = { head: 'abcdef012345', branch: 'main' }
           gitStates.set(payload.cwd, { ...gitStates.get(payload.cwd), ...value, status: 'ready' })
           break
@@ -387,16 +650,11 @@ test('sidebar presets reopen independently while task actions and notifications 
           break
         }
         case 'comparison.task.adoption.preview': {
+          assert.equal(payload.includeCleanup, false)
           const current = projectRuns.get(payload.runId) ?? run
           const route = current.routes.find(route => route.id === payload.routeId)
           value = { kind: current.chatOnly ? 'text' : 'code', canApply: true, fingerprint: 'task-handoff',
             reply: route.result.replies.join('\n'), targetSessionId: current.sourceSessionId, targetCwd: current.sourceCwd,
-            cleanup: { fingerprint: 'task-cleanup', items: current.routes.filter(candidate => candidate.id !== payload.routeId && candidate.id !== 'mainline').map(candidate => ({
-              routeId: candidate.id, title: candidate.title, sessionId: candidate.sessionId, path: candidate.cwd,
-              canRemove: !taskCleanupBlocked, ...(taskCleanupBlocked ? { reason: '窗口仍在执行，暂不能删除' } : {}),
-              files: 3, bytes: 512, dirty: true, deleteWorktree: !current.chatOnly && !candidate.workspace,
-              sessionRevisions: [{ sessionId: candidate.sessionId, title: candidate.title, revision: 'session-before' }],
-            })) },
             ...(current.chatOnly ? {} : { application: { files: ['file.txt'], patch: '+chosen change', canApply: true } }) }
           break
         }
@@ -405,22 +663,19 @@ test('sidebar presets reopen independently while task actions and notifications 
           assert.equal(payload.fingerprint, 'task-handoff')
           if (taskHandoffUnconfirmed) {
             taskHandoffUnconfirmed = false
-            value = { run: current, confirmed: false, sessionId: current.sourceSessionId, warning: '主线接收状态待确认' }
+            const interrupted = { ...current, taskAdoption: {kind: 'code', routeId: payload.routeId, resultId: payload.resultId} }
+            if (projectRuns.has(current.id)) saveProjectRun(interrupted)
+            else run = interrupted
+            value = { run: interrupted, confirmed: false, sessionId: current.sourceSessionId, warning: '主线接收状态待确认' }
             break
           }
-          const others = current.routes.filter(route => route.id !== payload.routeId && route.id !== 'mainline')
-          const cleanup = payload.cleanupFingerprint ? { removed: taskCleanupPartial ? [] : others.map(route => route.id),
-            kept: taskCleanupPartial ? others.map(route => ({ routeId: route.id, reason: '会话文件暂被占用' })) : [] } : undefined
-          if (payload.cleanupFingerprint) assert.equal(payload.cleanupFingerprint, 'task-cleanup')
-          taskCleanupPartial = false
+          const legacyCleanup = current.taskAdoption?.confirmedAt ? current.taskAdoption.cleanup : undefined
+          assert.equal(payload.cleanupFingerprint, legacyCleanup?.fingerprint)
+          const cleanup = legacyCleanup ? { removed: legacyCleanup.items.map(item => item.routeId), kept: [] } : undefined
           const updated = { ...current, selection: { routeId: 'mainline', sessionId: current.sourceSessionId },
             taskAdoption: { routeId: payload.routeId, resultId: payload.resultId, confirmedAt: date, fingerprint: 'task-handoff',
               kind: current.chatOnly ? 'text' : 'code', text: 'Selected reply', ...(cleanup ? { cleanup: {
-                fingerprint: 'task-cleanup', items: current.taskAdoption?.cleanup?.items ?? others.map(candidate => ({
-                  routeId: candidate.id, title: candidate.title, sessionId: candidate.sessionId, path: candidate.cwd, canRemove: true,
-                  files: 3, bytes: 512, dirty: true, deleteWorktree: !current.chatOnly && !candidate.workspace,
-                  sessionRevisions: [{ sessionId: candidate.sessionId, title: candidate.title, revision: 'session-before' }],
-                })), removed: cleanup.removed, ...(cleanup.kept.length ? {} : { completedAt: date }),
+                ...legacyCleanup, removed: cleanup.removed, completedAt: date,
               } } : {}) },
             routes: cleanup ? current.routes.filter(route => !cleanup.removed.includes(route.id)) : current.routes } 
           if (projectRuns.has(current.id)) saveProjectRun(updated)
@@ -428,33 +683,234 @@ test('sidebar presets reopen independently while task actions and notifications 
           value = { run: updated, confirmed: true, sessionId: current.sourceSessionId, cleanup }
           break
         }
-        case 'comparison.task.adoption.cleanup.preview':
-          value = { fingerprint: 'post-handoff-cleanup', items: [] }
+        case 'comparison.task.adoption.recovery.preview':
+          assert.deepEqual(payload, { runId: run.id })
+          value = { fingerprint: 'handoff-recovery', code: 'applied', context: 'saved', targetCwd: run.sourceCwd,
+            canContinue: true, canEnd: true }
+          break
+        case 'comparison.task.adoption.recovery.resolve':
+          assert.deepEqual(payload, { runId: run.id, fingerprint: 'handoff-recovery', action: 'continue' })
+          run = { ...run, taskAdoption: { ...run.taskAdoption, confirmedAt: date }, selection: { routeId: 'mainline', sessionId: run.sourceSessionId } }
+          value = { run, confirmed: true, sessionId: run.sourceSessionId }
           break
         case 'comparison.git.launch': {
-          assert.deepEqual(payload, { runId: run.id, chatOnly: true })
-          value = run = { ...run, gitSetupRequired: undefined, chatOnly: true, phase: 'ready' }
+          assert.deepEqual(payload, { runId: run.id })
+          assert.equal(gitStates.get(run.sourceCwd)?.status, 'ready')
+          value = run = { ...run, gitSetupRequired: undefined, phase: 'ready',
+            routes: run.routes.map(route => route.cwd ? route : { ...route, cwd: run.sourceCwd + '/tree-' + route.id, phase: 'idle' }) }
           break
         }
-        case 'comparison.git.merge.preview':
-          if (payload.runId === 'git-merge-task') {
-            assert.deepEqual(payload, { runId: 'git-merge-task', ...(payload.targetBranch ? { targetBranch: 'main' } : {}) })
-            value = mergePreview
+        case 'comparison.git.integration.preview':
+          if (payload.runId.startsWith('merge-shortcut') || ['git-merge-run', 'git-merge-task'].includes(payload.runId)) {
+            assert.deepEqual(payload.routeIds, ['a'])
+            const target = payload.merge ? mergePreview.targets.find(item => item.branch === payload.merge.targetBranch) : mergePreview.target
+            if (payload.merge) assert.deepEqual(payload.merge, { targetBranch: target.branch, targetCwd: target.cwd })
+            const dirty = target.cwd === mergePreview.target.cwd && mergePreview.uncommitted
+            const canApply = !dirty && !conflictPreview && (!mergePreview.included || payload.continueInTarget === true)
+            const branch = projectRuns.get(payload.runId)?.routes.find(route => route.id === 'a')?.branch ?? 'candidate-a'
+            value = { targets: mergePreview.targets, target, canApply,
+              gitFingerprint: canApply ? 'git-preview-' + target.branch : undefined,
+              fingerprint: canApply ? 'preview-' + target.branch : '', uncommitted: dirty || undefined,
+              reason: dirty ? mergePreview.reason : undefined, steps: [{ ref: 'a', label: '窗口 1', branch,
+                commit: 'source-head', status: dirty ? 'unavailable' : conflictPreview ? 'conflict' : mergePreview.included ? 'included' : 'clean',
+                commits: mergePreview.commits, files: conflictPreview ? ['shared file.ts'] : mergePreview.files ?? [] }] }
             break
           }
-          assert.deepEqual(payload, { runId: 'git-merge-run', ...(payload.targetBranch ? { targetBranch: 'release' } : {}) })
-          value = { ...mergePreview, ...(payload.targetBranch ? { target: mergePreview.targets[1], canApply: true,
-            reason: undefined, status: 'ready', fingerprint: 'merge-release' } : {}) }
-          break
-        case 'comparison.git.merge.apply':
-          if (payload.runId === 'git-merge-task') {
-            assert.deepEqual(payload, { runId: 'git-merge-task', targetBranch: 'main', fingerprint: 'merge-task-main' })
-            value = { ...mergePreview, applied: true, canApply: false, status: 'already-merged' }
+          if (conflictPreview) {
+            value = { target: { cwd: '/source/b', branch: 'main', head: 'initial-target' }, canApply: false, fingerprint: '',
+              steps: payload.routeIds.map((ref, index) => ({ ref, label: ref, branch: 'work/' + ref, commit: 'source-' + ref,
+                status: index === payload.routeIds.length - 1 ? 'conflict' : 'clean', files: ['shared file.ts'] })) }
             break
           }
-          assert.deepEqual(payload, { runId: 'git-merge-run', targetBranch: 'release', fingerprint: 'merge-release' })
-          value = { ...mergePreview, target: mergePreview.targets[1], canApply: false, status: 'already-merged', reason: undefined }
+          value = { target: { cwd: projectRuns.get(payload.runId)?.sourceCwd ?? '/source/b', branch: 'main', head: 'target' }, canApply: true,
+            ...(mergeCleanupOnly ? { pushHint: 'git push origin main' } : {}),
+            fingerprint: 'preview-' + payload.routeIds.join('-'),
+            steps: payload.routeIds.map(ref => ({ ref, status: 'clean', files: [] })) }
           break
+        case 'comparison.git.integration.apply':
+          if (payload.runId.startsWith('merge-shortcut') || ['git-merge-run', 'git-merge-task'].includes(payload.runId)) {
+            const current = projectRuns.get(payload.runId) ?? run
+            const selectedTarget = payload.merge ? mergePreview.targets.find(item => item.branch === payload.merge.targetBranch) : mergePreview.target
+            assert.equal(payload.fingerprint, 'preview-' + selectedTarget.branch)
+            if (payload.merge) assert.deepEqual(payload.merge, {targetBranch: selectedTarget.branch, targetCwd: selectedTarget.cwd})
+            assert.deepEqual(payload.routeIds, ['a'])
+            if (alternativesCleanupOnly && integrationFailure) {
+              value = { applied: false, steps: [], error: '预览后目标分支已变化。' }
+              break
+            }
+            const target = alternativesCleanupOnly || (mainlineContinuationOnly && !mergePreview.included)
+              ? { ...selectedTarget, head: advancedMergeHead } : selectedTarget
+            const route = current.routes.find(route => route.id === 'a')
+            const receipt = { id: 'integration-' + current.id, at: date, fingerprint: payload.fingerprint, target,
+              before: selectedTarget.head, after: target.head,
+              ...(payload.continueInTarget ? { continueInTarget: true,
+                decisionId: current.selection?.decisionId ?? current.selection?.selectedAt } : {}),
+              ...(current.id.endsWith('-advanced') ? { targetChanged: true } : {}),
+              targetSessionId: mergePreview.targetSessionId,
+              verification: mergePreview.testCommand ? {status: 'pending', command: mergePreview.testCommand, version: {head: target.head}} : undefined,
+              sources: [{ routeId: 'a', commit: 'source-head', label: '窗口 1', included: mergePreview.included }],
+              ...(current.entry === 'standalone' ? {continuationSource: { routeId: 'a', sessionId: route.sessionId,
+                attempt: route.attempt, cwd: route.cwd, branch: route.branch, head: 'source-head',
+                resultId: payload.continuationResultId }} : {}) }
+            if (current.entry === 'task') run = { ...current, integrations: [receipt] }
+            else saveProjectRun({ ...current, integrations: [receipt] })
+            if (current.id.endsWith('-recovered') || alternativesCleanupOnly) throw new Error('合入响应中断')
+            value = { applied: true, target, receipt, steps: [{ ref: 'a', status: mergePreview.included ? 'included' : 'merged' }] }
+            break
+          }
+          if (payload.runId.startsWith('merge-cleanup-')) {
+            const current = projectRuns.get(payload.runId)
+            assert.equal(payload.fingerprint, 'preview-' + payload.routeIds.join('-'))
+            assert.equal(payload.continuationResultId, undefined)
+            if (integrationFailure) {
+              value = { applied: false, steps: [], error: '预览后目标分支已变化。' }
+              break
+            }
+            const target = { ...current.mergeTarget, head: 'merged' }
+            const receipt = { id: 'integration-' + current.id, fingerprint: payload.fingerprint, at: date, target,
+              sources: payload.routeIds.map(routeId => ({ routeId, label: current.routes.find(route => route.id === routeId).title,
+                commit: 'source-' + routeId })) }
+            saveProjectRun({ ...current, integrations: [receipt] })
+            value = { applied: true, target, receipt, steps: payload.routeIds.map(ref => ({ ref, status: 'merged' })) }
+            break
+          }
+          assert.equal(payload.fingerprint, 'preview-' + payload.routeIds.join('-'))
+          value = { applied: true, steps: payload.routeIds.map(ref => ({ ref, status: 'merged' })),
+            target: { cwd: '/source/b', branch: 'main', head: 'merged' } }
+          run = { ...run, integrations: [...run.integrations ?? [], { id: payload.fingerprint,
+            target: value.target, sources: payload.routeIds.map(routeId => ({ routeId, label: routeId, commit: 'abc12345' })) }] }
+          break
+        case 'comparison.git.integration.cleanup': {
+          const current = projectRuns.get(payload.runId)
+          const receipt = current?.integrations?.[0]
+          assert.deepEqual(payload, { runId: current.id, integrationId: receipt.id })
+          if (payload.runId === 'merge-shortcut-decision') {
+            assert.deepEqual(receipt.sources.map(source => source.routeId), ['a'])
+            assert.ok(receipt.continuation?.completedAt, 'continuation takes the original worktree context before cleanup')
+            value = { removed: ['a'], kept: [] }
+            break
+          }
+          assert.equal(payload.runId, 'merge-cleanup-remove')
+          assert.deepEqual(receipt.sources.map(source => source.routeId), ['a', 'b'])
+          if (requests.filter(request => request.method === method && request.payload.runId === current.id).length === 1) {
+            return { status: 409, text: async () => JSON.stringify({ ok: false,
+              error: { code: 'busy', message: '宿主暂时无法删除工作树。' } }) }
+          }
+          saveProjectRun({ ...current, routes: current.routes.map(route => route.id === 'a'
+            ? releaseWorktree(route, 'merged-worktree') : route) })
+          value = { removed: ['a'], kept: [{ routeId: 'b', reason: '工作树有未提交文件。' }] }
+          break
+        }
+        case 'comparison.adoption.cleanup.preview': {
+          const current = projectRuns.get(payload.runId) ?? (payload.runId === standaloneRun.id ? standaloneRun : run)
+          assert.equal(current.id, payload.runId)
+          assert.ok(current.routes.some(route => route.id === payload.routeId))
+          value = { items: payload.decisionId ? adoptionRecoveryItems.filter(item => payload.routeIds?.includes(item.routeId))
+            : alternativesPreview.filter(item => item.routeId !== payload.routeId) }
+          break
+        }
+        case 'comparison.adoption.cleanup.apply': {
+          const current = projectRuns.get(payload.runId)
+          assert.equal(payload.runId, current.id)
+          assert.equal(payload.routeId, current.selection.routeId)
+          assert.equal(payload.decisionId, current.selection.decisionId)
+          const items = payload.items.map(choice => {
+            const item = (payload.recheck ? adoptionRecoveryItems : alternativesPreview).find(item => item.routeId === choice.routeId)
+            assert.ok(item && item.routeId !== current.selection.routeId)
+            assert.equal(choice.fingerprint, item.fingerprint)
+            if (choice.branchFingerprint) assert.equal(choice.branchFingerprint, item.branchFingerprint)
+            return { item, choice }
+          })
+          if (mainlineContinuationOnly) {
+            const receipt = current.integrations?.[0]
+            assert.ok(receipt?.continuation?.completedAt, 'requested merge and continuation finish before cleanup')
+            assert.equal(receipt.continuation.sessionId, current.selection.sessionId)
+          } else assert.equal(current.integrations, undefined, 'cleanup is independent of merge')
+          const results = items.map(({ item, choice }) => ({ routeId: item.routeId, path: item.path, branch: item.branch,
+            directoryRemoved: true, ...(choice.branchFingerprint && (adoptionRecoveryOnly && !payload.recheck
+              ? { branchDeleted: false, reason: '本地分支已变化，已保留。' } : { branchDeleted: true })) }))
+          saveProjectRun({ ...current, routes: current.routes.map(route => {
+            const outcome = results.find(result => result.routeId === route.id)
+            return !outcome ? route : outcome.branchDeleted ? { ...route, cleanedAt: date, purgedAt: date, purgedBranchRemoved: true }
+              : releaseWorktree(route, 'released-' + route.id)
+          }) })
+          value = { results }
+          break
+        }
+        case 'comparison.git.integration.alternatives.preview':
+          if (alternativesCleanupOnly) {
+            assert.deepEqual(payload, { runId: 'merge-shortcut-alternatives', routeId: 'a', targetHead: mergePreview.target.head })
+          }
+          value = { items: alternativesPreview }
+          break
+        case 'comparison.git.integration.alternatives.cleanup': {
+          const current = projectRuns.get(payload.runId)
+          const receipt = current?.integrations?.[0]
+          assert.equal(receipt?.target.head, advancedMergeHead, 'cleanup follows the completed merge')
+          if (receipt.continueInTarget) {
+            assert.equal(receipt.continuation?.sessionId, current.selection.sessionId, 'cleanup follows successful continuation')
+            assert.equal(receipt.decisionId, current.selection.decisionId)
+          }
+          const [item] = alternativesPreview
+          assert.deepEqual(payload, { runId: current.id, integrationId: receipt.id,
+            items: [{ routeId: item.routeId, fingerprint: item.fingerprint, branchFingerprint: item.branchFingerprint }] })
+          if (requests.filter(request => request.method === method && request.payload.runId === current.id).length === 1) {
+            return { status: 409, text: async () => JSON.stringify({ ok: false,
+              error: { code: 'busy', message: '正在处理同一工作区。' } }) }
+          }
+          saveProjectRun({ ...current, routes: current.routes.map(route => route.id === item.routeId
+            ? { ...route, cleanedAt: date, purgedAt: date, purgedBranchRemoved: true } : route) })
+          value = { results: [{ routeId: item.routeId, path: item.path, branch: item.branch, directoryRemoved: true, branchDeleted: true }] }
+          break
+        }
+        case 'comparison.git.integration.continue': {
+          const current = projectRuns.get(payload.runId)
+          const receipt = current.integrations[0]
+          const advanced = current.id.endsWith('-advanced')
+          assert.deepEqual(payload, { runId: current.id, integrationId: receipt.id,
+            ...(advanced ? { confirmedHead: advancedMergeHead } : {}) })
+          const attempts = requests.filter(item => item.method === method && item.payload.runId === current.id).length
+          if ((current.id.endsWith('-retry') || alternativesCleanupOnly) && attempts === 1) {
+            return { status: 409, text: async () => JSON.stringify({ ok: false,
+              error: { code: 'busy', message: '原窗口任务仍在运行。' } }) }
+          }
+          const sessionId = 'continued-' + current.id
+          const decisionId = receipt.decisionId ?? 'continue-decision'
+          value = { routeId: 'a', sessionId, run: saveProjectRun({ ...current,
+            integrations: [{ ...receipt, ...(advanced ? {} : { targetSessionId: sessionId }),
+              continuation: { sourceSessionId: receipt.continuationSource.sessionId, attempt: 2, atSeq: 15, completedAt: date,
+                decisionId, sessionId } }],
+            selection: { ...current.selection, decisionId, routeId: 'a', sessionId }, routes: current.routes.map(route => route.id === 'a'
+              ? { ...route, sessionId, phase: 'idle', cwd: receipt.target.cwd, repoRoot: receipt.target.cwd, branch: receipt.target.branch,
+                priorAttempts: [...route.priorAttempts ?? [], {sessionId: route.sessionId, dispatches: route.dispatches, result: route.result}],
+                dispatches: [], result: undefined } : route) }) }
+          if (mainlineContinuationOnly && receipt.sources[0].included && attempts === 1) throw new Error('接续响应中断')
+          break
+        }
+        case 'comparison.git.continuation.preview': {
+          const current = projectRuns.get(payload.runId)
+          const receipt = current.merges?.[0] ?? current.integrations[0]
+          assert.deepEqual(payload, { runId: current.id, receiptId: receipt.id })
+          value = { ...receipt.target, head: advancedMergeHead }
+          break
+        }
+        case 'comparison.git.merge.continue': {
+          const current = projectRuns.get(payload.runId)
+          const merge = current.merges[0]
+          const advanced = current.id.endsWith('-advanced')
+          assert.deepEqual(payload, { runId: current.id, mergeId: merge.id, ...(advanced ? { confirmedHead: advancedMergeHead } : {}) })
+          if (current.id.endsWith('retry') && requests.filter(item => item.method === method && item.payload.runId === current.id).length === 1) {
+            return { status: 409, text: async () => JSON.stringify({ ok: false,
+              error: { code: 'busy', message: '目标工作树暂时忙。' } }) }
+          }
+          const sessionId = 'continued-' + current.id
+          value = { routeId: merge.routeId, sessionId, run: saveProjectRun({ ...current,
+            merges: [{ ...merge, ...(advanced ? {} : { targetSessionId: sessionId }),
+              continuation: { sourceSessionId: routeA.sessionId, attempt: 2, atSeq: 15, completedAt: date, sessionId } }],
+            selection: { ...current.selection, sessionId }, routes: current.routes.map(route => route.id === merge.routeId
+              ? { ...route, sessionId, phase: 'idle', cwd: merge.target.cwd, repoRoot: merge.target.cwd, branch: merge.target.branch } : route) }) }
+          break
+        }
         case 'comparison.task.model.get':
           value = { managed: true, model: (run.routes.find(route => route.sessionId === payload.sessionId) ?? routeA).model }
           break
@@ -470,12 +926,45 @@ test('sidebar presets reopen independently while task actions and notifications 
           break
         }
         case 'comparison.worktree.list':
-          value = worktreeOptions ?? { git: true, worktrees: [
+          worktreeListSignal = init.signal
+          value = worktreeOptions ?? { git: true, projectWorktree: '/standalone', worktrees: [
             { path: '/standalone', branch: 'main' },
-            { path: '/existing-feature', branch: 'feature/review' },
+            { path: '/existing-feature', branch: 'feature/review', inUse: '窗口 1' },
+            { path: '/standalone/b', branch: 'assist/window-b' },
           ] }
+          if (worktreeOptionsGate) await worktreeOptionsGate
+          break
+        case 'comparison.worktree.resume': {
+          assert.deepEqual(payload, {runId: 'detach-cleanup-ui', routeId: 'b'})
+          const current = projectRuns.get(payload.runId)
+          const route = current.routes.find(candidate => candidate.id === payload.routeId)
+          assert.ok(route?.releasedWorktree)
+          value = saveProjectRun({...current, routes: current.routes.map(candidate => candidate === route
+            ? {...candidate, releasedWorktree: undefined} : candidate)})
+          break
+        }
+        case 'comparison.worktree.create':
+          assert.deepEqual(payload, {runId: 'saved-pair', workspace: {mode: 'create'}})
+          if (failWorktreeCreation) {
+            failWorktreeCreation = false
+            return {status: 409, text: async () => JSON.stringify({ok: false, error: {message: '分支名已存在。'}})}
+          }
+          value = {path: '/trees/new-tree', branch: 'feature/new-tree'}
           break
         case 'comparison.worktree.set': {
+          if (payload.runId === 'saved-pair') {
+            const create = payload.workspace.mode === 'create'
+            const named = create && payload.workspace.branch
+            assert.deepEqual(payload, {runId: 'saved-pair', routeId: 'c',
+              workspace: {mode: create ? 'create' : 'current', ...(named && {branch: 'feature/named-third'})}})
+            const pair = projectRuns.get(payload.runId)
+            const path = named ? '/trees/named-third' : '/trees/new-third'
+            const destination = create ? {cwd: path, repoRoot: path, branch: named || 'assist/new-third'}
+              : {cwd: pair.sourceCwd, repoRoot: '/standalone'}
+            value = saveProjectRun({...pair, routes: pair.routes.map(route => route.id === 'c'
+              ? {...route, ...destination, workspace: payload.workspace} : route)})
+            break
+          }
           assert.deepEqual(payload, { runId: standaloneRun.id, routeId: 'b',
             workspace: { mode: 'existing', path: '/existing-feature' } })
           if (worktreeOccupied) {
@@ -485,20 +974,123 @@ test('sidebar presets reopen independently while task actions and notifications 
           }
           value = standaloneRun = { ...standaloneRun, routes: standaloneRun.routes.map((route) =>
             route.id === 'b' ? { ...route, sessionId: 'standalone-b-worktree-2', cwd: '/existing-feature',
-              branch: 'feature/review', workspace: payload.workspace } : route) }
+              repoRoot: '/existing-feature', branch: 'feature/review', workspace: payload.workspace } : route) }
+          break
+        }
+        case 'comparison.worktree.branch': {
+          assert.deepEqual(payload, { runId: standaloneRun.id, routeId: 'b', branch: 'release' })
+          if (switchBranchConflict) {
+            switchBranchConflict = false
+            return { status: 409, text: async () => JSON.stringify({ ok: false,
+              error: { code: 'worktree-dirty', message: '当前工作树有未提交改动。' } }) }
+          }
+          value = standaloneRun = { ...standaloneRun, routes: standaloneRun.routes.map((route) =>
+            route.id === 'b' ? { ...route, branch: payload.branch } : route) }
           break
         }
         case 'comparison.dismiss':
           assert.equal(payload.runId, projectRun.id)
           value = projectRun = saveProjectRun({ ...projectRun, dismissedAt: date })
           break
-        case 'comparison.cleanup.preview': {
+        case 'comparison.dismiss.preview':
+          assert.equal(payload.runId, projectRun.id)
+          value = { items: endCleanupPreview }
+          break
+        case 'comparison.dismiss.cleanup': {
+          assert.equal(payload.runId, projectRun.id)
+          assert.ok(projectRun.dismissedAt, 'the comparison is ended before applying cleanup')
+          endCleanupAttempts++
+          const results = payload.items.map(choice => {
+            const item = endCleanupPreview.find(item => item.routeId === choice.routeId)
+            assert.equal(choice.fingerprint, item.fingerprint)
+            if (choice.branchFingerprint) assert.equal(choice.branchFingerprint, item.branchFingerprint)
+            const outcome = { routeId: item.routeId, path: item.path, branch: item.branch }
+            if (item.routeId === 'c' && endCleanupAttempts === 1) {
+              return { ...outcome, directoryRemoved: false, reason: '分支已变化，工作树已保留。' }
+            }
+            return { ...outcome, directoryRemoved: true, ...(choice.branchFingerprint ? { branchDeleted: true } : {}) }
+          })
+          const removed = new Map(results.filter(result => result.directoryRemoved).map(result => [result.routeId, result]))
+          projectRun = saveProjectRun({ ...projectRun, routes: projectRun.routes.map(route => {
+            const outcome = removed.get(route.id)
+            if (!outcome) return route
+            return outcome.branchDeleted ? { ...route, cleanedAt: date, purgedAt: date, purgedBranchRemoved: true }
+              : releaseWorktree(route, 'released-' + route.id)
+          }) })
+          endCleanupPreview = endCleanupPreview.filter(item => !removed.has(item.routeId)).map(item => item.routeId === 'c'
+            ? { ...item, fingerprint: 'fresh-worktree-c', branchFingerprint: 'fresh-branch-c' } : item)
+          value = { results }
+          break
+        }
+        case 'comparison.cleanup.project.delete.preview':
+        case 'comparison.cleanup.project.delete': {
+          let current = projectRuns.get('detach-cleanup-ui')
+          assert.equal(payload.cwd, current.sourceCwd)
+          const route = current.routes.find(route => route.id === 'b')
+          if (payload.id) {
+            assert.equal(payload.id, 'project-b')
+            if (targetedWorktreePreviewGate) await targetedWorktreePreviewGate
+          }
+          if (method.endsWith('.delete')) {
+            assert.deepEqual(payload.items, [{id: 'project-b', fingerprint: 'project-fingerprint-b',
+              ...(payload.items[0]?.deleteBranch === true ? {deleteBranch: true, branchFingerprint: 'branch-fingerprint-b'} : {})}])
+            if (payload.items[0].deleteBranch) {
+              assert.equal(targetedWorktreeBranchEligible, true)
+              if (rejectTargetedBranchDelete) {
+                rejectTargetedBranchDelete = false
+                return {status: 409, text: async () => JSON.stringify({ok: false,
+                  error: {code: 'stale-preview', message: '本地分支状态已变化。'}})}
+              }
+            }
+            assert.ok(route.detachedAt)
+            current = saveProjectRun({...current, routes: current.routes.map(candidate => candidate.id === 'b'
+              ? releaseWorktree(candidate, 'project-fingerprint-b') : candidate)})
+            if (worktreeOptions) worktreeOptions = { ...worktreeOptions, worktrees: worktreeOptions.worktrees.filter(tree => tree.path !== route.cwd),
+              branches: payload.items[0].deleteBranch ? worktreeOptions.branches?.filter(branch => branch !== route.branch) : worktreeOptions.branches }
+          }
+          value = {items: current.routes.filter(candidate => candidate.id === 'b' && candidate.detachedAt && !candidate.releasedWorktree).map(candidate => ({
+            id: 'project-b', routeId: candidate.id, title: candidate.title, sessionId: candidate.sessionId, path: candidate.cwd,
+            branch: candidate.branch, bytes: 128, files: 1, dirty: blockTargetedWorktreeDelete, canRemove: !blockTargetedWorktreeDelete,
+            fingerprint: blockTargetedWorktreeDelete ? undefined : 'project-fingerprint-b', state: payload.id ? 'git' : 'detached',
+            ...(payload.id && targetedWorktreeBranchEligible && !blockTargetedWorktreeDelete
+              ? {canDeleteBranch: true, branchFingerprint: 'branch-fingerprint-b'} : {}),
+            reason: blockTargetedWorktreeDelete ? '工作树有未提交改动，会保留。' : undefined,
+          })), notice: method.endsWith('.delete') ? `已永久删除 1 棵工作树。${payload.items[0].deleteBranch
+            ? `已删除本地分支 ${route.branch}。` : `已保留分支 ${route.branch}。`}` : undefined,
+            deletedBranch: method.endsWith('.delete') && payload.items[0].deleteBranch ? route.branch : undefined}
+          break
+        }
+        case 'comparison.cleanup.delete.preview': {
+          if (payload.routeIds) {
+            const current = projectRuns.get(payload.runId) ?? run
+            if (current.id === 'detach-cleanup-ui' && paneWorktreePreviewGate) await paneWorktreePreviewGate
+            value = {fingerprint: 'detached-worktrees', items: current.routes.filter(route => payload.routeIds.includes(route.id)).map(route => {
+              const eligible = current.id === 'detach-cleanup-ui' && route.id === 'b'
+              const dirty = eligible && blockPaneWorktreeDelete
+              return {routeId: route.id, title: route.title, sessionId: route.sessionId, path: route.cwd, bytes: 128, files: 1,
+                dirty, canRemove: eligible && !dirty && !route.cleanedAt && !route.releasedWorktree, purgedAt: route.purgedAt, branch: route.branch,
+                fingerprint: eligible && !dirty ? 'fixture-worktree-b' : undefined,
+                reason: dirty ? '工作树有未提交改动或本地文件，会保留。' : eligible ? undefined : '工作树保留。'}
+            })}
+            break
+          }
+          if (payload.runId === 'unified-task' && run.retainedWorktrees?.length) {
+            const old = run.retainedWorktrees[0]
+            value = {fingerprint: 'all-old-preview',
+              items: [{worktreeId: old.id, routeId: old.routeId, title: old.title, sessionId: old.sessionId, path: old.path,
+                bytes: 256, files: 1, dirty: false, canRemove: !old.quarantinePath, canRestore: Boolean(old.quarantinePath),
+                canPurge: Boolean(old.quarantinePath), purgePending: old.purgePending,
+                branch: 'legacy/keep-me', canDeleteBranch: true, branchFingerprint: 'legacy-branch',
+                quarantinePath: old.quarantinePath, fingerprint: 'old-files'}]}
+            break
+          }
           if (payload.runId === 'saved-pair') {
             const pair = projectRuns.get(payload.runId)
             assert.equal(pair.appliedResult?.routeId, 'b')
             value = { fingerprint: 'pair-cleanup-fingerprint', items: pair.routes.map(route => ({
               routeId: route.id, sessionId: route.sessionId, path: route.cwd,
               bytes: route.id === 'c' ? 1024 : 0, files: route.id === 'c' ? 1 : 0, dirty: false, canRemove: route.id === 'c',
+              fingerprint: route.id === 'c' ? 'pair-preview-c' : undefined,
             })) }
             break
           }
@@ -507,7 +1099,7 @@ test('sidebar presets reopen independently while task actions and notifications 
             assert.equal(run.taskAdoption?.routeId, 'a')
             value = { fingerprint: 'native-cleanup-fingerprint', items: [
               { routeId: other.id, sessionId: other.sessionId, path: other.cwd, bytes: 1024, files: 1,
-                dirty: false, canRemove: !other.cleanedAt, reason: other.cleanedAt ? '已回收' : undefined },
+                dirty: false, canRemove: !other.cleanedAt && !other.releasedWorktree, fingerprint: 'native-cleanup-b', purgedAt: other.purgedAt },
             ] }
             break
           }
@@ -515,7 +1107,7 @@ test('sidebar presets reopen independently while task actions and notifications 
           const [a, b] = standaloneRun.routes
           value = { fingerprint: 'cleanup-fingerprint', items: [
             { routeId: a.id, sessionId: a.sessionId, path: a.cwd, bytes: 4096, files: 2, dirty: true,
-              canRemove: !a.cleanedAt, reason: purgePending ? '永久删除尚未完成，只能继续删除；可从保存的结果另开。'
+              canRemove: false, reason: purgePending ? '永久删除尚未完成，可以继续删除。'
                 : a.cleanedAt ? '已回收' : undefined,
               quarantinePath: a.quarantinePath, purgedAt: a.purgedAt, purgePending,
               fingerprint: a.cleanedAt ? purgePending ? 'remaining-fingerprint' : 'recycled-fingerprint' : undefined,
@@ -525,20 +1117,28 @@ test('sidebar presets reopen independently while task actions and notifications 
           ] }
           break
         }
-        case 'comparison.cleanup.apply':
-          if (payload.runId === 'unified-task') {
-            assert.equal(payload.fingerprint, 'native-cleanup-fingerprint')
-            value = run = { ...run, routes: run.routes.map((route) => route.id === 'b'
-              ? { ...route, cleanedAt: date, quarantinePath: '/recycle/native-b' } : route) }
+        case 'comparison.cleanup.delete':
+          if (payload.runId === 'detach-cleanup-ui') {
+            assert.deepEqual(payload, {runId: 'detach-cleanup-ui', routeIds: ['b'], items: [{routeId: 'b', fingerprint: 'fixture-worktree-b'}]})
+            const current = projectRuns.get(payload.runId)
+            assert.ok(current.routes.find(route => route.id === 'b').detachedAt)
+            value = saveProjectRun({...current, routes: current.routes.map(route => route.id === 'b'
+              ? releaseWorktree(route, 'fixture-worktree-b') : route)})
             break
           }
-          assert.deepEqual(payload, { runId: standaloneRun.id, fingerprint: 'cleanup-fingerprint' })
-          value = standaloneRun = { ...standaloneRun, routes: [
-            { ...standaloneRun.routes[0], cleanedAt: date, quarantinePath: '/recycle/a' }, standaloneRun.routes[1],
-          ] }
+          assert.deepEqual(payload, {runId: 'unified-task', items: [{routeId: 'b', fingerprint: 'native-cleanup-b'}]})
+          value = run = { ...run, routes: run.routes.map((route) => route.id === 'b'
+            ? releaseWorktree(route, 'native-cleanup-b') : route) }
           break
         case 'comparison.cleanup.restore':
         case 'comparison.cleanup.purge': {
+          if (payload.runId === 'unified-task' && run.retainedWorktrees?.length) {
+            assert.equal(method, 'comparison.cleanup.purge')
+            assert.equal(run.retainedWorktrees[0].purgePending, true)
+            assert.deepEqual(payload, {runId: run.id, routeId: 'removed-window', worktreeId: 'old-only', fingerprint: 'old-files'})
+            value = run = {...run, retainedWorktrees: [{...run.retainedWorktrees[0], quarantinePath: undefined, purgedAt: date}]}
+            break
+          }
           assert.deepEqual(payload, { runId: standaloneRun.id, routeId: 'a',
             fingerprint: purgePending ? 'remaining-fingerprint' : 'recycled-fingerprint' })
           if (method.endsWith('purge') && !purgePending) {
@@ -559,46 +1159,47 @@ test('sidebar presets reopen independently while task actions and notifications 
             text: async () => JSON.stringify({ ok: false, error: { code: 'bad-state', message: '此追问有附件，请重新上传后发送。' } }) }
           value = run = { ...run, routes: [routeA, { ...routeB, phase: 'running' }] }
           break
-        case 'comparison.selection.cleanup.preview': {
-          const current = projectRuns.get(payload.runId) ?? run
-          if (adoptionPreviewFailure) {
-            adoptionPreviewFailure = false
-            return { status: 503, text: async () => JSON.stringify({ ok: false, error: { code: 'unavailable', message: '暂时无法检查其他工作树' } }) }
-          }
-          assert.equal(current.nativeWorkbench, true)
-          assert.equal(payload.routeId, 'a')
-          const items = current.routes.filter(route => route.id !== payload.routeId).map(route => ({
-            routeId: route.id, sessionId: route.sessionId, path: route.cwd, files: 1, bytes: 1024, dirty: false,
-            canRemove: route.id !== 'mainline' && route.id !== 'c' && !route.cleanedAt && payload.runId !== 'adoption-protected',
-            reason: route.id === 'mainline' ? '主线目录由用户保留。' : undefined,
-          }))
-          value = { fingerprint: `selection-cleanup-${payload.runId}`, items }
-          break
-        }
         case 'comparison.select':
-          if (['adoption-chat', 'adoption-read-only', 'adoption-protected'].includes(payload.runId)) {
-            assert.deepEqual(payload, { runId: payload.runId, routeId: 'a', resultId: 'latest' })
+          if (payload.runId.startsWith('merge-shortcut')) {
+            const current = projectRuns.get(payload.runId)
+            const selected = current.routes.find(route => route.id === payload.routeId)
+            assert.ok(selected)
+            const resultId = selected.result?.id ?? selected.restoredResult?.id
+            assert.deepEqual(payload, { runId: current.id, routeId: selected.id, ...(resultId && { resultId }),
+              ...(payload.continueCurrent && { continueCurrent: true }),
+              ...(Object.hasOwn(payload, 'expectedDecisionId') && {
+                expectedDecisionId: current.selection?.decisionId ?? current.selection?.selectedAt ?? null,
+              }) })
+            if (payload.runId.includes('-stale-') && !payload.continueCurrent) {
+              return { status: 409, text: async () => JSON.stringify({ ok: false,
+                error: { code: 'comparison-stale-result', message: '此窗口已有新进度。' } }) }
+            }
+            const selection = { routeId: selected.id, sessionId: selected.sessionId, resultId,
+              selectedAt: new Date(Math.max(Date.parse('2026-11-10T12:03:00Z'), Date.parse(selected.result?.createdAt ?? date) + 1000)).toISOString(),
+              decisionId: current.selection ? `decision-${current.id}-${selected.id}-${resultId}` : 'decision-' + current.id,
+              replyBoundaries: current.routes.map(route => ({ sessionId: route.sessionId, seq: route.result?.endSeq ?? -1 })) }
+            value = { run: saveProjectRun({ ...current, selection,
+              ...(current.selection && { selectionHistory: [...current.selectionHistory ?? [], current.selection] }) }), sessionId: selection.sessionId }
+            break
+          }
+          if (['adoption-chat', 'adoption-read-only', 'adoption-protected', 'adoption-with-worktree'].includes(payload.runId)) {
+            assert.deepEqual(payload, { runId: payload.runId, routeId: 'a',
+              resultId: 'latest', ...(payload.continueCurrent && { continueCurrent: true }),
+              ...(Object.hasOwn(payload, 'expectedDecisionId') && { expectedDecisionId: null }) })
             const current = projectRuns.get(payload.runId)
             const selection = { routeId: 'a', sessionId: current.routes.find(route => route.id === 'a').sessionId, resultId: 'latest',
               selectedAt: date, decisionId: 'decision-' + current.id }
             value = { run: saveProjectRun({ ...current, selection }), sessionId: selection.sessionId }
             break
           }
-          if (payload.runId.startsWith('adoption-delete')) {
-            assert.deepEqual(payload, { runId: payload.runId, routeId: 'a', resultId: 'latest',
-              ...(payload.cleanupFingerprint ? { cleanupFingerprint: `selection-cleanup-${payload.runId}` } : {}) })
-            if (adoptionDeleteStale && payload.cleanupFingerprint) {
-              adoptionDeleteStale = false
-              return { status: 409, text: async () => JSON.stringify({ ok: false,
-                error: { code: 'stale-preview', message: '其他工作树已变化，请重新核对删除范围。' } }) }
-            }
-            const current = projectRuns.get(payload.runId)
-            const selected = current.routes[0]
-            const deleting = Boolean(payload.cleanupFingerprint)
-            const partial = payload.runId.endsWith('partial')
-            value = { run: saveProjectRun({ ...current, selection: { routeId: selected.id, sessionId: selected.sessionId, resultId: payload.resultId },
-              routes: current.routes.map(route => deleting && route.id === 'b' ? { ...route, cleanedAt: date, purgedAt: date } : route) }),
-              sessionId: selected.sessionId, ...(deleting ? { cleanup: { removed: ['b'], kept: partial ? [{ routeId: 'c', reason: '该窗口仍在执行' }] : [] } } : {}) }
+          if (payload.runId === standaloneRun.id && payload.routeId !== 'mainline') {
+            const route = standaloneRun.routes.find(item => item.id === payload.routeId)
+            assert.ok(route)
+            assert.equal(payload.resultId, route.result?.id ?? route.restoredResult?.id)
+            const selection = { routeId: route.id, resultId: payload.resultId, sessionId: route.sessionId,
+              selectedAt: date, decisionId: 'decision-' + standaloneRun.id }
+            standaloneRun = { ...standaloneRun, selection }
+            value = { run: standaloneRun, sessionId: route.sessionId }
             break
           }
           if (payload.routeId === 'mainline') {
@@ -612,12 +1213,6 @@ test('sidebar presets reopen independently while task actions and notifications 
           run = { ...run, selection: { routeId: 'a', resultId: payload.resultId, sessionId: 'candidate-a' } }
           value = { run, sessionId: routeA.sessionId }
           break
-        case 'comparison.implement':
-          run = { ...run, routes: [{ ...run.routes[0],
-            dispatches: [...run.routes[0].dispatches,
-              { purpose: 'implementation', phase: 'completed', question: '内部实施指令 /routes/a', result: teamResult }] }, run.routes[1]] }
-          value = { run, text: 'Implement within the adopted route' }
-          break
         case 'comparison.followup.check': {
           const routes = projectRuns.get(payload.runId)?.routes ?? []
           const missing = routes.find((route) => payload.routeIds.includes(route.id) && !route.model)
@@ -627,6 +1222,10 @@ test('sidebar presets reopen independently while task actions and notifications 
           break
         }
         case 'comparison.followup.reserve': {
+          const rejection = reserveFailures.shift()
+          if (rejection === 'network') throw new Error('广播登记回执断线')
+          if (rejection) return { status: 400, text: async () => JSON.stringify({ ok: false,
+            error: { code: rejection, message: '套件模拟的登记拒绝' } }) }
           const current = projectRuns.get(payload.runId) ?? (payload.runId === standaloneRun.id ? standaloneRun : run)
           const existing = reservedSubmissions.get(payload.clientRequestId)
           if (existing) assert.deepEqual(existing, payload)
@@ -641,6 +1240,11 @@ test('sidebar presets reopen independently while task actions and notifications 
           break
         }
         case 'comparison.followup':
+          if (payload.runId === 'independent-or-all') {
+            value = run = { ...run, routes: run.routes.map(route => payload.routeIds.includes(route.id)
+              ? { ...route, dispatches: [...route.dispatches, {broadcastId: payload.clientRequestId, phase: 'sent'}] } : route) }
+            break
+          }
           if (projectRuns.has(payload.runId)) {
             value = projectRun = saveProjectRun({ ...projectRuns.get(payload.runId), question: payload.text })
             break
@@ -653,7 +1257,8 @@ test('sidebar presets reopen independently while task actions and notifications 
             break
           }
           value = run = { ...run, routes: [
-            { ...routeA, result: implemented, dispatches: [...routeA.dispatches, { question: 'Continue', result: implemented }] },
+            { ...routeA, result: implemented, dispatches: [...routeA.dispatches,
+              legacyImplementation, { question: 'Continue', result: implemented }] },
             run.routes[1],
           ] }
           break
@@ -687,16 +1292,12 @@ test('sidebar presets reopen independently while task actions and notifications 
               ? { verification: { command: 'npm test', status: 'pending' } } : {}) } }
           value = { applied: true, run, sessionId: 'B' }
           break
-        case 'comparison.unselect':
-          assert.deepEqual(payload, { runId: 'run-b' })
+        case 'comparison.unselect': {
+          assert.deepEqual(payload, { runId: run.id })
           run = { ...run, selection: undefined }
           value = { run, sessionId: 'newer-continuation' }
           break
-        case 'comparison.restore':
-          assert.deepEqual(payload, { runId: 'run-b', routeId: 'a', resultId: 'first' })
-          value = run = makeRun({ id: 'restored-run', sourceSessionId: 'candidate-a',
-            routes: [{ ...routeA, sessionId: 'restored-a', title: '历史路线 A', dispatches: [], result: first }] })
-          break
+        }
         case 'comparison.notifications':
           await responseGate
           value = { run: notice?.id === payload.since ? undefined : notice, cursor: notice?.id }
@@ -705,8 +1306,11 @@ test('sidebar presets reopen independently while task actions and notifications 
       }
       return { status: 200, text: async () => JSON.stringify({ ok: true, value }) }
     },
-  }, layout, {
+  }
+  const { panels, sessionMenu: openWorkbenchMenu } = await loadClient(React, globals, layout, {
     get(name) {
+      if (name === 'contextMenus') return paneActionsOnly ? contextMenus : undefined
+      if (name === 'workspaces') return { async create({path}) { return {path} } }
       if (name === 'modelDirectories') return { directoryFor }
       if (name === 'sidebarRightTabs') return { get: id => id === 'forge-changes' }
       if (name === 'sidebarRight') return { openResource: resource => reviewedResources.push(resource),
@@ -734,22 +1338,1207 @@ test('sidebar presets reopen independently while task actions and notifications 
     } },
     effect(effect) { const dispose = effect(); if (dispose) disposers.push(dispose) },
     inject(names, register) {
+      if (names[0] === 'inputTriggers') {
+        assert.equal(names.length, 1)
+        return
+      }
       if (names[0] === 'remote') {
-        assert.deepEqual(Array.from(names), ['remote', 'remote.session'])
+        assert.equal(names.length, 2)
+        assert.ok(['remote.session', 'remote.skills', 'remote.fileReferences'].includes(names[1]))
         return
       }
       assert.ok(['commandUi', 'contextMenus'].includes(names[0]))
-      register({ get: () => ({ register: (spec) => { if (names[0] === 'commandUi') command = spec; else projectMenu = spec } }),
-        effect: (fn) => fn() })
+      register({ get: () => names[0] === 'contextMenus' ? contextMenus : { register: (spec) => {
+        command = spec
+        return () => {}
+      } }, effect: (fn) => fn() })
     },
   })
   panelComponents = panels
+  sessionMenu = openWorkbenchMenu
   try {
+    if (paneActionsOnly) {
+      unifiedHost = true
+      const id = 'merge-shortcut-pane-actions'
+      const target = { cwd: '/standalone', branch: 'main', head: 'a'.repeat(40) }
+      const broadcastRound = { id: 'header-round', createdAt: '2026-11-10T12:01:00Z', question: '本轮请求',
+        mode: 'queue', routeIds: ['a', 'b'] }
+      const bOld = { ...latest, id: 'b-first-reply', adoptionRequest: { seq: 3 } }
+      const forRound = (routeId, phase, result) => ({
+        id: 'request-' + routeId, requestId: 'request-' + routeId, broadcastId: broadcastRound.id,
+        createdAt: broadcastRound.createdAt, question: broadcastRound.question, phase, result,
+      })
+      const fixture = saveProjectRun(makeRun({ id, entry: 'standalone', nativeWorkbench: true, sourceAtSeq: -1,
+        sourceSessionId: id, sourceCwd: target.cwd, layout: 'quad', question: '验证窗格快捷操作',
+        broadcasts: [broadcastRound],
+        mergeTarget: { ...target, repositoryIdentity: 'repository-id' },
+        routes: [
+          { ...routeA, title: '窗口 1', branch: 'candidate-a', dispatches: [forRound('a', 'completed', latest)] },
+          { ...routeB, title: '窗口 2', branch: 'candidate-b', phase: 'running', dispatches: [forRound('b', 'running')] },
+          { ...routeA, id: 'c', sessionId: 'older-window-c', title: '窗口 3', cwd: '/routes/c',
+            dispatches: [{ id: 'older-request', origin: 'native', createdAt: date, phase: 'completed', result: latest }] },
+          { ...routeB, id: 'd', sessionId: 'idle-window-d', title: '窗口 4', cwd: '/routes/d', phase: 'idle', error: undefined },
+        ] }))
+      savedGroups = [groupFor(fixture, true)]
+      menuSessionId = fixture.routes[0].sessionId
+      await settle()
+      sessionMenuItem.props.onClick()
+      await settle()
+      assert.equal(toolsMenuTarget?.kind, 'qask.tools', 'the registered menu is requested from the host factory')
+      assert.equal(byName('更多操作')?.type, 'summary', 'a missing host factory renders the local menu')
+      assert.ok(byName('结束本次对比'))
+      toolsFactoryAvailable = true
+      render()
+      assert.equal(byName('更多操作')?.props['data-host-menu'], true)
+      assert.ok(toolsMenu.resolve(toolsMenuTarget.value).some(action => action.label === '结束本次对比'))
+      toolsFactoryAvailable = false
+      render()
+      const adoption = window => byName(`采纳 · 窗口 ${window}`)
+      assert.equal(adoption(1), undefined, 'a completed window waits for the other broadcast replies')
+      const status = (window) => find(byName(`窗口 ${window}`),
+        node => node.props.role === 'status' && node.props.className?.includes('__pane-status'))
+      assert.deepEqual(status(1)?.children, ['已完成'])
+      assert.deepEqual(status(2)?.children, ['回答中'])
+      assert.equal(byName('转到原生停止控件 · 窗口 2'), undefined)
+      assert.equal(status(3), undefined, 'an older reply does not appear in the latest round')
+      assert.equal(status(4), undefined, 'a new idle pane has no status label')
+      const singleRequest = { id: 'followup', origin: 'native', createdAt: '2026-11-10T12:02:00Z', phase: 'queued' }
+      saveProjectRun({ ...fixture, routes: fixture.routes.map(route => route.id === 'c'
+        ? { ...route, phase: 'queued', dispatches: [...route.dispatches, singleRequest] } : route) })
+      await [...intervals.values()].at(-1)()
+      await settle()
+      assert.deepEqual(status(3)?.children, ['已排队'])
+      assert.deepEqual(status(2)?.children, ['回答中'], 'a newer send in another pane must not hide an active reply')
+
+      const settledRun = saveProjectRun({ ...fixture, routes: fixture.routes.map(route =>
+        route.id === 'b' ? { ...route, phase: 'completed', result: bOld, dispatches: [forRound('b', 'completed', bOld)] } : route) })
+      await [...intervals.values()].at(-1)()
+      await settle()
+      assert.equal(adoption(1).props['aria-haspopup'], 'dialog')
+      assert.equal(adoption(2).props['aria-haspopup'], 'dialog')
+      assert.equal(status(1), undefined, 'the action replaces the completed label')
+      assert.equal(status(2), undefined, 'the running label goes away once that pane finishes')
+      saveProjectRun({ ...settledRun, routes: settledRun.routes.map(route => route.id === 'c'
+        ? { ...route, phase: 'queued', dispatches: [...route.dispatches, singleRequest] } : route) })
+      await [...intervals.values()].at(-1)()
+      await settle()
+      assert.equal(status(1), undefined)
+      assert.ok(adoption(1), 'a newer native send does not hide a completed reply in another pane')
+      assert.deepEqual(status(3)?.children, ['已排队'])
+      saveProjectRun(settledRun)
+      await [...intervals.values()].at(-1)()
+      await settle()
+      assert.equal(byName('窗口操作 · 窗口 1'), undefined)
+      assert.ok(byName('移出此窗口 · 窗口 1'))
+
+      const mergeCalls = () => requests.filter(({ method, payload }) => method === 'comparison.git.integration.preview' && payload.runId === id)
+      mergePreview = { target, targets: [target], files: ['src/a.ts'], commits: [{ id: 'abc12345', subject: 'Change A' }] }
+      const contextTrigger = find(byName('窗口 1'), node => typeof node.props.onContextMenu === 'function')
+      let prevented = false
+      contextTrigger.props.onContextMenu({ clientX: 16, clientY: 32, preventDefault() { prevented = true }, stopPropagation() {} })
+      assert.ok(prevented)
+      assert.equal(openedPaneMenu.target.kind, 'qask.window')
+      assert.deepEqual({ ...openedPaneMenu.point }, { x: 16, y: 32 })
+      const actions = paneMenu.resolve(openedPaneMenu.target.value)
+      const mergeAction = actions.find(action => action.label === '合入此窗口')
+      assert.ok(mergeAction, 'the native window menu keeps single-window merge')
+      await mergeAction.run()
+      await settle()
+      assert.equal(mergeCalls().length, 1)
+      assert.deepEqual(mergeCalls()[0].payload.routeIds, ['a'])
+      byText('取消').props.onClick()
+      await settle()
+      const grid = () => find(screen, node => Boolean(node.props['data-layout']))
+      const assertFocusedWindow = (window) => {
+        assert.equal(grid().props['data-layout'], 'single')
+        for (const number of [1, 2, 3, 4]) assert.equal(Boolean(byName(`窗口 ${number}`)), number === window)
+        assert.equal(byName('窗口导航'), undefined)
+        assert.ok(byText('显示其他 3 个窗口'))
+      }
+      const sessionIds = () => projectRuns.get(id).routes.map(route => route.sessionId)
+      const originalSessions = sessionIds()
+      const checkoutIdentity = () => projectRuns.get(id).routes.map(({ id, sessionId, cwd, branch }) => ({ id, sessionId, cwd, branch }))
+      const originalCheckouts = checkoutIdentity()
+      const originalGroupCount = projectRuns.size
+      assert.equal(grid().props['data-layout'], 'quad')
+      const selectCalls = () => requests.filter(({ method, payload }) => method === 'comparison.select' && payload.runId === id)
+      const confirmButton = () => buttonIn(adoptionDialog(), '确认采纳')
+      assert.equal(selectCalls().length, 0)
+      byName('最大化窗口 · 窗口 1').props.onClick()
+      await settle()
+      assertFocusedWindow(1)
+      assert.equal(selectCalls().length, 0)
+      assert.equal(adoptionDialog(), undefined, 'maximizing never opens the adoption dialog')
+      assert.equal(adoptedIndicator('窗口 1'), undefined)
+      adoption(1).props.onClick()
+      await settle()
+      assert.ok(adoptionDialog(), 'the maximized window still opens the same adoption dialog')
+      assert.equal(byName('合入 main').props.checked, false)
+      assert.ok(byName('其他窗口'))
+      assert.ok(confirmButton())
+      assert.equal(selectCalls().length, 0)
+      buttonIn(adoptionDialog(), '取消').props.onClick()
+      await settle()
+      assertFocusedWindow(1)
+      byName('还原窗口 · 窗口 1').props.onClick()
+      await settle()
+      assert.equal(grid().props['data-layout'], 'quad')
+      assert.equal(projectRuns.get(id).selection, undefined)
+
+      focusedComposer = undefined
+      adoption(1).props.onClick()
+      await settle()
+      assert.equal(grid().props['data-layout'], 'quad', 'opening the dialog in the grid does not maximize')
+      assert.equal(selectCalls().length, 0, 'selection is untouched before confirmation')
+      assert.equal(byName('合入 main').props.checked, false)
+      await confirmPaneAdoption()
+      assert.equal(selectCalls().length, 1)
+      assert.deepEqual(selectCalls()[0].payload, { runId: id, routeId: 'a', resultId: latest.id,
+        continueCurrent: true, expectedDecisionId: null })
+      assert.equal(focusedComposer, '窗口 1')
+      assert.equal(adoption(1), undefined)
+      assert.ok(adoptedIndicator('窗口 1'))
+      assert.equal(byName('窗口 1').props['data-adopted'], true)
+      assert.ok(find(byName('窗口 1'), node => node.type === 'h2' && node.props['aria-description'] === '已采纳'))
+      assertFocusedWindow(1)
+
+      const applies = () => requests.filter(({ method, payload }) => method === 'comparison.git.integration.apply' && payload.runId === id)
+      const cleanPreview = { ...mergePreview, targets: [target, { ...target, cwd: '/release', branch: 'release' }] }
+      alternativesPreview = [{ routeId: 'b', title: '窗口 2', path: routeB.cwd, branch: 'candidate-b', canRemove: true,
+        canDeleteBranch: true, fingerprint: 'd'.repeat(64), branchFingerprint: 'e'.repeat(64) }]
+      worktreeGitStatus = { [routeA.sessionId]: { branch: 'candidate-a', changed: 1, conflicts: 0, includedInTarget: true,
+        files: [{ path: 'src/a.ts', staged: false, unstaged: true, untracked: false, conflict: false }] } }
+      await [...gitStatusIntervals.values()].at(-1)()
+      await settle()
+      mergePreview = { ...cleanPreview, reason: '所选窗口有未提交改动。',
+        uncommitted: { cwd: routeA.cwd, sessionId: routeA.sessionId, files: ['src/a.ts'], truncated: false } }
+      assert.equal(byName('合入主线 · 窗口 1'), undefined)
+      await openPaneMenuAction('窗口 1', '合入主线')
+      assert.deepEqual(mergeCalls().at(-1).payload.routeIds, ['a'])
+      assert.equal(byName('合入到分支'), undefined)
+      const gitSummary = byName('Git 合入预览')
+      assert.ok(find(gitSummary, node => node.type === 'span' && node.children.includes('窗口 1')))
+      assert.ok(find(gitSummary, node => node.type === 'code' && node.children.includes('main')))
+      assert.ok(byName('未提交文件'))
+      assert.ok(byText('请先提交「窗口 1」的改动。', 'p'))
+      assert.equal(byText('确认合入并继续'), undefined)
+      assert.equal(byText('合入后选项', 'summary'), undefined)
+      assert.equal(byName('其他窗口'), undefined)
+      assert.equal(applies().length, 0)
+      worktreeGitStatus = {}
+      mergePreview = cleanPreview
+      byText('重新检查').props.onClick()
+      await settle()
+      assert.deepEqual(mergeCalls().at(-1).payload.routeIds, ['a'])
+      assert.equal(byName('合入到分支'), undefined)
+      assert.equal(applies().length, 0)
+      assert.ok(byName('将合入的提交'))
+      assert.ok(byName('改动文件'))
+      assert.equal(byName('删除工作树目录 · 窗口 2').props.checked, false)
+      assert.equal(byName('删除本地分支 · 窗口 2').props.checked, false)
+      assert.equal(byText('确认合入并继续').props.disabled, false)
+      byText('取消').props.onClick()
+      await settle()
+      assert.equal(applies().length, 0)
+      assert.ok(!requests.some(({ method }) => method === 'comparison.git.integration.alternatives.cleanup'))
+      assertFocusedWindow(1)
+
+      byText('显示其他 3 个窗口').props.onClick()
+      await settle()
+      assert.equal(adoption(1), undefined)
+      assert.ok(adoptedIndicator('窗口 1'))
+      assert.equal(adoption(2), undefined)
+      assert.deepEqual(status(2)?.children, ['本轮未采纳'])
+      assert.ok(find(byName('窗口 2'), node => node.props['data-multipane-native-conversation'] === routeB.sessionId),
+        'the unselected window retains its live composer and conversation')
+      assert.equal(grid().props['data-layout'], 'quad')
+      openLatestWindowResults()
+      await settle()
+      const oldBCard = byName('窗口 2 的结果')
+      assert.ok(find(oldBCard, node => node.children.includes('本轮未采纳')))
+      assert.equal(buttonIn(oldBCard, '采纳'), undefined)
+      byText('返回对话').props.onClick()
+      await settle()
+      const adoptionCalls = requests.filter(({ method }) => method === 'comparison.select').length
+      byName('最大化窗口 · 窗口 1').props.onClick()
+      await settle()
+      assertFocusedWindow(1)
+      assert.ok(adoptedIndicator('窗口 1'))
+      assert.equal(requests.filter(({ method }) => method === 'comparison.select').length, adoptionCalls)
+      byText('显示其他 3 个窗口').props.onClick()
+      await settle()
+      assert.deepEqual(sessionIds(), originalSessions)
+      assert.equal(projectRuns.size, originalGroupCount)
+      assert.ok(!byName('移出此窗口 · 窗口 1') || byName('移出此窗口 · 窗口 1').props.disabled)
+      const chosenRun = projectRuns.get(id)
+      const updateReply = async (routeId, phase, dispatch, result) => {
+        const current = projectRuns.get(id)
+        saveProjectRun({ ...current, routes: current.routes.map(route => route.id === routeId
+          ? { ...route, phase, result: result ?? route.result,
+            dispatches: [...route.dispatches.filter(item => item.id !== dispatch.id), { ...dispatch, phase, result }] } : route) })
+        await [...intervals.values()].at(-1)()
+        await settle()
+      }
+      const newRequest = { id: 'new-request-b', origin: 'native', createdAt: '2026-11-10T12:04:00Z', question: '继续细化 B' }
+      for (const phase of ['queued', 'running', 'failed']) {
+        await updateReply('b', phase, newRequest)
+        assert.equal(adoption(2), undefined, `${phase} cannot re-enable adoption of the previous result`)
+        assert.equal(selectCalls().length, 1)
+      }
+      const lateOldReply = { ...bOld, id: 'b-old-reply-recorded-late', endSeq: 19, createdAt: '2026-11-10T12:04:30Z' }
+      await updateReply('b', 'completed', { ...newRequest, id: 'older-request-b', createdAt: broadcastRound.createdAt }, lateOldReply)
+      assert.equal(adoption(2), undefined, 'a newly captured result cannot reuse a request from before the adoption')
+      assert.deepEqual(status(2)?.children, ['本轮未采纳'])
+      const completedRequest = { ...newRequest, id: 'completed-request-b', createdAt: '2026-11-10T12:05:00Z' }
+      const bNew = { ...bOld, id: 'b-second-reply', endSeq: 30, adoptionRequest: { seq: 22 },
+        createdAt: '2026-11-10T12:05:30Z', replies: ['第二轮 B'] }
+      await updateReply('b', 'completed', completedRequest, bNew)
+      assert.equal(adoption(2)?.props['aria-haspopup'], 'dialog', 'a completed native follow-up re-enables the same pane')
+      openLatestWindowResults()
+      await settle()
+      change(byName('窗口 2 的结果版本'), bOld.id)
+      await settle()
+      assert.equal(buttonIn(byName('窗口 2 的结果'), '采纳'), undefined, 'the old version stays blocked when a new one is available')
+      change(byName('窗口 2 的结果版本'), bNew.id)
+      await settle()
+      assert.ok(buttonIn(byName('窗口 2 的结果'), '采纳'))
+      byText('返回对话').props.onClick()
+      await settle()
+      storage.set('qask:adoption-cleanup:' + id, JSON.stringify({ routeId: 'a', decisionId: chosenRun.selection.decisionId,
+        operations: [{ routeId: 'c', deleteBranch: true }] }))
+      focusedComposer = undefined
+      adoption(2).props.onClick()
+      await settle()
+      assert.equal(byName('合入 main').props.checked, false)
+      assert.equal(byName('删除工作树目录 · 窗口 2'), undefined, 'the adopted candidate is outside its own cleanup scope')
+      assert.ok(buttonIn(adoptionDialog(), '核对上次清理'), 'a prior cleanup plan is visible before changing adoption')
+      await confirmPaneAdoption()
+      assert.deepEqual(selectCalls().at(-1).payload, { runId: id, routeId: 'b', resultId: bNew.id,
+        continueCurrent: true, expectedDecisionId: chosenRun.selection.decisionId })
+      assert.equal(focusedComposer, '窗口 2')
+      assert.equal(adoption(2), undefined)
+      assert.equal(byName('窗口 2').props['data-adopted'], true)
+      assertFocusedWindow(2)
+      byName('还原窗口 · 窗口 2').props.onClick()
+      await settle()
+      assert.equal(byName('窗口 1').props['data-adopted'], undefined)
+      assert.equal(adoption(1), undefined)
+      assert.deepEqual(status(1)?.children, ['本轮未采纳'])
+      assert.equal(grid().props['data-layout'], 'quad')
+      assert.deepEqual(sessionIds(), originalSessions)
+      assert.deepEqual(checkoutIdentity(), originalCheckouts, 'multiple adoptions preserve each window’s checkout')
+      assert.ok(!requests.some(({ method }) => method === 'comparison.adoption.cleanup.apply'),
+        'a new adoption cannot execute cleanup approved for the previous result')
+      assert.equal(projectRuns.get(id).selection.routeId, 'b')
+      assert.equal(projectRuns.get(id).selectionHistory.at(-1).resultId, latest.id)
+      assert.equal(byName('选中 窗口 1 作为广播对象').props.checked, false)
+      assert.equal(byName('选中 窗口 2 作为广播对象').props.checked, true)
+
+      const previousDecision = projectRuns.get(id).selection.decisionId
+      const bThird = { ...bNew, id: 'b-third-reply', endSeq: 45, adoptionRequest: { seq: 33 },
+        createdAt: '2026-11-10T12:06:30Z', replies: ['第三轮 B'] }
+      await updateReply('b', 'completed', { ...completedRequest, id: 'next-request-b', createdAt: '2026-11-10T12:06:00Z' }, bThird)
+      assert.ok(adoption(2), 'a fresh result can also be adopted in the previously selected window')
+      adoption(2).props.onClick()
+      await settle()
+      await confirmPaneAdoption()
+      assert.deepEqual(selectCalls().at(-1).payload, { runId: id, routeId: 'b', resultId: bThird.id,
+        continueCurrent: true, expectedDecisionId: previousDecision })
+      assert.equal(projectRuns.get(id).selectionHistory.at(-1).resultId, bNew.id)
+      assert.deepEqual(checkoutIdentity(), originalCheckouts)
+      assert.equal(projectRuns.size, originalGroupCount)
+      byText('显示其他 3 个窗口').props.onClick()
+      await settle()
+
+      const switchedWindow = { ...settledRun.routes[3], sessionId: 'switched-window-d', cwd: '/routes/d-next',
+        attempt: 2, workspaceAttempt: 2, inheritedThroughSeq: latest.endSeq, dispatches: [],
+        priorAttempts: [{ sessionId: 'idle-window-d', cwd: '/routes/d', result: latest }] }
+      const latestRun = projectRuns.get(id)
+      const afterSwitch = saveProjectRun({ ...latestRun, routes: latestRun.routes.map(route => route.id === 'd'
+        ? { ...switchedWindow, inheritedThroughSeq: latest.endSeq - 1 } : route) })
+      await [...intervals.values()].at(-1)()
+      await settle()
+      assert.equal(adoption(4), undefined, 'an old reply outside the inherited history cannot be adopted')
+
+      saveProjectRun({ ...afterSwitch, routes: afterSwitch.routes.map(route => route.id === 'd' ? switchedWindow : route) })
+      await [...intervals.values()].at(-1)()
+      await settle()
+      assert.equal(adoption(4), undefined)
+      assert.equal(selectCalls().length, 3, 'switching worktrees cannot re-enable adoption of an inherited old reply')
+      assert.ok(find(byName('窗口 4'), node => node.props['data-multipane-native-conversation'] === switchedWindow.sessionId))
+      assert.equal(grid().props['data-layout'], 'quad')
+      assert.equal(projectRuns.size, originalGroupCount)
+      return
+    }
+    if (mainlineContinuationOnly) {
+      unifiedHost = true
+      const target = { cwd: '/standalone', branch: 'main', head: 'a'.repeat(40), repositoryIdentity: 'repository-id' }
+      const fixtures = [true, false].map(included => {
+        const id = `merge-shortcut-adopted-${included ? 'included' : 'incoming'}`
+        const branch = `codex/assist/window-${included ? 'included' : 'incoming'}`
+        const source = { ...routeA, title: '窗口 1', branch, repoRoot: routeA.cwd,
+          allocatedWorktree: { path: routeA.cwd, branch, createdBranch: branch, linked: { ready: true, repoRoot: target.cwd } },
+          ...(included ? { phase: 'idle', result: undefined, dispatches: [] } : {}) }
+        const alternative = { ...routeB, title: '窗口 2', branch: 'codex/assist/other' }
+        const run = saveProjectRun(makeRun({ id, entry: 'standalone', nativeWorkbench: true, sourceAtSeq: -1,
+          sourceSessionId: id, sourceCwd: target.cwd, layout: 'dual', question: id, mergeTarget: target,
+          routes: [source, alternative], ...(included ? { selection: { decisionId: 'adopted-' + id,
+            routeId: source.id, sessionId: source.sessionId } } : {}) }))
+        return { run, source, alternative, included }
+      })
+      savedGroups = fixtures.map(({ run }) => groupFor(run, true))
+      layout.selectPanel('multipane')
+      await settle()
+      for (const { run, source, alternative, included } of fixtures) {
+        worktreeGitStatus = { [source.sessionId]: { branch: source.branch, changed: 0, conflicts: 0, files: [], includedInTarget: included } }
+        mergePreview = { target, targets: [target], included,
+          ...(included ? {} : { files: ['src/a.ts'], commits: [{ id: 'abc12345', subject: 'Change A' }] }) }
+        alternativesPreview = [{ routeId: alternative.id, title: alternative.title, path: alternative.cwd, branch: alternative.branch,
+          canRemove: true, canDeleteBranch: true, fingerprint: 'd'.repeat(64), branchFingerprint: 'e'.repeat(64) }]
+        byName('工作台列表').props.onClick()
+        await settle()
+        find(screen, node => node.type === 'button' && node.props.title === run.question).props.onClick()
+        await settle()
+        byName('最大化窗口 · 窗口 1').props.onClick()
+        await settle()
+        await [...gitStatusIntervals.values()].at(-1)()
+        await settle()
+
+        const calls = action => requests.filter(({ method, payload }) => method === `comparison.git.integration.${action}` && payload.runId === run.id)
+        const continuation = { runId: run.id, routeIds: [source.id], continueInTarget: true }
+        assert.equal(calls('apply').length, 0)
+        assert.equal(calls('continue').length, 0)
+        if (included) {
+          assert.ok(adoptedIndicator('窗口 1'))
+          assert.equal(byName('合入主线 · 窗口 1'), undefined, 'the adoption indicator stays in the header')
+          await openPaneMenuAction('窗口 1', '合入主线')
+          assert.deepEqual(calls('preview').at(-1).payload, continuation)
+        } else {
+          byName('采纳 · 窗口 1').props.onClick()
+          await settle()
+          assert.ok(adoptionDialog())
+          assert.equal(byName('合入 main').props.checked, false)
+          assert.equal(calls('preview').length, 0, 'the confirmation does not request a merge until selected')
+          byName('合入 main').props.onChange({ currentTarget: { checked: true } })
+          await settle()
+          assert.deepEqual(calls('preview').at(-1).payload, { ...continuation, beforeAdoption: true })
+          assert.equal(projectRuns.get(run.id).selection, undefined)
+        }
+        const dialog = included ? byName('合入主线') : adoptionDialog()
+        const cleanupChoice = byName('删除工作树目录 · 窗口 2')
+        assert.equal(cleanupChoice.props.checked, false)
+        assert.equal(byName('删除本地分支 · 窗口 2').props.checked, false)
+        assert.ok(find(byName('其他窗口'), node => node === cleanupChoice))
+        if (!included) {
+          cleanupChoice.props.onChange({ currentTarget: { checked: true } })
+          await settle()
+          const branchChoice = byName('删除本地分支 · 窗口 2')
+          assert.equal(branchChoice.props.checked, false)
+          branchChoice.props.onChange({ currentTarget: { checked: true } })
+          await settle()
+        }
+        const confirm = buttonIn(included ? dialog : adoptionDialog(), included ? '回到主线继续' : '确认采纳并合入')
+        assert.ok(confirm)
+        assert.equal(confirm.props.disabled, false)
+        confirm.props.onClick()
+        await settle()
+        const confirmedContinuation = { ...continuation, ...(!included && { continuationResultId: source.result.id }) }
+        assert.deepEqual(calls('preview').at(-1).payload, confirmedContinuation)
+        assert.deepEqual(calls('apply').map(({ payload }) => payload), [{ ...confirmedContinuation, fingerprint: 'preview-main' }])
+        assert.equal(calls('continue').length, 1)
+        assert.equal(calls('cleanup').length + calls('alternatives.cleanup').length, 0)
+        const adoptionCleanup = requests.filter(({ method, payload }) => method === 'comparison.adoption.cleanup.apply' && payload.runId === run.id)
+        assert.equal(adoptionCleanup.length, included ? 0 : 1)
+        const resumedRun = projectRuns.get(run.id)
+        assert.equal(resumedRun.routes[0].cwd, target.cwd)
+        assert.equal(resumedRun.selection.sessionId, 'continued-' + run.id)
+        assert.ok(find(byName('窗口 1'), node => node.props['data-multipane-native-conversation'] === resumedRun.selection.sessionId))
+        assert.ok(adoptedIndicator('窗口 1'))
+        assert.equal(byName('合入主线 · 窗口 1'), undefined)
+        assert.equal(resumedRun.integrations[0].after, included ? target.head : advancedMergeHead)
+        assert.equal(resumedRun.routes[1].sessionId, alternative.sessionId)
+        assert.equal(Boolean(resumedRun.routes[1].purgedBranchRemoved), !included)
+        assert.equal(requests.some(({ method, payload }) => method === 'comparison.followup' && payload.runId === run.id), false)
+      }
+      return
+    }
+    if (alternativesCleanupOnly || adoptionCleanupOnly || adoptionConflictOnly || adoptionRecoveryOnly) {
+      unifiedHost = true
+      const id = adoptionCleanupOnly ? 'merge-shortcut-adoption-cleanup' : adoptionConflictOnly ? 'merge-shortcut-adoption-conflict'
+        : adoptionRecoveryOnly ? 'merge-shortcut-adoption-recovery' : 'merge-shortcut-alternatives'
+      const target = { cwd: '/standalone', branch: 'main', head: 'a'.repeat(40), repositoryIdentity: 'repository-id' }
+      const routes = (adoptionCleanupOnly || adoptionRecoveryOnly ? ['a', 'b', 'c', 'd'] : ['a', 'b', 'c']).map((routeId, index) => {
+        const cwd = `/standalone/${routeId}`
+        const branch = `candidate-${routeId}`
+        return { ...routeA, id: routeId, title: `窗口 ${index + 1}`, sessionId: `alternatives-${routeId}`, cwd, repoRoot: cwd,
+          branch, allocatedWorktree: { path: cwd, branch, createdBranch: branch, linked: { ready: true, repoRoot: target.cwd } } }
+      })
+      const fixture = saveProjectRun(makeRun({ id, entry: 'standalone', nativeWorkbench: true, sourceAtSeq: -1,
+        sourceSessionId: id, sourceCwd: target.cwd, mergeTarget: target, layout: routes.length === 4 ? 'quad' : 'triple', question: id, routes }))
+      mergePreview = { target, targets: [target], files: ['src/a.ts'] }
+      const [source, clean, dirty, extra] = routes
+      const dirtyReason = '工作树有未提交改动，已保留。'
+      const cleanupEvidence = (route, fingerprint, branchFingerprint) => ({ routeId: route.id, title: route.title, path: route.cwd,
+        branch: route.branch, canRemove: true, fingerprint, canDeleteBranch: true, branchFingerprint })
+      alternativesPreview = [
+        { ...cleanupEvidence(clean, 'b'.repeat(64), 'c'.repeat(64)), unmergedCommits: 1 },
+        adoptionRecoveryOnly ? cleanupEvidence(dirty, 'd'.repeat(64), 'e'.repeat(64))
+          : { routeId: dirty.id, title: dirty.title, path: dirty.cwd, branch: dirty.branch, canRemove: false, reason: dirtyReason },
+        ...(extra ? [cleanupEvidence(extra, 'f'.repeat(64), 'a'.repeat(64))] : []),
+      ]
+      savedGroups = [groupFor(fixture, true)]
+      async function reopenGroup() {
+        menuSessionId = source.sessionId
+        await settle()
+        sessionMenuItem.props.onClick()
+        await settle()
+      }
+      await reopenGroup()
+      byName('采纳 · 窗口 1').props.onClick()
+      await settle()
+      const callsFor = (method) => requests.filter(request => request.payload.runId === id && request.method === method)
+      const check = (input, checked = true) => input.props.onChange({ currentTarget: { checked } })
+      const directory2 = () => byName('删除工作树目录 · 窗口 2')
+      const branch2 = () => byName('删除本地分支 · 窗口 2')
+      if (adoptionCleanupOnly) {
+        const methods = () => requests.filter(({ payload }) => payload.runId === id).map(({ method }) => method)
+        const choices = byName('其他窗口')
+        assert.ok(choices)
+        assert.equal(byName('合入 main').props.checked, false)
+        assert.equal(directory2().props.checked, false)
+        assert.equal(branch2().props.checked, false)
+        assert.equal(branch2().props.disabled, true)
+        assert.equal(byName('删除工作树目录 · 窗口 3'), undefined)
+        assert.ok(find(choices, node => node.children.includes(dirtyReason)))
+        check(byName('全选可删除的工作树目录'))
+        await settle()
+        assert.equal(directory2().props.checked, true)
+        assert.equal(branch2().props.checked, false)
+        assert.equal(branch2().props.disabled, false)
+        assert.equal(byName('删除工作树目录 · 窗口 4').props.checked, true)
+        assert.equal(byName('删除本地分支 · 窗口 4').props.checked, false)
+        assert.ok(!methods().includes('comparison.select') && !methods().includes('comparison.adoption.cleanup.apply'))
+        await confirmPaneAdoption()
+        const selected = projectRuns.get(id)
+        assert.ok(adoptedIndicator('窗口 1'))
+        assert.deepEqual(methods().filter(method => ['comparison.select', 'comparison.adoption.cleanup.apply'].includes(method)),
+          ['comparison.select', 'comparison.adoption.cleanup.apply'])
+        assert.ok(!methods().some(method => method.startsWith('comparison.git.integration.')))
+        assert.deepEqual(callsFor('comparison.adoption.cleanup.apply')[0].payload.items, [
+          { routeId: 'b', fingerprint: 'b'.repeat(64) }, { routeId: 'd', fingerprint: 'f'.repeat(64) },
+        ])
+        assert.equal(selected.selection.routeId, source.id)
+        assert.equal(selected.routes[0].cleanedAt, undefined)
+        assert.equal(Boolean(selected.routes[1].releasedWorktree), true)
+        assert.equal(selected.routes[1].purgedBranchRemoved, undefined)
+        assert.equal(selected.routes[2].cleanedAt, undefined)
+        assert.equal(Boolean(selected.routes[3].releasedWorktree), true)
+        assert.equal(selected.routes[3].purgedBranchRemoved, undefined)
+        assert.deepEqual(selected.routes.map(route => route.sessionId), routes.map(route => route.sessionId))
+        return
+      }
+      if (adoptionConflictOnly) {
+        const previews = () => callsFor('comparison.git.integration.preview')
+        const pending = () => buttonIn(adoptionDialog(), '确认采纳并合入')
+        const refresh = async () => {
+          buttonIn(adoptionDialog(), '重新检查').props.onClick()
+          await settle()
+        }
+        const seesFile = (path) => assert.ok(find(adoptionDialog(), node => node.children.includes(path)))
+        check(directory2())
+        await settle()
+        check(branch2())
+        await settle()
+        const cleanPreview = mergePreview
+        mergePreview = { ...cleanPreview, reason: '目标工作树有未提交改动。',
+          uncommitted: { cwd: target.cwd, files: ['src/local draft.ts'] } }
+        check(byName('合入 main'))
+        await settle()
+        seesFile('src/local draft.ts')
+        assert.equal(pending().props.disabled, true)
+        assert.equal(previews().length, 1)
+
+        mergePreview = cleanPreview
+        conflictPreview = true
+        await refresh()
+        seesFile('shared file.ts')
+        assert.equal(pending().props.disabled, true)
+        assert.equal(directory2().props.checked, true)
+        assert.equal(branch2().props.checked, true)
+        assert.equal(previews().length, 2)
+
+        conflictPreview = false
+        await refresh()
+        assert.equal(pending().props.disabled, false)
+        assert.equal(directory2().props.checked, true)
+        assert.equal(branch2().props.checked, true)
+        assert.equal(previews().length, 3)
+        assert.ok(previews().every(({ payload }) => payload.beforeAdoption === true))
+        assert.equal(callsFor('comparison.select').length, 0)
+        assert.equal(callsFor('comparison.git.integration.apply').length, 0)
+        assert.equal(callsFor('comparison.adoption.cleanup.apply').length, 0)
+        return
+      }
+      if (adoptionRecoveryOnly) {
+        const cleanup = () => callsFor('comparison.adoption.cleanup.apply')
+        check(directory2())
+        await settle()
+        check(branch2())
+        check(byName('删除工作树目录 · 窗口 3'))
+        await settle()
+        await confirmPaneAdoption()
+        assert.equal(cleanup().length, 1)
+        assert.deepEqual(cleanup()[0].payload.items, [
+          { routeId: 'b', fingerprint: 'b'.repeat(64), branchFingerprint: 'c'.repeat(64) },
+          { routeId: 'c', fingerprint: 'd'.repeat(64) },
+        ])
+        const partial = byName('工作树清理结果')
+        assert.ok(find(partial, node => node.children.includes('本地分支已变化，已保留。')))
+        assert.ok(byText('重新核对未完成项'))
+        assert.ok(storage.get('qask:adoption-cleanup:' + id))
+        byText('关闭').props.onClick()
+        await settle()
+        layout.selectPanel(null)
+        await settle()
+        assert.equal(byName('工作树清理结果'), undefined)
+        await reopenGroup()
+        const beforeRechecking = callsFor('comparison.adoption.cleanup.preview').length
+        const freshFingerprint = 'fresh-directory-proof'
+        const freshBranchFingerprint = 'fresh-branch-proof'
+        adoptionRecoveryItems = [{ ...alternativesPreview[0], canRemove: false, directoryRemoved: true, branchDeleted: false,
+          fingerprint: freshFingerprint, branchFingerprint: freshBranchFingerprint }]
+        const recovery = byName('核对剩余清理') ?? byText('核对剩余清理')
+        assert.ok(recovery)
+        recovery.props.onClick()
+        await settle()
+        const previews = callsFor('comparison.adoption.cleanup.preview')
+        assert.equal(previews.length, beforeRechecking + 1)
+        const decisionId = projectRuns.get(id).selection.decisionId
+        assert.deepEqual(previews.at(-1).payload, { runId: id, routeId: source.id, decisionId, routeIds: ['b'] })
+        assert.equal(cleanup().length, 1, 'reopening and checking never deletes automatically')
+        assert.equal(directory2(), undefined)
+        assert.equal(byName('删除工作树目录 · 窗口 3'), undefined)
+        assert.equal(byName('删除本地分支 · 窗口 4'), undefined)
+        assert.equal(branch2().props.checked, false)
+        assert.equal(branch2().props.disabled, false)
+        assert.equal(byText('确认重试清理').props.disabled, true)
+        check(branch2())
+        await settle()
+        byText('确认重试清理').props.onClick()
+        await settle()
+        assert.equal(cleanup().length, 2)
+        assert.deepEqual(cleanup()[1].payload, { runId: id, routeId: source.id, decisionId, recheck: true,
+          items: [{ routeId: 'b', fingerprint: freshFingerprint, branchFingerprint: freshBranchFingerprint, branchOnly: true }] })
+        assert.equal(callsFor('comparison.select').length, 1, 'retry does not re-adopt or apply Git again')
+        assert.equal(callsFor('comparison.git.integration.apply').length, 0)
+        assert.equal(projectRuns.get(id).routes[1].purgedBranchRemoved, true)
+        assert.ok(projectRuns.get(id).routes[2].releasedWorktree)
+        assert.equal(projectRuns.get(id).routes[3].releasedWorktree, undefined)
+        assert.equal(Boolean(storage.get('qask:adoption-cleanup:' + id)), false)
+        return
+      }
+      await confirmPaneAdoption()
+
+      const cleanChoice = () => byName('删除工作树目录 · 窗口 2')
+      const branchChoice = () => byName('删除本地分支 · 窗口 2')
+      const openMerge = async () => {
+        await openPaneMenuAction('窗口 1', '合入主线')
+        const dialog = byName('合入主线')
+        assert.ok(dialog)
+        assert.equal(cleanChoice()?.props.checked, false, 'cleanup is initially unchecked')
+        assert.equal(branchChoice()?.props.checked, false, 'branch deletion is initially unchecked')
+        assert.ok(find(dialog, node => node.children.includes(clean.branch)))
+        assert.ok(find(dialog, node => node.children.includes(dirty.cwd)))
+        assert.ok(find(dialog, node => node.children.includes(dirtyReason)))
+        assert.equal(byName('删除工作树目录 · 窗口 3'), undefined)
+      }
+      const mergeCalls = () => requests.filter(({ method, payload }) => payload.runId === id &&
+        ['comparison.git.integration.apply', 'comparison.git.integration.continue', 'comparison.git.integration.alternatives.cleanup'].includes(method))
+      const checkClean = async () => {
+        cleanChoice().props.onChange({ currentTarget: { checked: true } })
+        await settle()
+        assert.equal(cleanChoice().props.checked, true)
+        assert.equal(branchChoice().props.checked, false)
+        branchChoice().props.onChange({ currentTarget: { checked: true } })
+        await settle()
+      }
+
+      await openMerge()
+      await checkClean()
+      assert.equal(mergeCalls().length, 0, 'the preview and selecting cleanup do not mutate Git')
+      integrationFailure = true
+      byText('合入、接续和清理').props.onClick()
+      await settle()
+      assert.deepEqual(mergeCalls().map(({ method }) => method), ['comparison.git.integration.apply'])
+      assert.equal(projectRuns.get(id).integrations, undefined)
+      byText('取消').props.onClick()
+      await settle()
+
+      integrationFailure = false
+      await openMerge()
+      await checkClean()
+      byText('合入、接续和清理').props.onClick()
+      await settle()
+      assert.deepEqual(mergeCalls().map(({ method }) => method), ['comparison.git.integration.apply',
+        'comparison.git.integration.apply', 'comparison.git.integration.continue'])
+      assert.ok(byName('已合入目标分支'))
+      assert.equal(projectRuns.get(id).routes[1].cleanedAt, undefined)
+      byText('重试接续对话').props.onClick()
+      await settle()
+      assert.deepEqual(mergeCalls().map(({ method }) => method), ['comparison.git.integration.apply',
+        'comparison.git.integration.apply', 'comparison.git.integration.continue', 'comparison.git.integration.continue',
+        'comparison.git.integration.alternatives.cleanup'])
+      byText('重试清理其他窗口').props.onClick()
+      await settle()
+      assert.deepEqual(mergeCalls().map(({ method }) => method), ['comparison.git.integration.apply',
+        'comparison.git.integration.apply', 'comparison.git.integration.continue', 'comparison.git.integration.continue',
+        'comparison.git.integration.alternatives.cleanup', 'comparison.git.integration.alternatives.cleanup'])
+      const cleanupResult = byName('工作树清理结果')
+      assert.ok(find(cleanupResult, node => node.children.includes('本地分支 candidate-b 已删除。')))
+      const completed = projectRuns.get(id)
+      assert.equal(completed.routes[0].cleanedAt, undefined)
+      assert.equal(completed.routes[1].purgedBranchRemoved, true)
+      assert.equal(completed.routes[2].cleanedAt, undefined)
+      assert.deepEqual(completed.routes.map(route => route.sessionId), ['continued-' + id, clean.sessionId, dirty.sessionId])
+      assert.equal(completed.dismissedAt, undefined)
+      return
+    }
+    if (endOnly) {
+      unifiedHost = true
+      const id = 'end-comparison'
+      const routes = ['a', 'b', 'c', 'd'].map((routeId, index) => {
+        const phase = ['queued', 'running', 'completed', 'completed'][index]
+        const cwd = '/standalone/' + routeId
+        const branch = 'end-candidate-' + routeId
+        return { ...standaloneRoutes[0], id: routeId, title: `窗口 ${index + 1}`, sessionId: `end-session-${routeId}`,
+          cwd, repoRoot: cwd, branch, phase,
+          allocatedWorktree: { path: cwd, branch, createdBranch: branch, linked: { ready: true, repoRoot: '/standalone' } },
+          dispatches: [{ id: routeId, question: '继续', phase }] }
+      })
+      projectRun = saveProjectRun(makeRun({ id, entry: 'standalone', nativeWorkbench: true, sourceAtSeq: -1,
+        sourceSessionId: id, sourceCwd: '/standalone', layout: 'quad', routes }))
+      endCleanupPreview = routes.map(route => ({ routeId: route.id, title: route.title, path: route.cwd, branch: route.branch,
+        ...(route.id === 'c' ? { canRemove: true, fingerprint: 'worktree-c',
+          canDeleteBranch: true, branchFingerprint: 'branch-c', unmergedCommits: 1 }
+          : route.id === 'd' ? { canRemove: true, fingerprint: 'worktree-d', branchReason: '无法核对此分支的归属。' }
+          : { canRemove: false, reason: '会话正在使用此工作树。' }) }))
+      endCleanupPreview.push({ routeId: 'c', worktreeId: 'older-c', title: '窗口 3（旧目录）', path: '/standalone/older-c',
+        canRemove: false, reason: '切换前的工作树会保留，可在项目菜单中清理。' })
+      savedGroups = [groupFor(projectRun, true)]
+      menuSessionId = projectRun.routes[0].sessionId
+      await settle()
+      sessionMenuItem.props.onClick()
+      await settle()
+      const ended = () => requests.filter(({ method }) => method === 'comparison.dismiss')
+      const cleanup = () => requests.filter(({ method }) => method === 'comparison.dismiss.cleanup')
+      const finishUnderMoreActions = () => buttonIn(find(screen, node => node.type === 'details' && node.children.some(child =>
+        child?.props?.['aria-label'] === '更多操作')), '结束本次对比')
+      const reviewDialog = () => find(screen, node => (node.type === 'dialog' || node.props.role === 'dialog') &&
+        node.props['aria-label'] === '结束本次对比')
+      const directory = (number) => byName(`删除工作树目录 · 窗口 ${number}`)
+      const branch = () => byName('删除本地分支 · 窗口 3')
+      const bulk = () => byName('全选可删除的工作树目录')
+      const check = (input, checked = true) => input.props.onChange({ currentTarget: { checked } })
+      change(byName('广播消息'), '待发送的草稿')
+      await settle()
+      finishUnderMoreActions().props.onClick()
+      await settle()
+      assert.ok(reviewDialog())
+      const effects = '将尝试取消「窗口 1」中尚未开始的请求。已在运行的回复会继续。未发送的广播草稿将被清除。'
+      assert.ok(byText(effects, 'p'))
+      const summary = byText('结束后，此工作台无法再合入提交。', 'p')
+      assert.ok(summary?.children.includes('已有对话和结果记录会保留。'))
+      assert.equal(bulk().props.checked, false)
+      assert.equal(directory(3).props.checked, false)
+      assert.equal(branch().props.checked, false)
+      assert.equal(branch().props.disabled, true, 'branch deletion requires directory selection')
+      assert.equal(directory(4).props.checked, false)
+      assert.equal(directory(2), undefined, 'the running window cannot be selected for cleanup')
+      assert.ok(byText('本地分支会保留。', 'p'))
+      assert.ok(byText('无法核对此分支的归属。', 'p'))
+      assert.ok(byText('窗口 3（旧目录）', 'strong'))
+      assert.ok(byText('切换前的工作树会保留，可在项目菜单中清理。', 'p'))
+      buttonIn(reviewDialog(), '取消').props.onClick()
+      await settle()
+      assert.equal(ended().length, 0)
+      assert.equal(cleanup().length, 0)
+
+      finishUnderMoreActions().props.onClick()
+      await settle()
+      assert.ok(buttonIn(reviewDialog(), '确认结束'))
+      check(bulk())
+      await settle()
+      assert.equal(directory(3).props.checked, true)
+      assert.equal(branch().props.checked, false, 'bulk directory selection leaves branch deletion unchecked')
+      assert.equal(directory(4).props.checked, true)
+      assert.equal(bulk().props.checked, true)
+      assert.ok(byText('将删除 2 棵工作树、0 个本地分支。', 'p'))
+      check(branch())
+      await settle()
+      assert.ok(byText('将删除 2 棵工作树、1 个本地分支。', 'p'))
+      assert.ok(byText('删除分支后，未合入的提交可能无法找回。', 'p'))
+      assert.ok(byText('请确认编辑器里的修改已保存，并提交需要保留的改动。', 'p'))
+      check(bulk(), false)
+      await settle()
+      assert.ok(buttonIn(reviewDialog(), '确认结束'))
+      assert.equal(directory(3).props.checked, false)
+      assert.equal(branch().props.checked, false, 'deselecting the directory clears the branch selection')
+      assert.equal(directory(4).props.checked, false)
+      check(bulk())
+      await settle()
+      assert.equal(ended().length, 0)
+      assert.equal(cleanup().length, 0)
+      buttonIn(reviewDialog(), '结束并清理').props.onClick()
+      await settle()
+      assert.equal(ended().length, 1)
+      assert.deepEqual(cleanup().map(({ payload }) => payload), [{ runId: id, items: [
+        { routeId: 'c', fingerprint: 'worktree-c' },
+        { routeId: 'd', fingerprint: 'worktree-d' },
+      ] }])
+      assert.ok(byText('对比已结束', 'span'))
+      assert.ok(byName('工作树清理结果'))
+      byText('重新核对').props.onClick()
+      await settle()
+      assert.equal(directory(3).props.checked, false)
+      assert.equal(branch().props.checked, false)
+      assert.equal(directory(4), undefined, 'the successful directory is not offered for retry')
+      check(directory(3))
+      await settle()
+      check(branch())
+      await settle()
+      byText('确认清理').props.onClick()
+      await settle()
+      assert.equal(ended().length, 1, 'retry does not end the comparison again')
+      assert.deepEqual(cleanup().at(-1).payload, { runId: id, items: [
+        { routeId: 'c', fingerprint: 'fresh-worktree-c', branchFingerprint: 'fresh-branch-c' },
+      ] })
+      byText('完成').props.onClick()
+      await settle()
+      const savedChat = find(byName('窗口 3 的结果'), node => node.props['aria-label'] === '打开 窗口 3')
+      assert.equal(savedChat.props.disabled, false)
+      savedChat.props.onClick()
+      await settle()
+      assert.equal(openedSessions.at(-1), 'end-session-c')
+      return
+    }
+    if (decisionOnly || piMergeOnly) {
+      unifiedHost = true
+      const project = '/standalone'
+      const main = { cwd: project, branch: 'main', head: 'main-head' }
+      const id = 'merge-shortcut-decision'
+      mergePreview = { target: main, targets: [main], targetSessionId: id, files: ['src/a.ts'],
+        commits: [{ id: 'abc12345', subject: 'Change A' }], canApply: true, fingerprint: 'decision-fingerprint' }
+      const batch = { id: 'decision-round', createdAt: date, question: '方案对比', mode: 'queue', routeIds: ['a', 'b'] }
+      const completedDispatch = (routeId, result) => ({
+        id: batch.id + '-' + routeId, broadcastId: batch.id, createdAt: date, question: batch.question, phase: 'completed', result,
+      })
+      const otherResult = { ...latest, id: 'latest-b' }
+      const decisionRun = saveProjectRun(makeRun({ id, entry: 'standalone', nativeWorkbench: true,
+        sourceSessionId: id, sourceCwd: project, layout: 'dual', question: '决策条验证',
+        broadcasts: [batch],
+        mergeTarget: { ...main, repositoryIdentity: 'repository-id' },
+        routes: [
+          { ...routeA, title: '窗口 1', branch: 'candidate-a', phase: 'completed', result: latest,
+            dispatches: [routeA.dispatches[0], completedDispatch('a', latest)] },
+          { ...routeB, title: '窗口 2', branch: 'candidate-b', phase: 'completed', result: otherResult,
+            dispatches: [completedDispatch('b', otherResult)] },
+        ] }))
+      const calls = method => requests.filter(request => request.method === method && request.payload.runId === id)
+      const mergeWindow = () => byName('合入此窗口 · 窗口 1')
+      const continueInTarget = () => byName('合入后在目标目录继续')
+      const deleteWorktree = () => byName('合入成功后删除已合入的工作树')
+      if (piMergeOnly) {
+        // Pi and DSH share the renderer, but Pi uses its own worktree recycling policy.
+        const PiWorkbench = createComparisonWorkbench(React, {
+          async request(method, payload) {
+            const reply = await globals.fetch('/' + method, { body: JSON.stringify(payload) })
+            return JSON.parse(await reply.text())
+          },
+          NativeConversation: () => null, BroadcastComposer: () => null,
+        })
+        const intent = { entry: 'standalone', key: 1, runId: id, cwd: project, nativeWorkbench: true }
+        panelComponents = new Map([['multipane', () => React.createElement(PiWorkbench, {
+          intent, onVisibleSession() {}, onOpen() {}, onExit() {},
+        })]])
+        layout.selectPanel('multipane')
+        await settle()
+        byName('合入提交到目标分支').props.onClick()
+        await settle()
+        assert.equal(continueInTarget(), undefined, 'multi-window merges cannot continue a conversation')
+        byName('合入 窗口 2').props.onChange()
+        await settle()
+        assert.equal(continueInTarget().props.checked, false)
+        assert.equal(deleteWorktree(), undefined)
+        continueInTarget().props.onChange({ currentTarget: { checked: true } })
+        await settle()
+        assert.equal(calls('comparison.git.integration.preview').at(-1).payload.continuationResultId, latest.id)
+        assert.equal(calls('comparison.git.integration.apply').length, 0)
+        byText('确认合入并继续').props.onClick()
+        await settle()
+        assert.equal(calls('comparison.git.integration.apply').length, 1)
+        assert.equal(calls('comparison.git.integration.continue').length, 1)
+        assert.equal(calls('comparison.git.integration.cleanup').length, 0)
+        assert.equal(calls('comparison.followup').length, 0)
+        return
+      }
+      savedGroups = [groupFor(decisionRun, true)]
+      layout.selectPanel('multipane')
+      await settle()
+      byName('工作台列表').props.onClick()
+      await settle()
+      find(screen, node => node.type === 'button' && node.props.title === '决策条验证').props.onClick()
+      await settle()
+      openLatestWindowResults()
+      render()
+      assert.equal(byText('采纳「窗口 1」'), undefined)
+      assert.equal(byText('采纳并合入主线'), undefined)
+      assert.ok(byName('合入提交到目标分支'))
+      change(byName('窗口 1 的结果版本'), first.id)
+      render()
+      assert.equal(mergeWindow(), undefined, 'a historical reply cannot merge the newest branch by accident')
+      assert.equal(byName('采纳 · 窗口 1'), undefined, 'a historical reply remains available to read or continue')
+      byText('返回对话').props.onClick()
+      await settle()
+      buttonIn(byName('广播输入框'), '对比本轮').props.onClick()
+      await settle()
+      assert.ok(byText(batch.question, 'h2'))
+      const decisionCard = byName('窗口 1 的结果')
+      const decisionRow = find(decisionCard, node => String(node.props?.className ?? '').includes('dsh-comparison__result-decision'))
+      assert.ok(buttonIn(decisionRow, '采纳'))
+      assert.equal(byName('合入主线并继续 · 窗口 1'), undefined)
+      assert.ok(mergeWindow())
+      mergeWindow().props.onClick()
+      await settle()
+      const preview = calls('comparison.git.integration.preview').at(-1).payload
+      assert.deepEqual(preview.routeIds, ['a'])
+      assert.equal(preview.continuationResultId, undefined)
+      assert.ok(byName('合入提交'))
+      assert.ok(byName('将合入的提交'))
+      assert.equal(byName('合入 窗口 1').props.checked, true)
+      assert.equal(byName('合入 窗口 2').props.checked, false)
+      assert.equal(continueInTarget().props.checked, false)
+      assert.equal(deleteWorktree().props.checked, false)
+      assert.ok(byText('确认合入'))
+      continueInTarget().props.onChange({ currentTarget: { checked: true } })
+      await settle()
+      assert.equal(calls('comparison.git.integration.preview').at(-1).payload.continuationResultId, latest.id)
+      assert.equal(calls('comparison.select').length, 0)
+      assert.equal(calls('comparison.git.integration.apply').length, 0)
+      byText('取消').props.onClick()
+      await settle()
+      assert.equal(projectRuns.get(id).selection, undefined)
+      assert.equal(calls('comparison.git.integration.continue').length, 0)
+      mergeWindow().props.onClick()
+      await settle()
+      assert.equal(continueInTarget().props.checked, false, 'reopening a cancelled merge resets continuation')
+      assert.equal(deleteWorktree().props.checked, false)
+      continueInTarget().props.onChange({ currentTarget: { checked: true } })
+      await settle()
+      deleteWorktree().props.onChange({ currentTarget: { checked: true } })
+      await settle()
+      byText('确认合入并继续').props.onClick()
+      await settle()
+      assert.deepEqual(requests.filter(({ method, payload }) => payload.runId === id &&
+        ['comparison.git.integration.apply', 'comparison.git.integration.continue', 'comparison.git.integration.cleanup'].includes(method))
+        .map(request => request.method),
+      ['comparison.git.integration.apply', 'comparison.git.integration.continue', 'comparison.git.integration.cleanup'])
+      assert.equal(calls('comparison.git.integration.apply')[0].payload.continuationResultId, latest.id)
+      assert.equal(calls('comparison.select').length, 0)
+      assert.equal(calls('comparison.followup').length, 0)
+      assert.ok(find(byName('窗口 1'), node => node.props['data-multipane-native-conversation'] === 'continued-' + id))
+      assert.equal(byName('采纳 · 窗口 1'), undefined)
+      assert.equal(byName('窗口 1').props['data-adopted'], true)
+      return
+    }
+    if (mergeCleanupOnly) {
+      unifiedHost = true
+      const main = { cwd: '/standalone', branch: 'main', head: 'main-head', repositoryIdentity: 'repository-id' }
+      const fixtures = ['keep', 'remove'].map(mode => {
+        const id = 'merge-cleanup-' + mode
+        return saveProjectRun(makeRun({ id, entry: 'standalone', nativeWorkbench: true, sourceSessionId: id,
+          sourceCwd: main.cwd, mergeTarget: main, layout: 'triple', question: id,
+          routes: [routeA, routeB, { ...routeB, id: 'c', sessionId: 'candidate-c', cwd: '/routes/c' }].map((route, index) => {
+            const branch = 'work/' + route.id
+            return { ...route, title: `窗口 ${index + 1}`, branch, phase: 'completed', result: latest,
+              repoRoot: route.cwd, allocatedWorktree: { path: route.cwd, branch, linked: { ready: true } } }
+          }) }))
+      })
+      savedGroups = fixtures.map(fixture => groupFor(fixture, true))
+      layout.selectPanel('multipane')
+      await settle()
+      const checkbox = () => byName('合入成功后删除已合入的工作树')
+      const openMerge = async () => {
+        byName('合入提交到目标分支').props.onClick()
+        await settle()
+        assert.ok(checkbox(), 'the batch confirmation offers a worktree cleanup choice')
+        assert.equal(checkbox().props.checked, false)
+        assert.equal(byName('合入后在目标目录继续'), undefined, 'batch merge only offers cleanup for multiple windows')
+      }
+      const cleanupCalls = () => requests.filter(({ method }) => method === 'comparison.git.integration.cleanup')
+      for (const { id } of fixtures) {
+        byName('工作台列表').props.onClick()
+        await settle()
+        find(screen, node => node.type === 'button' && node.props.title === id).props.onClick()
+        await settle()
+        await openMerge()
+        if (id.endsWith('-keep')) {
+          byText('确认合入').props.onClick()
+          await settle()
+          assert.ok(byName('已合入目标分支'))
+          assert.equal(cleanupCalls().length, 0, 'unchecked cleanup preserves the worktrees')
+          byText('完成').props.onClick()
+          await settle()
+          continue
+        }
+        checkbox().props.onChange({ currentTarget: { checked: true } })
+        await settle()
+        assert.equal(checkbox().props.checked, true)
+        byText('取消').props.onClick()
+        await settle()
+        assert.equal(requests.some(({ method, payload }) => method === 'comparison.git.integration.apply' && payload.runId === id), false)
+        assert.equal(cleanupCalls().length, 0)
+        await openMerge()
+        checkbox().props.onChange({ currentTarget: { checked: true } })
+        await settle()
+        integrationFailure = true
+        byText('确认合入').props.onClick()
+        await settle()
+        assert.equal(cleanupCalls().length, 0, 'a failed merge cannot remove any worktree')
+        byText('取消').props.onClick()
+        await settle()
+        integrationFailure = false
+        await openMerge()
+        byName('合入 窗口 3').props.onChange()
+        await settle()
+        checkbox().props.onChange({ currentTarget: { checked: true } })
+        await settle()
+        byText('确认合入').props.onClick()
+        await settle()
+        assert.ok(byName('已合入目标分支'))
+        assert.equal(cleanupCalls().length, 1)
+        const cleanupError = 'Git 已合入，工作树清理结果待核对。宿主暂时无法删除工作树。'
+        clipboardBlocked = true
+        byText('复制推送命令').props.onClick()
+        await settle()
+        assert.ok(byText('无法复制推送命令，请手动选择并复制。', 'p'))
+        assert.ok(byText(cleanupError, 'p'))
+        clipboardBlocked = false
+        byText('复制推送命令').props.onClick()
+        await settle()
+        assert.deepEqual(clipboardWrites, ['git push origin main'])
+        assert.ok(byText('已复制推送命令。', 'p'))
+        assert.ok(byText(cleanupError, 'p'))
+        byText('重试清理工作树').props.onClick()
+        await settle()
+        assert.equal(cleanupCalls().length, 2)
+        assert.ok(find(byName('保留的工作树'), node => node.type === 'li' &&
+          node.children.includes('窗口 2 · 工作树有未提交文件。')))
+        assert.ok(projectRuns.get(id).routes[0].releasedWorktree)
+        assert.equal(projectRuns.get(id).routes[0].purgedAt, undefined)
+        assert.equal(projectRuns.get(id).routes[1].releasedWorktree, undefined)
+        assert.equal(projectRuns.get(id).routes[2].releasedWorktree, undefined)
+      }
+      return
+    }
+    if (orderOnly) {
+      unifiedHost = true
+      const id = 'reorder-panes'
+      const reorderRun = saveProjectRun(makeRun({ id, entry: 'standalone', nativeWorkbench: true, sourceAtSeq: -1,
+        sourceSessionId: id, sourceCwd: '/standalone', layout: 'triple',
+        routes: [...standaloneRoutes, {...standaloneRoutes[1], id: 'c'}].map((route, index) =>
+          ({...route, title: `窗口 ${index + 1}`, sessionId: `${id}-${index}`})) }))
+      savedGroups = [groupFor(reorderRun, true)]
+      const open = async () => {
+        menuSessionId = reorderRun.routes[0].sessionId
+        await settle()
+        assert.ok(sessionMenuItem.children.includes('打开所属工作台'))
+        sessionMenuItem.props.onClick()
+        await settle()
+        assert.equal(byName('请外援工作台').props['data-comparison-run'], reorderRun.id)
+      }
+      await open()
+      const grid = () => find(screen, node => node.props.className === 'dsh-multipane__grid' && node.props['data-layout'] === 'triple')
+      const panes = () => grid().children.filter(child => child?.type === 'article')
+      const orderingRequests = () => requests.filter(({ method }) => method === 'comparison.workbench.window.order')
+      const retentions = [...retained]
+      const displayed = () => panes().map(pane => pane.props['data-pane-order-id'])
+      const handle = () => byName('调整 窗口 3 的位置')
+      const pointer = (clientX, clientY) => ({ clientX, clientY, isPrimary: true, pointerId: 1, button: 0, preventDefault() {},
+        currentTarget: { focus() {}, setPointerCapture() {} } })
+      assert.deepEqual(displayed(), ['a', 'b', 'c'])
+      grid().props.ref.current = { getBoundingClientRect: () => ({left: 0, top: 0, right: 900, bottom: 400}) }
+      for (const [index, id] of displayed().entries()) paneBounds.set(id,
+        {left: index * 300, right: (index + 1) * 300, top: 0, bottom: 400, width: 300, height: 400})
+      const header = find(panes()[2], child => child.type === 'header')
+      assert.equal(header.props.onPointerDown, undefined)
+      assert.ok(handle())
+      handle().props.onPointerDown(pointer(750, 20))
+      handle().props.onPointerMove(pointer(50, 200))
+      await settle()
+      assert.equal(panes()[0].props['data-pane-order-edge'], 'before-inline')
+      assert.equal(orderingRequests().length, 0)
+      handle().props.onPointerUp(pointer(50, 200))
+      await settle()
+      assert.deepEqual(displayed(), ['c', 'a', 'b'])
+      assert.deepEqual(orderingRequests().at(-1).payload,
+        {runId: reorderRun.id, expectedWindowIds: ['a', 'b', 'c'], windowIds: ['c', 'a', 'b']})
+      assert.deepEqual(retained, retentions, 'moving panes keeps the native session components mounted')
+      assert.deepEqual(projectRuns.get(reorderRun.id).routes, reorderRun.routes)
+      handle().props.onKeyDown({ key: 'ArrowRight', preventDefault() {}, stopPropagation() {} })
+      await settle()
+      assert.deepEqual(displayed(), ['a', 'c', 'b'])
+      layout.selectPanel(null)
+      await settle()
+      await open()
+      assert.deepEqual(displayed(), ['a', 'c', 'b'])
+      return
+    }
+    if (mergeOnly) {
+      unifiedHost = true
+      const project = '/standalone'
+      const release = { cwd: '/release-worktree', branch: 'release', head: 'abcdef012345' }
+      const main = { cwd: project, branch: 'main', head: 'main-head' }
+      const scenarios = ['cancel', 'continue', 'open-target', 'conflict', 'retry', 'recovered', 'advanced', 'legacy', 'stale-adoption']
+      const fixtures = scenarios.map(scenario => {
+        const id = 'merge-shortcut-' + scenario
+        const selection = { routeId: 'a', sessionId: routeA.sessionId, decisionId: 'old-decision' }
+        const oldReceipt = { id: 'legacy-receipt', routeId: 'a', decisionId: selection.decisionId, status: 'applied',
+          continueInTarget: true, appliedAt: date, source: { cwd: routeA.cwd, branch: 'candidate-a', head: 'source-head' }, target: release }
+        return saveProjectRun(makeRun({ id, entry: 'standalone', nativeWorkbench: true, sourceSessionId: id,
+          sourceCwd: project, layout: 'dual', question: id, mergeTarget: {...main, repositoryIdentity: 'repository-id'},
+          ...(scenario === 'legacy' ? {selection, merges: [oldReceipt]} : {}),
+          routes: [{ ...routeA, title: '窗口 1', branch: 'candidate-a' },
+            { ...routeB, title: '窗口 2', cwd: release.cwd, sessionId: 'merge-target-session' }] }))
+      })
+      savedGroups = fixtures.map(fixture => groupFor(fixture, true))
+      layout.selectPanel('multipane')
+      await settle()
+      for (const current of fixtures) {
+        const id = current.id
+        const calls = op => requests.filter(item => item.method === op && item.payload.runId === id)
+        const open = async () => {
+          byName('工作台列表').props.onClick()
+          await settle()
+          find(screen, node => node.type === 'button' && node.props.title === id).props.onClick()
+          await settle()
+        }
+        await open()
+        if (id.endsWith('-legacy')) {
+          byText('查看对话接续').props.onClick()
+          await settle()
+          byText('接续到目标目录').props.onClick()
+          await settle()
+          assert.equal(calls('comparison.git.merge.continue').length, 1)
+          assert.equal(calls('comparison.git.integration.apply').length, 0)
+          continue
+        }
+        if (id.endsWith('-stale-adoption')) {
+          byName('采纳 · 窗口 1').props.onClick()
+          await settle()
+          await confirmPaneAdoption()
+          assert.equal(byText('按当前进度继续'), undefined)
+          assert.equal(calls('comparison.select').at(-1).payload.continueCurrent, true)
+          assert.equal(projectRuns.get(id).selection.sessionId, routeA.sessionId)
+          assert.equal(calls('comparison.git.integration.preview').length, 0)
+          continue
+        }
+        mergePreview = { target: main, targets: [main, release], targetSessionId: 'merge-target-session',
+          files: ['src/a.ts'], commits: [{id: 'abc12345', subject: 'Change A'}] }
+        conflictPreview = false
+        const focusedBefore = focusedPane
+        const recipientsBefore = ['窗口 1','窗口 2'].map(title => byName('选中 ' + title + ' 作为广播对象')?.props.checked)
+        assert.equal(byName('合入并继续对话 · 窗口 1'), undefined)
+        // Merge is decided on the result page: the card keeps it under 更多.
+        openLatestWindowResults()
+        await settle()
+        const card = byName('窗口 1 的结果')
+        const mergeButton = byName('合入此窗口 · 窗口 1')
+        assert.ok(find(card, node => node === mergeButton), 'the merge action lives on the result card')
+        mergeButton.props.onClick()
+        await settle()
+        assert.ok(byName('将合入的提交'))
+        assert.ok(byName('改动文件'))
+        conflictPreview = id.endsWith('-conflict')
+        change(byName('合入到分支'), 'release')
+        await settle()
+        assert.equal(byName('目标分支目录').children[0], release.cwd)
+        assert.equal(calls('comparison.select').length, 0)
+        assert.equal(calls('comparison.git.integration.apply').length, 0)
+        assert.equal(calls('comparison.git.integration.preview').at(-1).payload.continuationResultId, undefined)
+        if (id.endsWith('-cancel')) {
+          byText('取消').props.onClick()
+          await settle()
+          assert.equal(projectRuns.get(id).selection, undefined)
+          assert.equal(focusedPane, focusedBefore)
+          byText('返回对话').props.onClick()
+          render()
+          assert.deepEqual(['窗口 1','窗口 2'].map(title => byName('选中 ' + title + ' 作为广播对象')?.props.checked), recipientsBefore)
+          continue
+        }
+        if (conflictPreview) {
+          assert.ok(byName('冲突文件'))
+          assert.ok(byText('确认合入').props.disabled)
+          change(byName('处理窗口与模型'), 'pick-model')
+          render()
+          byText('在窗口准备处理').props.onClick()
+          await settle()
+          assert.equal(calls('comparison.git.integration.apply').length, 0)
+          layout.selectPanel(null)
+          await settle()
+          layout.selectPanel('multipane')
+          await settle()
+          await open()
+          conflictPreview = false
+          byText('重新预检合并').props.onClick()
+          await settle()
+          assert.deepEqual(calls('comparison.git.integration.preview').at(-1).payload.merge, {targetBranch: 'release', targetCwd: release.cwd})
+        }
+        byText('确认合入').props.onClick()
+        await settle()
+        assert.ok(byName('已合入目标分支'))
+        assert.equal(projectRuns.get(id).selection, undefined)
+        assert.equal(calls('comparison.git.integration.apply').length, 1)
+        assert.equal(calls('comparison.git.integration.continue').length, 0)
+        if (id.endsWith('-open-target')) {
+          byText('打开目标会话').props.onClick()
+          await settle()
+          assert.equal(projectRuns.get(id).selection, undefined)
+          assert.equal(calls('comparison.git.integration.continue').length, 0)
+          continue
+        }
+        if (id.endsWith('-advanced')) {
+          byText('核对当前目标提交').props.onClick()
+          await settle()
+          assert.equal(byName('当前目标提交').children[0], advancedMergeHead)
+          byText('确认在此提交接续').props.onClick()
+        } else byText('接续到目标目录').props.onClick()
+        await settle()
+        if (id.endsWith('-retry')) {
+          assert.ok(byText('Git 已合入，对话接续未完成。原窗口任务仍在运行。', 'p'))
+          byText('完成').props.onClick()
+          await settle()
+          layout.selectPanel(null)
+          await settle()
+          layout.selectPanel('multipane')
+          await settle()
+          await open()
+          byText('查看对话接续').props.onClick()
+          await settle()
+          byText('接续到目标目录').props.onClick()
+          await settle()
+        }
+        assert.equal(calls('comparison.git.integration.apply').length, 1)
+        assert.equal(calls('comparison.git.integration.continue').length, id.endsWith('-retry') ? 2 : 1)
+        assert.equal(calls('comparison.followup').length, 0)
+        assert.ok(find(byName('窗口 1'), node => node.props['data-multipane-native-conversation'] === 'continued-' + id))
+      }
+      return
+    }
     let finishStandaloneOpen
     openStandaloneResponse = new Promise((resolve) => { finishStandaloneOpen = resolve })
     layout.selectPanel('multipane')
     await settle()
-    assert.equal(byName('方案对比工作台').props['data-comparison-entry'], 'standalone')
+    assert.equal(byName('请外援工作台').props['data-comparison-entry'], 'standalone')
     assert.equal(byName('主线'), undefined)
     assert.equal(byName('对比问题'), undefined)
     assert.deepEqual(requests.find(({ method }) => method === 'comparison.standalone.prepare').payload,
@@ -761,11 +2550,45 @@ test('sidebar presets reopen independently while task actions and notifications 
     layout.selectPanel('multipane')
     await settle()
     assert.equal(requests.filter(({ method }) => method === 'comparison.standalone.open').length, 1)
+    assertLaunchWarning(false)
     finishStandaloneOpen()
     await settle()
-    assert.equal(byName('方案对比工作台').props['data-comparison-run'], standaloneRun.id)
+    assert.equal(byName('请外援工作台').props['data-comparison-run'], standaloneRun.id)
     assert.equal(requests.find(({ method }) => method === 'comparison.standalone.open').payload.layout, 'dual')
     assert.equal(requests.find(({ method }) => method === 'comparison.standalone.open').payload.slots, undefined)
+    const pollRequests = () => requests.filter(({ method, payload }) => payload.runId === standaloneRun.id &&
+      (method === 'comparison.get' || method === 'comparison.git.status'))
+    const beforeHide = pollRequests().length
+    document.visibilityState = 'hidden'
+    document.dispatchEvent(new Event('visibilitychange'))
+    await [...intervals.values()].at(-1)()
+    await [...gitStatusIntervals.values()].at(-1)()
+    await settle()
+    assert.equal(pollRequests().length, beforeHide, 'a hidden page skips both workbench polls')
+    document.visibilityState = 'visible'
+    document.dispatchEvent(new Event('visibilitychange'))
+    await settle()
+    assert.deepEqual(pollRequests().slice(beforeHide).map(request => request.method).sort(), ['comparison.get', 'comparison.git.status'],
+      'both reads resume without waiting for their timers')
+    assertLaunchWarning(true)
+    advanceTime(6000)
+    standaloneRun = { ...standaloneRun, phase: 'running' }
+    const readsBeforeWarningPoll = requests.length
+    await [...intervals.values()].at(-1)()
+    await settle()
+    assert.ok(requests.slice(readsBeforeWarningPoll).some(({ method, payload }) =>
+      method === 'comparison.get' && payload.runId === standaloneRun.id))
+    assertLaunchWarning(true)
+    advanceTime(999)
+    render()
+    assertLaunchWarning(true)
+    advanceTime(1)
+    render()
+    assertLaunchWarning(false)
+    standaloneRun = { ...standaloneRun, phase: 'ready' }
+    await [...intervals.values()].at(-1)()
+    await settle()
+    assertLaunchWarning(false)
     assert.deepEqual(retained, ['standalone-a', 'standalone-b'])
     assert.match(byName('窗口 1 的工作树').props.title, /独立工作树.*\/standalone\/a/)
     assert.match(byName('窗口 2 的工作树').props.title, /独立工作树.*\/standalone\/b/)
@@ -775,10 +2598,10 @@ test('sidebar presets reopen independently while task actions and notifications 
     assert.ok(byName('窗口 1 的工作树详情'))
     assert.deepEqual(byName('工作目录路径').children, ['/standalone/a'])
     // A missing clipboard API must leave a selectable path and an actionable error.
-    await byText('复制目录').props.onClick()
+    await byName('复制目录').props.onClick()
     render()
     assert.ok(byText('复制失败，请选中上方路径手动复制。', 'p'))
-    byText('工作树设置').props.onClick()
+    byName('工作树设置').props.onClick()
     await settle()
     assert.equal(byName('窗口 1 的工作树详情'), undefined)
     assert.ok(byName('工作树位置'))
@@ -789,36 +2612,91 @@ test('sidebar presets reopen independently while task actions and notifications 
       'directory inspection must not change session or workspace')
     byName('窗口 2 的工作树').props.onClick()
     await settle()
-    assert.equal(byText('使用项目目录').props.disabled, false)
+    assert.equal(byName('使用项目目录').props.disabled, false)
     assert.equal(byText('新建工作树').props.disabled, false)
-    byText('选择已有工作树').props.onClick()
-    render()
-    byText('feature/review').props.onClick()
+    const selectableTrees = byName('切换工作目录')
+    assert.deepEqual(selectableTrees.children.map(row => row.props.key), ['/standalone/b', '/standalone', '/existing-feature'])
+    assert.equal(selectableTrees.children[0].props['aria-current'], 'true')
+    assert.ok(find(selectableTrees.children[0], node => node.props.title === '当前工作树'))
+    assert.ok(find(selectableTrees.children[0], node => node.type === 'small' && node.children.includes('当前窗口')))
+    // A tree another window already works in is labelled before choosing it.
+    assert.match(byName('feature/review · 正在被「窗口 1」使用').props.title, /共用时，文件改动会互相影响。/)
+    byName('feature/review · 正在被「窗口 1」使用').props.onClick()
     await settle()
     assert.ok(byText('该工作树仍被其他会话使用。', 'p'))
     assert.match(byName('窗口 2 的工作树').props.title, /\/standalone\/b/)
-    byText('feature/review').props.onClick()
+    byName('feature/review · 正在被「窗口 1」使用').props.onClick()
     await settle()
     assert.ok(find(byName('窗口 2 的工作树'), (node) => node.type === 'span' && node.children.includes('feature/review')))
     assert.equal(byName('窗口 2 的工作树详情'), undefined)
+    worktreeOptions = {git: true, projectWorktree: '/standalone',
+      worktrees: [{path: '/standalone', branch: 'main'}, {path: '/existing-feature', branch: 'feature/review'}],
+      branches: ['main', 'feature/review', 'release', 'reserved-continuation'], resumableBranches: ['reserved-continuation']}
+    worktreeGitStatus = { 'standalone-b-worktree-2': { branch: 'feature/review', changed: 1, conflicts: 0, files: [] } }
+    await [...gitStatusIntervals.values()].at(-1)()
+    await settle()
+    const beforeBranch = requests.length
+    byName('窗口 2 的工作树').props.onClick()
+    await settle()
+    const treeChooserBody = find(byName('窗口 2 的工作树详情'), node => node.props.className === 'dsh-comparison__worktree-body')
+    assert.ok(find(treeChooserBody, node => node.props['aria-label'] === '切换工作目录'))
+    assert.ok(find(treeChooserBody, node => node.props['aria-label'] === '在当前目录切换 Git 分支'))
+    assert.ok(byText('切换工作目录', 'div'))
+    assert.ok(byText('在当前目录切换 Git 分支', 'div'))
+    assert.equal(byName('选择本地分支'), undefined)
+    assert.equal(byName('切换当前工作树的分支'), undefined)
+    assert.equal(byName('返回工作树列表'), undefined)
+    const localBranchRows = () => byName('在当前目录切换 Git 分支').children.filter(node => node.type === 'li')
+    const releaseBranch = () => find(localBranchRows().find(row => row.props.key === 'release'), node => node.type === 'button')
+    assert.deepEqual(localBranchRows().map(row => row.props.key), ['release', 'reserved-continuation'],
+      'branches checked out in worktrees stay in the worktree list')
+    assert.equal(find(byName('在当前目录切换 Git 分支'), node => String(node.props['aria-label']).startsWith('删除工作树目录 ')), undefined)
+    assert.equal(releaseBranch().props.disabled, true)
+    assert.deepEqual(requests.slice(beforeBranch).map(({method}) => method), ['comparison.worktree.list'],
+      'opening the combined chooser only reads the list')
+    worktreeGitStatus = {}
+    await [...gitStatusIntervals.values()].at(-1)()
+    await settle()
+    assert.equal(releaseBranch().props.disabled, false)
+    assert.equal(byName('reserved-continuation').props.disabled, true)
+    assert.ok(byText('续聊保留', 'small'))
+    releaseBranch().props.onClick()
+    await settle()
+    assert.ok(byText('当前工作树有未提交改动。', 'p'))
+    assert.ok(byName('切换工作目录'))
+    assert.ok(byName('在当前目录切换 Git 分支'))
+    assert.match(byName('窗口 2 的工作树').props.title, /feature\/review.*\/existing-feature/)
+    releaseBranch().props.onClick()
+    await settle()
+    assert.equal(requests.at(-1).method, 'comparison.worktree.branch')
+    assert.equal(byName('窗口 2 的工作树详情'), undefined)
+    assert.match(byName('窗口 2 的工作树').props.title, /release.*\/existing-feature/)
+    assert.equal(standaloneRun.routes[1].sessionId, 'standalone-b-worktree-2')
+    worktreeOptions = undefined
     assert.equal(byName('双格布局').props['aria-pressed'], true)
     assert.deepEqual(byName('窗口布局').children.map((node) => node.props['data-layout-preset']),
       ['single', 'dual', 'triple', 'quad', 'hexa'])
-    const requestsBeforeLayout = requests.length
-    for (const [label, preset] of [['三格', 'triple'], ['四格', 'quad'], ['六格', 'hexa'], ['双格', 'dual']]) {
-      byName(label + '布局').props.onClick()
-      render()
-      assert.equal(byName(label + '布局').props['aria-pressed'], true)
-      const layoutGrid = find(screen, (node) => node.props['data-layout'] === preset)
-      assert.ok(layoutGrid)
-      assert.equal(layoutGrid.children.filter((node) => node?.type === 'article' && !node.props.hidden).length,
-        2)
-      assert.deepEqual(retained, ['standalone-a', 'standalone-b', 'standalone-b-worktree-2'])
-    }
-    assert.equal(requests.length, requestsBeforeLayout, 'legacy layouts remain available without changing the original sessions')
+    // Layout buttons only change the pane count once the workbench can manage
+    // windows (a live native run). This stored run has no merge/adoption state, so
+    // the layout stays at the persisted two-window arrangement.
+    assert.equal(byName('双格布局').props['aria-pressed'], true)
     assert.ok(byName('广播消息'))
+    assert.equal(byName('广播记录'), undefined)
+    assert.equal(byText('对比本轮'), undefined)
     change(byName('广播消息'), 'First standalone question')
     render()
+    const collapse = find(byName('广播输入框'), (node) => node.props['aria-label'] === '收起广播栏')
+    assert.equal(collapse.props.type, 'button')
+    assert.equal(collapse.props['aria-expanded'], true)
+    collapse.props.onClick()
+    render()
+    assert.equal(byName('广播输入框'), undefined)
+    assert.equal(requests.some(({ method }) => method === 'comparison.followup'), false)
+    const expand = find(screen, (node) => node.type === 'button' && node.props.title === '展开底部广播栏，给多个窗口发同一条消息')
+    assert.equal(expand.props['aria-expanded'], false)
+    expand.props.onClick()
+    render()
+    assert.equal(byName('广播消息').props.value, 'First standalone question')
     byName('广播输入框').props.onSubmit({ preventDefault() {} })
     await settle()
     const { clientRequestId: standaloneSubmission, attachments: standaloneAttachments, ...standalonePayload } =
@@ -827,73 +2705,44 @@ test('sidebar presets reopen independently while task actions and notifications 
     assert.deepEqual(standaloneAttachments, [])
     assert.deepEqual(standalonePayload,
       { runId: standaloneRun.id, routeIds: ['a', 'b'], text: 'First standalone question', mode: 'queue' })
-    byName('转到原生停止控件 · 窗口 2').props.onClick()
-    await settle()
-    assert.equal(focusedPane, '停止 窗口 2')
-    assert.equal(requests.some(({ method }) => method === 'comparison.cancel'), false)
-    byText('结果').props.onClick()
+    openLatestWindowResults()
     render()
-    const standaloneOrigin = byText('独立工作台 · ', 'span')
+    assert.ok(byText('独立工作台', 'span'))
     assert.ok(byText('abcdef0123', 'code'))
-    assert.equal(standaloneOrigin.children.includes(' · 来源位置 -1'), false)
-    byName('清理工作树').props.onClick()
-    await settle()
-    assert.ok(byText('路线仍在执行', 'span'))
-    assert.ok(byText('2 个文件 · 4.0 KiB', 'span'))
-    assert.ok(byText('/standalone/a', 'code'))
-    assert.equal(requests.some(({ method }) => method === 'comparison.cleanup.apply'), false)
-    byText('确认回收 1 个目录 · 4.0 KiB').props.onClick()
-    await settle()
+    // Cleanup needs an adopted or dismissed run; this run has neither, so the
+    // standalone workbench no longer offers worktree cleanup here.
+    assert.equal(byName('清理工作树'), undefined)
     assert.ok(byText('独立路线结果', 'div'))
-    assert.equal(byName('打开 窗口 1').props.disabled, true)
-    assert.equal(byText('从此结果另开').props.disabled, false)
-    byName('恢复 窗口 1 的目录').props.onClick()
-    await settle()
-    assert.equal(byName('打开 窗口 1').props.disabled, false)
-    byText('确认回收 1 个目录 · 4.0 KiB').props.onClick()
-    await settle()
-    byName('永久删除 窗口 1 的目录').props.onClick()
-    render()
-    assert.ok(byText('永久删除这棵工作树及未合入的文件，无法恢复。聊天记录和已合入主线的成果保留。', 'p'))
-    assert.equal(requests.some(({ method }) => method === 'comparison.cleanup.purge'), false)
-    byText('确认永久删除').props.onClick()
-    await settle()
-    assert.ok(byText('请重新预览，核对目录状态。', 'p'))
-    byName('清理工作树').props.onClick()
-    await settle()
-    assert.equal(byName('恢复 窗口 1 的目录'), undefined)
-    assert.equal(byName('永久删除 窗口 1 的目录'), byText('继续永久删除'))
-    byText('继续永久删除').props.onClick()
-    render()
-    assert.ok(byText('将继续永久删除剩余文件。目录已不完整，无法恢复。', 'p'))
-    assert.equal(requests.filter(({ method }) => method === 'comparison.cleanup.purge').length, 1)
-    byText('确认永久删除').props.onClick()
-    await settle()
-    assert.ok(byText('独立路线结果', 'div'))
-    assert.equal(byName('打开 窗口 1').props.disabled, true)
-    assert.equal(byName('恢复 窗口 1 的目录'), undefined)
 
     byName('设置').props.onClick()
     await settle()
     assert.equal(byName('默认工作目录'), undefined)
     assert.equal(byName('固定工作目录'), undefined)
     assert.equal(byName('当前工作空间'), undefined)
-    assert.equal(byName('启动布局').props.value, 'dual')
-    change(byName('启动布局'), 'quad')
+    assert.equal(byName('首次使用的布局').props.value, 'dual')
+    change(byName('首次使用的布局'), 'quad')
     byName('四格模型').props.onClick()
     render()
     assert.equal(byName('窗口 4 默认模型').props.value, '')
     change(byName('窗口 3 默认模型'), JSON.stringify(['provider', 'alpha']))
     byText('高级').props.onClick()
     render()
+    // Collaboration checkboxes live in the 高级 tab for a native workbench (already
+    // opened above); verify them here.
     const collaboration = (label) => find(byName('对比设置'), (node) => node.type === 'label' && node.children.includes(label)).children[0]
-    assert.equal(collaboration('采用后收起其他窗口').props.checked, true)
-    assert.equal(collaboration('采用后取消其他窗口的待发广播').props.checked, false)
-    assert.equal(collaboration('完成后提醒回收未采用的工作树').props.checked, false)
-    collaboration('采用后取消其他窗口的待发广播').props.onChange({ currentTarget: { checked: true } })
-    collaboration('完成后提醒回收未采用的工作树').props.onChange({ currentTarget: { checked: true } })
-    assert.equal(byName('Agent 发起'), undefined)
-    byText('任务内唤起').props.onClick()
+    assert.equal(collaboration('采纳后取消其他窗口的待发广播').props.checked, false)
+    assert.equal(collaboration('完成后提醒清理未采纳的工作树').props.checked, false)
+    collaboration('采纳后取消其他窗口的待发广播').props.onChange({ currentTarget: { checked: true } })
+    collaboration('完成后提醒清理未采纳的工作树').props.onChange({ currentTarget: { checked: true } })
+    // "管理预设" opens the advanced preset editor for a native workbench.
+    byText('任务内请外援').props.onClick()
+    render()
+    assert.equal(byName('Agent 发起时').props.value, 'direct')
+    assert.deepEqual(byName('Agent 发起时').children.map(option => option.props.value), ['ask', 'direct'])
+    change(byName('Agent 发起时'), 'ask')
+    render()
+    assert.equal(byName('Agent 发起时').props.value, 'ask')
+    byText('管理预设').props.onClick()
     render()
     byText('新增预设').props.onClick()
     render()
@@ -911,13 +2760,20 @@ test('sidebar presets reopen independently while task actions and notifications 
     change(byName('预设名称'), '团队配置')
     change(byName('窗口 1 名称'), '性能复核')
     change(byName('预设验收命令'), '')
+    // The default-preset selector is on the task tab, not the advanced editor.
+    byText('任务内请外援').props.onClick()
+    render()
     change(byName('任务内默认预设'), copiedPresetId)
+    byText('任务内请外援').props.onClick()
+    render()
+    byText('管理预设').props.onClick()
+    render()
     change(byName('编辑预设'), 'preset')
     render()
     byText('删除预设').props.onClick()
     render()
     assert.equal(byName('独立默认预设'), undefined)
-    assert.equal(byName('任务内默认预设').props.value, copiedPresetId)
+    // Still inside the advanced preset editor; verify the retained selections.
     assert.equal(byName('编辑预设').props.value, obsoletePreset.id)
     assert.ok(byText('provider / retired · 不可用', 'option'))
     change(byName('窗口 1 名称'), '旧版复核')
@@ -931,11 +2787,13 @@ test('sidebar presets reopen independently while task actions and notifications 
     byText('高级').props.onClick()
     render()
     assert.ok(byText('已开始的轮次会继续运行。', 'small'))
-    assert.ok(byText('未采用的工作树默认保留，回收前需确认。', 'small'))
+    assert.ok(byText('未采纳的工作树默认保留，删除前需确认。', 'small'))
     byText('保存设置').props.onClick()
     await settle()
     assert.ok(byText('设置暂未保存', 'span'))
-    byText('任务内唤起').props.onClick()
+    byText('任务内请外援').props.onClick()
+    render()
+    byText('管理预设').props.onClick()
     render()
     change(byName('编辑预设'), copiedPresetId)
     render()
@@ -944,7 +2802,7 @@ test('sidebar presets reopen independently while task actions and notifications 
     byText('保存设置').props.onClick()
     await settle()
     assert.equal(byName('对比设置'), undefined)
-    assert.equal(byName('方案对比工作台').props['data-maximized'], undefined)
+    assert.equal(byName('请外援工作台').props['data-maximized'], undefined)
     assert.equal(standaloneSettings.worktree.directory, '/worktree-root')
     assert.equal(standaloneSettings.worktree.nameTemplate, '{window}-{date}')
     assert.equal(standaloneSettings.stopOthersOnSelect, true)
@@ -955,7 +2813,9 @@ test('sidebar presets reopen independently while task actions and notifications 
       { title: '旧版复核', model: oldModel, instruction: '' })
     byName('设置').props.onClick()
     await settle()
-    byText('任务内唤起').props.onClick()
+    byText('任务内请外援').props.onClick()
+    render()
+    byText('管理预设').props.onClick()
     render()
     change(byName('编辑预设'), obsoletePreset.id)
     render()
@@ -969,8 +2829,9 @@ test('sidebar presets reopen independently while task actions and notifications 
     render()
     byText('新建工作台').props.onClick()
     await settle()
-    assert.equal(byName('方案对比工作台').props['data-comparison-run'], 'fresh-workbench')
-    assert.equal(byName('方案对比工作台').props['data-maximized'], undefined)
+    assert.equal(byName('请外援工作台').props['data-comparison-run'], 'fresh-workbench')
+    assertLaunchWarning(false)
+    assert.equal(byName('请外援工作台').props['data-maximized'], undefined)
     assert.equal(byName('窗口 1 名称'), undefined)
     assert.equal(byName('共同验收命令'), undefined)
     assert.equal(byName('配置窗口'), undefined)
@@ -991,177 +2852,325 @@ test('sidebar presets reopen independently while task actions and notifications 
     render()
     layout.selectPanel('multipane')
     await settle()
-    assert.equal(byName('方案对比工作台').props['data-comparison-run'], standaloneRun.id)
-    assert.equal(byName('方案对比工作台').props['data-maximized'], undefined)
+    assert.equal(byName('请外援工作台').props['data-comparison-run'], standaloneRun.id)
+    assert.equal(byName('请外援工作台').props['data-maximized'], undefined)
     assert.equal(requests.filter(({ method }) => method === 'comparison.standalone.open').length, opensBeforeResume)
+    assertLaunchWarning(false)
+
+    const previousTaskRun = run
+    layout.selectPanel(null)
+    render()
+    advanceTime(1)
+    run = notice = makeRun({ id: 'agent-dirty-start', entry: 'task', trigger: 'tool', nativeWorkbench: true,
+      sourceSessionId: activeSession, phase: 'waiting_layout', pendingLayout: 'dual', routes: [],
+      gitWarning: 'dirty', createdAt: new Date(time).toISOString() })
+    await [...intervals.values()][0]()
+    await settle()
+    assert.equal(selectedPanel, 'multipane')
+    assert.equal(byName('请外援工作台').props['data-comparison-run'], 'agent-dirty-start')
+    assert.ok(byName('确认窗口布局'))
+    assertLaunchWarning(false)
+    byText('确认并开始').props.onClick()
+    await settle()
+    assert.equal(run.phase, 'ready')
+    assertLaunchWarning(true)
+    advanceTime(7000)
+    render()
+    assertLaunchWarning(false)
+    layout.selectPanel(null)
+    render()
+    advanceTime(1)
+    run = notice = makeRun({ id: 'agent-dirty-ready', entry: 'task', trigger: 'tool', nativeWorkbench: true,
+      sourceSessionId: activeSession, phase: 'ready', sourceAtSeq: 1, gitWarning: 'dirty', createdAt: new Date(time).toISOString() })
+    await [...intervals.values()][0]()
+    await settle()
+    assert.equal(byName('请外援工作台').props['data-comparison-run'], 'agent-dirty-ready')
+    assertLaunchWarning(true)
+    byName('关闭未提交改动提示').props.onClick()
+    render()
+    assertLaunchWarning(false)
+    await [...intervals.values()].at(-1)()
+    await settle()
+    assertLaunchWarning(false)
+    notice = undefined
+    run = previousTaskRun
+    layout.selectPanel(null)
+    render()
 
     assert.equal(command.label(), '请外援')
     command.ui.run({ sessionId: 'B' })
     await settle()
-    assert.equal(selectedPanel, 'multipane-task')
+    assert.equal(selectedPanel, 'multipane')
+    assert.equal(byName('请外援工作台').props['data-source-session-id'], 'B')
+    layout.selectPanel(null)
+    render()
     layout.selectPanel('multipane')
     await settle()
-    assert.equal(byName('方案对比工作台').props['data-comparison-run'], standaloneRun.id)
+    assert.equal(byName('请外援工作台').props['data-comparison-run'], standaloneRun.id)
     assert.equal(requests.filter(({ method }) => method === 'comparison.standalone.open').length, opensBeforeResume)
+
+    const unbornSubdir = '/unborn-git-workbench/subdir'
+    gitStates.set(unbornSubdir, { status: 'unborn', cwd: unbornSubdir, root: '/unborn-git-workbench' })
+    initialPreviewFiles.set(unbornSubdir, [])
+    initialPreviewGate = new Promise((resolve) => { releaseInitialPreview = resolve })
+    projectMenu.resolve({ path: unbornSubdir })[0].run()
+    await settle()
+    assert.ok(byName('创建首个 Git 提交'))
+    releaseInitialPreview()
+    initialPreviewGate = undefined
+    await settle()
+    assert.ok(byName('创建首个 Git 提交'))
+    assert.equal(byText('创建首个提交并打开'), undefined, 'a subdirectory with no candidates hands the next step over')
+    assert.equal(byText('从仓库根目录打开').props.disabled, false, 'the recoverable next step is the primary action')
+    assert.equal(byText('重新检查 Git').props.disabled, false)
+    assert.equal(byText('仅打开对话'), undefined)
+
+    byText('取消').props.onClick()
+    await settle()
+    initialPreviewFiles.set(unbornSubdir, [
+      { path: 'root.txt', selected: true }, { path: 'subdir-other/file', selected: true },
+      { path: 'subdir/readme', selected: true },
+    ])
+    projectMenu.resolve({ path: unbornSubdir })[0].run()
+    await settle()
+    assert.equal(byText('创建首个提交并打开').props.disabled, false)
+    assert.ok(byText('将把 3 个文件纳入首个本地提交，再创建工作树。', 'p'))
+    openInitialCommitFiles()
+    const subdirFile = find(byName('首个提交的文件'), node => node.type === 'label' &&
+      node.children.some(child => child?.type === 'code' && child.children.includes('subdir/readme')))
+    find(subdirFile, node => node.type === 'input').props.onChange({ currentTarget: { checked: false } })
+    render()
+    assert.equal(byText('创建首个提交并打开').props.disabled, true, 'root and sibling files cannot populate this worktree subdirectory')
+    byText('取消').props.onClick()
+    await settle()
+
+    gitStates.set(emptyGitRoot, { status: 'missing', cwd: emptyGitRoot, root: emptyGitRoot })
+    projectMenu.resolve({ path: emptyGitRoot })[0].run()
+    await settle()
+    openInitialCommitFiles()
+    byText('清空').props.onClick()
+    render()
+    assert.equal(byText('初始化 Git 并打开').props.disabled, true, 'clearing a nonempty preview does not allow an empty commit')
+    byText('取消').props.onClick()
+    await settle()
+    initialPreviewFiles.set(emptyGitRoot, [])
+    projectMenu.resolve({ path: emptyGitRoot })[0].run()
+    await settle()
+    assert.ok(byName('初始化 Git'))
+    assert.ok(byText('将创建一个空的本地提交，再创建工作树。', 'p'))
+    assert.equal(byText('查看或调整文件'), undefined)
+    assert.equal(byName('首个提交的文件'), undefined)
+    assert.equal(byText('仅打开对话'), undefined)
+    const initialCommit = byText('初始化 Git 并打开')
+    assert.equal(initialCommit.props.disabled, false)
+    const beforeEmptyCommit = requests.length
+    initialCommit.props.onClick()
+    await settle()
+    const writes = requests.slice(beforeEmptyCommit).filter(({ method }) =>
+      method === 'comparison.git.initial.commit' || method === 'comparison.standalone.open')
+    assert.deepEqual(writes.map(({ method }) => method), ['comparison.git.initial.commit', 'comparison.standalone.open'])
+    assert.deepEqual(writes[0].payload, { cwd: emptyGitRoot, fingerprint: 'initial-files', paths: [] })
+    assert.equal(writes[1].payload.cwd, emptyGitRoot)
+    assert.equal(writes[1].payload.chatOnly, undefined)
+    assert.equal(byName('初始化 Git'), undefined)
+    assert.equal(byName('请外援工作台').props['data-comparison-run'], projectRun.id)
+
+    const adoptedPane = projectRun.routes[1]
+    saveProjectRun({ ...projectRun, selection: { routeId: adoptedPane.id, sessionId: adoptedPane.sessionId } })
+    await [...intervals.values()].at(-1)()
+    await settle()
+    const workbenchHeader = () => find(byName('请外援工作台'), node =>
+      node.type === 'header' && node.props.className === 'dsh-multipane__header')
+    const showOtherWindows = '显示其他 ' + (projectRun.routes.length - 1) + ' 个窗口'
+    assert.ok(byName('窗口 1'))
+    assert.equal(buttonIn(workbenchHeader(), '只显示当前窗口'), undefined)
+    assert.equal(buttonIn(workbenchHeader(), showOtherWindows), undefined)
+    const focusHeader = find(byName(adoptedPane.title), node => node.type === 'header')
+    const maximizeAdopted = find(focusHeader, node => node.props['aria-label'] === `最大化窗口 · ${adoptedPane.title}`)
+    assert.equal(maximizeAdopted.props.title, '最大化窗口')
+    maximizeAdopted.props.onClick()
+    render()
+    assert.equal(byName('窗口 1'), undefined)
+    assert.ok(byName(adoptedPane.title))
+    assert.ok(buttonIn(workbenchHeader(), showOtherWindows))
+    saveProjectRun(projectRun)
+
     retained.length = 0
     command.ui.run({ sessionId: 'B' })
     await settle()
-    assert.equal(byName('方案对比工作台').props['data-source-session-id'], 'B')
-    assert.equal(requests.find(({ method }) => method === 'comparison.prepare').payload.sourceSessionId, 'B')
+    assert.equal(byName('请外援工作台').props['data-source-session-id'], 'B')
+    assert.equal(requests.filter(({ method }) => method === 'comparison.prepare').at(-1).payload.sourceSessionId, 'B')
     assert.ok(find(byName('主线'), (node) => node.props['data-multipane-native-conversation'] === 'B'))
     assert.match(byName('主线 的工作树').props.title, /主线工作目录.*\/source\/b/)
-    assert.ok(byName('新增窗口配置'))
-    assert.equal(byName('新增窗口').props.value, '2')
-    assert.equal(byName('窗口 1 名称').props.value, '窗口 1')
-    assert.equal(byName('窗口 2 名称').props.value, '窗口 2')
-    assert.equal(byName('对话起点').props.value, 'after-team')
-    assert.ok(byText('当前子任务结束且主线汇总后，新增窗口才会开始。', 'p'))
-    assert.ok(byText('子任务 1', 'summary'))
-    change(byName('对话起点'), 'latest-completed')
-    change(byName('新增窗口'), '3')
-    render()
-    assert.ok(byText('此刻从上个完整回合分出窗口。进行中的结果尚未进入该回合。', 'p'))
-    assert.equal(byName('窗口 3 名称').props.value, '窗口 3')
-    change(byName('新增窗口'), '2')
-    render()
-    change(byName('对比问题'), 'Compare this')
-    change(byName('窗口 2 模型'), JSON.stringify(['provider', 'beta']))
-    byName('窗口 2 的工作树').props.onClick()
-    render()
-    byText('新建工作树').props.onClick()
-    render()
-    const worktreeForm = byName('新建工作树')
-    change(find(worktreeForm, (node) => node.type === 'input' && node.props.placeholder === '默认当前提交'), 'main')
-    change(find(worktreeForm, (node) => node.type === 'label' && node.children.includes('分支名')).children[1], 'codex/check')
-    change(find(worktreeForm, (node) => node.type === 'label' && node.children.includes('目录名')).children[1], 'check')
-    render()
-    byText('确认').props.onClick()
-    await settle()
-    const checkbox = find(screen, (node) => node.type === 'input' && node.props.type === 'checkbox')
-    checkbox.props.onChange({ currentTarget: { checked: true } })
-    render()
-    const form = find(screen, (node) => node.type === 'form')
-    form.props.onSubmit({ preventDefault() {} })
-    form.props.onSubmit({ preventDefault() {} })
-    await settle()
-    assert.equal(requests.filter(({ method }) => method === 'comparison.start').length, 1)
-    assert.equal(byName('对比问题').props.value, 'Compare this')
-    find(screen, (node) => node.type === 'form').props.onSubmit({ preventDefault() {} })
-    await settle()
-    const starts = requests.filter(({ method }) => method === 'comparison.start')
-    assert.equal(starts.length, 2)
-    assert.ok(starts[0].payload.clientRequestId)
-    assert.equal(starts[0].payload.clientRequestId, starts[1].payload.clientRequestId)
-    assert.equal(starts[0].payload.sourceSessionId, 'B')
-    assert.equal(starts[0].payload.startFrom, 'latest-completed')
-    assert.equal(starts[0].payload.testCommand, '')
-    assert.equal(starts[0].payload.expectedFingerprint, undefined)
-    assert.equal(starts[0].payload.slots[1].model.model, 'beta')
-    assert.equal(starts[0].payload.slots[0].workspace, undefined)
-    assert.deepEqual(starts[0].payload.slots[1].workspace, { mode: 'create', baseRef: 'main', branch: 'codex/check', directoryName: 'check' })
-    assert.deepEqual(starts[0].payload.includeUntracked, ['file.txt'])
-    assert.deepEqual(retained, ['B', 'candidate-a', 'candidate-b'])
+    // The inline "新增窗口配置" launch form belonged to the removed non-native
+    // workbench; a native task workbench starts straight from the confirmed plan.
+    assert.equal(byName('新增窗口配置'), undefined)
+    assert.deepEqual(retained, ['B'])
     assert.equal(byName('主线').props['data-focused'], undefined)
-    assert.equal(byName('三格布局').props['aria-pressed'], true)
-    byName('双格布局').props.onClick()
-    render()
-    await [...intervals.values()].at(-1)()
-    await settle()
-    assert.equal(byName('双格布局').props['aria-pressed'], true, 'polling preserves the selected layout')
-    assert.equal(byName('广播给 主线'), undefined)
-    assert.ok(byName('发送给全部新增窗口'))
-    assert.ok(byText('新增窗口从上个完整回合开始，未继承当时进行中的结果。', 'span'))
-    const twoRouteRun = run
-    run = { ...run, routes: [...run.routes, { ...routeB, id: 'c', title: '路线 C', cwd: undefined, phase: 'pending' }] }
-    await [...intervals.values()].at(-1)()
-    await settle()
-    assert.equal(byName('四格布局').props['aria-pressed'], true)
-    const grid = find(screen, (node) => node.props['data-layout'] === 'quad')
-    assert.equal(grid.children.find((node) => node?.type === 'article').props['aria-label'], '主线')
-    byText('结果').props.onClick()
-    render()
-    const mainlineCard = byName('主线的结果')
-    const resultGrid = find(screen, (node) => node.props.className === 'dsh-comparison__result-grid')
-    assert.equal(resultGrid.props.style['--comparison-columns'], grid.props.style['--qask-columns'])
-    assert.equal(resultGrid.children[0].props['aria-label'], '主线的结果')
-    assert.ok(find(mainlineCard, (node) => node.type === 'div' && node.children.includes('Original mainline reply')))
-    assert.ok(find(mainlineCard, (node) => node.type === 'code' && node.children.includes('npm test')))
-    assert.ok(find(mainlineCard, (node) => node.type === 'pre' && node.children.includes('+ addition')))
-    assert.equal(find(mainlineCard, (node) => node.type === 'button' && node.children.includes('从此结果另开')), undefined)
-    byText('继续主线').props.onClick()
-    await settle()
-    assert.equal(focusedPane, '主线')
-    assert.equal(byName('广播消息'), undefined)
-    assert.equal(byText('按此方案实施'), undefined)
-    assert.deepEqual(retained, ['B', 'candidate-a', 'candidate-b'])
-    byText('结果').props.onClick()
-    render()
-    byText('撤销保留').props.onClick()
-    await settle()
-    assert.ok(byText('已撤销本次保留。', 'p'))
-    run = twoRouteRun
-    await [...intervals.values()].at(-1)()
-    await settle()
-    byText('对话').props.onClick()
-    render()
-    byName('三格布局').props.onClick()
-    render()
-    byName('重试 窗口 2').props.onClick()
-    await settle()
-    for (const phase of ['cancelled', 'failed', 'interrupted']) {
-      run = { ...run, routes: [routeA, { ...routeB, phase, dispatches: [
-        { question: 'Compare this', phase: 'completed' }, { question: 'A follow-up', phase },
-      ] }] }
+    const currentGrid = find(screen, (node) => node?.type === 'div' && node.props['data-layout'])
+    assert.ok(currentGrid)
+    assert.equal(currentGrid.children.find((node) => node?.type === 'article').props['aria-label'], '主线')
+    const previousResult = { ...latest, id: 'previous-a', tests: [{ command: 'npm test', output: 'PASS', status: 'passed' }] }
+    const discussion = (id, reply) => ({ id, status: 'completed', createdAt: date, replies: [reply], tests: [] })
+    const previousBatch = { id: 'previous-batch', createdAt: date, question: 'Previous batch', mode: 'queue', routeIds: ['a', 'b'] }
+    const newestBatch = { id: 'newest-batch', createdAt: '2026-11-10T12:01:00Z', question: 'Newest batch', mode: 'queue', routeIds: ['a', 'b', 'c'] }
+    const newestA = discussion('newest-a', 'Newest discussion A')
+    newestA.replies.unshift('I will start by checking this.')
+    const previousB = discussion('previous-b', 'Previous discussion B')
+    const newestB = discussion('newest-b', 'Newest discussion B')
+    const independentB = discussion('independent-b', 'Independent reply B')
+    const dispatch = (batch, routeId, phase, result) => ({
+      id: batch.id + '-' + routeId, broadcastId: batch.id, createdAt: batch.createdAt, question: batch.question, phase, result,
+    })
+    const updateStandaloneRoute = (id, update) => {
+      standaloneRun = { ...standaloneRun, routes: standaloneRun.routes.map(route => route.id === id ? update(route) : route) }
+    }
+    async function refreshStandalone() {
       await [...intervals.values()].at(-1)()
       await settle()
-      const label = phase === 'cancelled' ? '重试 窗口 2' : '从起点重做 窗口 2'
-      byName(label).props.onClick()
-      await settle()
     }
-    run = { ...run, routes: [routeA, { ...routeB, phase: 'cancelled', dispatches: [
-      { question: 'Compare this', phase: 'completed' }, { question: 'Follow up with file', phase: 'cancelled', hasAttachments: true },
-    ] }] }
-    await [...intervals.values()].at(-1)()
-    await settle()
-    byName('重试 窗口 2').props.onClick()
-    await settle()
-    assert.ok(byText('此追问有附件，请重新上传后发送。', 'div'))
-    assert.deepEqual(requests.filter(({ method }) => method === 'comparison.retry').map(({ payload }) => payload), [
-      { runId: 'run-b', routeId: 'b' },
-      { runId: 'run-b', routeId: 'b' },
-      { runId: 'run-b', routeId: 'b', fromBaseline: true },
-      { runId: 'run-b', routeId: 'b', fromBaseline: true },
-      { runId: 'run-b', routeId: 'b' },
-    ])
-    const legacyResults = run
-    run = { ...run, routes: [
-      { ...routeA, dispatches: [...routeA.dispatches,
-        { broadcastId: 'previous-batch', createdAt: date, question: 'Previous batch', phase: 'completed', result: latest },
-        { broadcastId: 'newest-batch', createdAt: '2026-11-10T12:01:00Z', question: 'Newest batch', phase: 'running' }] },
-      run.routes[1],
+    // Attach the broadcast history to the run the panel actually displays.
+    standaloneRun = { ...standaloneRun, broadcasts: [previousBatch, newestBatch], routes: [
+      { ...routeA, result: newestA, dispatches: [...routeA.dispatches,
+        dispatch(previousBatch, 'a', 'completed', previousResult),
+        dispatch(newestBatch, 'a', 'completed', newestA)] },
+      { ...standaloneRun.routes[1], result: independentB, dispatches: [
+        dispatch(previousBatch, 'b', 'completed', previousB),
+        { ...dispatch(newestBatch, 'b', 'not-sent'), error: '本轮投递失败' },
+        { id: 'independent-b', origin: 'native', createdAt: '2026-11-10T12:02:00Z', question: '单独追问', phase: 'completed', result: independentB },
+      ] },
+      { ...standaloneRun.routes[1], id: 'c', title: '窗口 3', sessionId: 'standalone-c', phase: 'running',
+        result: discussion('earlier-c', 'Earlier standalone reply C'), dispatches: [dispatch(newestBatch, 'c', 'running')] },
     ] }
+    run = standaloneRun
     await [...intervals.values()].at(-1)()
+    layout.selectPanel(null)
+    render()
+    layout.selectPanel('multipane')
     await settle()
-    byText('结果').props.onClick()
+    const composer = () => byName('广播输入框')
+    const compareRecent = () => buttonIn(composer(), '对比本轮')
+    const historyEntry = () => find(composer(), node => node.type === 'button' && node.props['aria-label'] === '广播记录')
+    assert.equal(byName('对比视图'), undefined)
+    assert.equal(byText('对话'), undefined)
+    assert.equal(byText('结果'), undefined)
+    assert.ok(composer())
+    assert.equal(byText('对比本轮'), undefined, 'the older comparable batch cannot enable the shortcut')
+    buttonIn(composer(), '对比最新结果').props.onClick()
     render()
-    assert.equal(byName('广播记录').props.value, '')
-    assert.ok(byText('Latest reply', 'div'))
-    change(byName('广播记录'), 'newest-batch')
+    assert.equal(broadcastPicker().props.value, '')
+    assert.ok(byText('各窗口最新结果', 'h2'))
+    assert.ok(byText('Newest discussion A', 'div'))
+    assert.ok(byText('Independent reply B', 'div'))
+    byText('返回对话').props.onClick()
     render()
+    historyEntry().props.onClick()
+    render()
+    assert.ok(buttonIn(broadcastHistory(), '对比本轮'))
+    buttonIn(broadcastHistory(), '查看本轮').props.onClick()
+    render()
+    assert.equal(broadcastHistory(), undefined)
+    assert.equal(broadcastPicker().props.value, newestBatch.id)
     assert.ok(byText('Newest batch', 'h2'))
-    assert.equal(byText('未参与这次广播', 'p'), undefined)
-    assert.equal(byName('窗口 2 的结果'), undefined)
+    assert.ok(find(screen, node => node.type === 'header' && buttonIn(node, '返回对话')))
+    assert.ok(byText('等待本轮回复', 'p'))
+    assert.ok(byName('窗口 2 的结果'))
+    assert.ok(find(byName('窗口 2 的结果'), node => node.type === 'p' && node.children.includes('本轮投递失败')))
+    assert.ok(byName('补发本次广播 · 窗口 2'))
     assert.equal(byText('Latest reply', 'div'), undefined)
+    assert.equal(byText('1 个文件', 'span'), undefined, 'summary does not borrow the previous round’s changes')
+    assert.equal(byText('通过 1', 'span'), undefined, 'summary does not borrow the previous round’s tests')
     assert.equal(byText('预览并带回主线'), undefined)
-    change(byName('广播记录'), 'previous-batch')
+    assert.equal(byName('各窗口对比'), undefined, 'results are shown once, on the cards')
+    byText('返回对话').props.onClick()
     render()
+    historyEntry().props.onClick()
+    render()
+    buttonIn(broadcastHistory(), '对比本轮').props.onClick()
+    render()
+    assert.equal(broadcastHistory(), undefined)
+    assert.equal(broadcastPicker().props.value, previousBatch.id)
     assert.ok(byText('Previous batch', 'h2'))
     assert.ok(byText('Latest reply', 'div'))
-    change(byName('广播记录'), '')
-    run = legacyResults
+    assert.ok(byText('未参与本轮广播', 'p'))
+    const previousCard = byName('窗口 1 的结果')
+    const previousReply = rawReply(previousCard)
+    assert.ok(previousReply, 'the original reply is available inside a disclosure')
+    assert.equal(Boolean(previousReply.props.open), false)
+    assert.ok(find(previousCard, node => node.type === 'span' && node.children.includes('未核实 1')))
+    assert.equal(byText('通过 0', 'span'), undefined)
+    change(broadcastPicker(), newestBatch.id)
+    render()
+    assert.ok(byText('Newest batch', 'h2'))
+    byText('返回对话').props.onClick()
+    render()
+
+    updateStandaloneRoute('b', route => ({ ...route, phase: 'completed', result: newestB, dispatches: [
+      route.dispatches[0], dispatch(newestBatch, 'b', 'completed', newestB),
+    ] }))
+    await refreshStandalone()
+    assert.ok(compareRecent(), 'two saved discussion replies make a batch comparable')
+    assert.equal(buttonIn(composer(), '对比最新结果'), undefined, 'recent and latest share one action slot')
+    assert.equal(byName('对比视图'), undefined)
+    assert.equal(find(screen, node => node.type === 'header' && buttonIn(node, '对比本轮')), undefined)
+    change(byName('广播消息'), '还没发出的下一轮')
+    render()
+    assert.ok(compareRecent())
+    for (const title of ['窗口 2', '窗口 3']) {
+      const recipient = byName('广播给 ' + title)
+      assert.equal(recipient.props.checked, true)
+      recipient.props.onChange({ currentTarget: { checked: false } })
+      render()
+    }
+    assert.ok(compareRecent(), 'the shortcut still compares the batch with only one recipient selected')
+
+    const directReply = discussion('direct-a', 'Later direct reply A')
+    updateStandaloneRoute('a', route => ({ ...route, result: directReply,
+      dispatches: [...route.dispatches, { id: directReply.id, question: 'Single-window follow-up', phase: 'completed', result: directReply }],
+    }))
+    await refreshStandalone()
+    compareRecent().props.onClick()
+    render()
+    assert.equal(broadcastPicker().props.value, newestBatch.id)
+    assert.ok(byText('Newest batch', 'h2'))
+    assert.ok(byText('Newest discussion A', 'div'))
+    assert.ok(byText('Newest discussion B', 'div'))
+    assert.ok(byText('Newest discussion A', 'p'), 'the excerpt shows the final reply')
+    assert.ok(byText('2 个窗口有结果，1 个窗口等待回复。', 'div'))
+    const pendingCard = byName('窗口 3 的结果')
+    assert.ok(find(pendingCard, node => node.type === 'p' && node.children.includes('等待本轮回复')))
+    assert.equal(rawReply(pendingCard), undefined)
+    assert.equal(byText('Later direct reply A', 'div'), undefined)
+    assert.equal(byText('Earlier standalone reply C', 'div'), undefined)
+
+    const laterBatch = { id: 'later-batch', createdAt: '2026-11-10T12:02:00Z', question: 'Later batch', mode: 'queue', routeIds: ['a', 'c'] }
+    standaloneRun = { ...standaloneRun, broadcasts: [...standaloneRun.broadcasts, laterBatch] }
+    for (const id of laterBatch.routeIds) {
+      updateStandaloneRoute(id, route => ({ ...route, dispatches: [...route.dispatches, dispatch(laterBatch, id, 'queued')] }))
+    }
+    await refreshStandalone()
+    assert.ok(find(broadcastPicker(), node => node.type === 'option' && node.props.value === laterBatch.id))
+    assert.equal(broadcastPicker().props.value, newestBatch.id, 'an open comparison stays bound to its batch')
+    assert.ok(byText('Newest batch', 'h2'))
+    byText('返回对话').props.onClick()
+    render()
+    assert.equal(byName('广播消息').props.value, '还没发出的下一轮')
+    assert.equal(byName('广播给 窗口 2').props.checked, false)
+    assert.equal(byName('广播给 窗口 3').props.checked, false)
+    assert.equal(compareRecent(), undefined)
+
+    openLatestWindowResults()
+    render()
+    assert.equal(broadcastPicker().props.value, '')
+    assert.ok(byText('各窗口最新结果', 'h2'))
+    assert.ok(byName('窗口 1 的结果版本'), 'per-window view preserves direct conversation results')
+    // The panel keeps showing the same run; its direct conversation results remain.
     await [...intervals.values()].at(-1)()
     await settle()
-    assert.equal(byName('窗口 1 的结果版本').props.value, 'latest')
+    assert.equal(byName('窗口 1 的结果版本').props.value, directReply.id)
+    const latestReply = rawReply(byName('窗口 1 的结果'))
+    assert.ok(latestReply)
+    assert.ok(find(latestReply, node => node.type === 'div' && node.children.includes('Later direct reply A')))
     const directory = find(byName('窗口 1 的结果'), (node) => node.type === 'details'
       && node.children[0]?.type === 'summary' && node.children[0].children.includes('窗口目录'))
     assert.equal(directory?.props.open, undefined)
@@ -1170,140 +3179,77 @@ test('sidebar presets reopen independently while task actions and notifications 
     render()
     assert.ok(byText('Original reply', 'div'))
     assert.equal(byText('Latest reply', 'div'), undefined)
-    change(byName('窗口 1 的结果版本'), 'latest')
+    change(byName('窗口 1 的结果版本'), directReply.id)
     render()
-    const cleanupBeforeSelection = requests.filter(({ method }) => method === 'comparison.cleanup.apply').length
-    byName('在此窗口继续 · 窗口 1').props.onClick()
+    const cleanupBeforeSelection = requests.filter(({ method }) => method === 'comparison.cleanup.delete').length
+    const standaloneFollowups = () => requests.filter(({ method, payload }) =>
+      method === 'comparison.followup' && payload.runId === standaloneRun.id).length
+    const followupsBeforeSelection = standaloneFollowups()
+    const continueButton = buttonIn(byName('窗口 1 的结果'), '采纳')
+    assert.match(continueButton.props['aria-description'], /原工作目录/)
+    continueButton.props.onClick()
     await settle()
+    if (adoptionDialog()) await confirmPaneAdoption()
     assert.equal(focusedPane, '窗口 1')
-    assert.deepEqual([...new Set(retained)], ['B', 'candidate-a', 'candidate-b'])
+    assert.deepEqual([...new Set(retained.filter(id => id !== 'standalone-c'))], ['B', 'candidate-a', 'standalone-b'])
     assert.equal(byName('窗口 2'), undefined)
-    byText('显示其他窗口（2）').props.onClick()
+    assert.equal(byName('窗口 3'), undefined)
+    assert.equal(byName('广播输入框'), undefined)
+    byText('显示其他 2 个窗口').props.onClick()
     await settle()
-    assert.ok(find(byName('窗口 2'), (node) => node.props['data-multipane-native-conversation'] === 'candidate-b'))
-    byText('收起其他窗口').props.onClick()
-    await settle()
-    assert.equal(byName('窗口 2'), undefined)
-    assert.equal(requests.filter(({ method }) => method === 'comparison.cleanup.apply').length, cleanupBeforeSelection)
-    assert.equal(byName('广播给 窗口 2'), undefined)
-    assert.equal(byName('广播给 窗口 1').props.checked, true)
-    change(byName('广播消息'), 'Continue')
+    assert.ok(byName('窗口 2'))
+    assert.ok(byName('窗口 3'))
+    assert.equal(requests.filter(({ method }) => method === 'comparison.cleanup.delete').length, cleanupBeforeSelection)
+    assert.ok(byName('广播输入框'), 'restoring the layout brings back the broadcast composer')
+    assert.equal(standaloneFollowups(), followupsBeforeSelection)
+    updateStandaloneRoute('a', route => ({ ...route, result: latest, dispatches: [] }))
+    await refreshStandalone()
+    openLatestWindowResults()
     render()
-    byName('广播消息').props.onKeyDown({ key: 'Enter', metaKey: true, preventDefault() {} })
-    await settle()
-    const { clientRequestId: taskSubmission, attachments: taskAttachments, ...taskPayload } =
-      requests.find(({ method, payload }) => method === 'comparison.followup' && payload.runId === 'run-b').payload
-    assert.equal(taskSubmission, requests.find(({ method, payload }) => method === 'comparison.followup.reserve' && payload.runId === 'run-b').payload.clientRequestId)
-    assert.deepEqual(taskAttachments, [])
-    assert.deepEqual(taskPayload,
-      { runId: 'run-b', routeIds: ['a'], text: 'Continue', mode: 'steer' })
-    byText('按此方案实施').props.onClick()
-    render()
-    assert.ok(byText('授权并启动实施团队'))
-    assert.equal(requests.some(({ method }) => method === 'comparison.implement'), false)
-    byText('授权并启动实施团队').props.onClick()
-    await settle()
-    assert.ok(find(screen, (node) => node.type === 'span' && node.props.title === '已请求启动实施团队。'))
-    assert.deepEqual(requests.find(({ method }) => method === 'comparison.implement').payload, { runId: 'run-b', routeId: 'a' })
-    assert.equal(requests.filter(({ method, payload }) => method === 'comparison.followup' && payload.runId === 'run-b').length, 1)
+    // A single saved version offers no picker. This earlier completed reply is still readable.
+    assert.equal(byName('窗口 1 的结果版本'), undefined, 'one stored version needs no picker')
+    const firstWindowCard = byName('窗口 1 的结果')
+    assert.equal(buttonIn(firstWindowCard, '采纳'), undefined, 'an earlier reply cannot replace a later adoption')
+    assert.ok(buttonIn(firstWindowCard, '在此窗口继续'))
+    assert.ok(find(firstWindowCard, node => node.type === 'button' && node.children.includes('查看对话')), 'its conversation stays reachable')
+    // The first window is the adoption target itself, so it never offers to fold into itself.
+    assert.equal(find(firstWindowCard, node => node.type === 'button' && node.children.some(text => String(text).startsWith('预览并带回'))), undefined)
 
-    // Review is bound to the displayed version and never adopts it before confirmation.
-    byText('结果').props.onClick()
-    render()
-    assert.equal(byName('窗口 1 的结果版本').props.value, 'latest')
-    const teamVersion = find(byName('窗口 1 的结果版本'), (node) => node.type === 'option' && node.props.value === 'team-result')
-    assert.match(teamVersion.children[0], /实施与验证/)
-    assert.doesNotMatch(teamVersion.children[0], /内部实施指令/)
-    change(byName('窗口 1 的结果版本'), 'team-result')
-    render()
-    assert.ok(byText('实施与验证', 'p'))
-    assert.ok(byText('官方实施回复', 'div'))
-    assert.equal(byText('内部实施指令 /routes/a', 'p'), undefined)
-    change(byName('窗口 1 的结果版本'), 'implemented')
-    render()
-    assert.ok(byText('通过 1', 'span'), 'test summary collapses to a short fact')
-    assert.ok(byText('1 个文件', 'span'), 'changed-file fact stays visible')
-    const selectCountBeforePreview = requests.filter(({ method }) => method === 'comparison.select').length
-    byText('预览并带回主线').props.onClick()
-    await settle()
-    assert.equal(byText('确认带回主线').props.disabled, true)
-    assert.ok(byText('目标文件有重叠改动', 'p'))
-    byText('确认带回主线').props.onClick()
-    assert.equal(requests.some(({ method }) => method === 'comparison.application.apply'), false)
-    assert.equal(requests.filter(({ method }) => method === 'comparison.select').length, selectCountBeforePreview)
-    previewBlocked = false
-    byText('重新预览').props.onClick()
-    await settle()
-    assert.ok(byText('/source/b', 'code'))
-    assert.ok(byText('main', 'code'))
-    assert.ok(byText('module.ts', 'code'))
-    assert.ok(byText('+ validated change', 'pre'))
-    assert.equal(byText('确认带回主线').props.disabled, false)
-    change(byName('窗口 1 的结果版本'), 'first')
-    render()
-    assert.equal(byName('应用预览'), undefined)
-    assert.equal(find(byName('窗口 1 的结果'), (node) => node.type === 'button' && node.children.includes('预览并带回主线')), undefined)
-    const dispatchesBeforeDraft = requests.filter(({ method }) => method === 'comparison.followup').length
-    byText('把建议带回主线').props.onClick()
-    await settle()
-    assert.match(mainlineDraft, /^已有草稿\n\n.*\n\nOriginal reply$/s)
-    assert.ok(byText('建议已加入主线草稿，确认后发送。', 'p'))
-    assert.equal(requests.filter(({ method }) => method === 'comparison.followup').length, dispatchesBeforeDraft)
-    byText('结果').props.onClick()
-    render()
-    change(byName('窗口 1 的结果版本'), 'implemented')
-    render()
-    byText('预览并带回主线').props.onClick()
-    await settle()
-    byText('确认带回主线').props.onClick()
-    await settle()
-    assert.ok(byText('改动已带回主线。请在这里重新测试。', 'p'))
-    assert.equal(focusedPane, '主线')
-    assert.equal(requests.filter(({ method }) => method === 'comparison.application.apply').length, 1)
-    byText('结果').props.onClick()
-    render()
-    assert.ok(byText('已带回主线', 'span'))
-
-    const originalAttempt = run.routes[0]
-    run = { ...run, routes: [
-      { ...originalAttempt, sessionId: 'retry-a', cwd: '/routes/retry-a', branch: 'retry-branch', phase: 'running', result: undefined, dispatches: [],
-        priorAttempts: [originalAttempt] },
-      run.routes[1],
+    // A window that retried elsewhere keeps its own latest attempt visible; the earlier
+    // attempt stays reachable as history under the same window. Here 窗口 1 (standalone-a)
+    // keeps a prior attempt so the version picker appears with more than one entry.
+    const originalAttempt = standaloneRun.routes[0]
+    standaloneRun = { ...standaloneRun, selection: { routeId: 'a', sessionId: originalAttempt.sessionId, resultId: 'first' }, routes: [
+      { ...originalAttempt, phase: 'completed', result: first, dispatches: [{ question: 'Compare this', result: first }],
+        priorAttempts: [{ sessionId: 'standalone-a-prior', cwd: originalAttempt.cwd, result: latest }] },
+      standaloneRun.routes[1],
     ] }
     await [...intervals.values()].at(-1)()
     await settle()
-    byName('打开 窗口 1').props.onClick()
+    assert.equal(byName('请外援工作台').props['data-comparison-run'], standaloneRun.id)
+    const versionPicker = byName('窗口 1 的结果版本')
+    assert.ok(versionPicker, 'two attempts make the version picker available')
+    versionPicker.props.onChange({currentTarget: {value: 'first'}})
     await settle()
-    assert.ok(find(screen, (node) => node.props['data-multipane-native-conversation'] === 'candidate-a'))
-    assert.equal(find(screen, (node) => node.props['data-multipane-native-conversation'] === 'retry-a'), undefined)
-    assert.match(byName('窗口 1 的工作树').props.title, /\/routes\/a/)
-    assert.doesNotMatch(byName('窗口 1 的工作树').props.title, /retry-a|retry-branch/)
-    byName('窗口 1 的工作树').props.onClick()
-    render()
-    assert.deepEqual(byName('工作目录路径').children, ['/routes/a'])
-    assert.ok(byText('独立工作树', 'strong'))
-    byName('窗口 1 的工作树').props.onClick()
-    render()
-    assert.equal(byName('广播消息'), undefined)
-    assert.equal(byText('按此方案实施'), undefined)
-    byText('结果').props.onClick()
-    render()
-
-    const listCalls = requests.filter(({ method }) => method === 'comparison.list').length
-    byText('撤销保留').props.onClick()
+    assert.ok(byText('Original reply', 'div'))
+    assert.equal(byName('请外援工作台').props['data-comparison-run'], standaloneRun.id)
+    assert.equal(byText('从此结果另开'), undefined)
+    assert.equal(byText('新建独立工作树并继续'), undefined)
+    assert.ok(!requests.some(({method}) => method === 'comparison.restore'))
+    change(versionPicker, 'latest')
     await settle()
-    assert.ok(byText('已恢复上次继续位置。主线中的文件改动仍保留。', 'p'))
-    assert.equal(byName('方案对比工作台').props['data-comparison-run'], 'run-b')
-    assert.equal(requests.filter(({ method }) => method === 'comparison.list').length, listCalls + 1)
-    change(byName('窗口 1 的结果版本'), 'first')
-    render()
-    byText('从此结果另开').props.onClick()
+    assert.equal(byName('采纳 · 窗口 1'), undefined, 'a different historical session is read-only')
+    find(byName('窗口 1 的结果'), node => node.type === 'button' && node.children.includes('查看对话')).props.onClick()
     await settle()
-    assert.equal(byName('方案对比工作台').props['data-source-session-id'], 'candidate-a')
-    assert.equal(byName('方案对比工作台').props['data-comparison-run'], 'restored-run')
-    assert.equal(focusedPane, '历史路线 A')
-    assert.equal(find(screen, (node) => node.props['data-layout'] === 'single').props['data-layout'], 'single')
-    assert.ok(retained.includes('restored-a'))
+    assert.ok(find(byName('窗口 1'), node => node.props['data-multipane-native-conversation'] === 'standalone-a-prior'))
+    assert.equal(byName('选中 窗口 1 作为广播对象'), undefined)
+    byText('显示其他 1 个窗口').props.onClick()
+    await settle()
+    assert.ok(find(byName('窗口 1'), node => node.props['data-multipane-native-conversation'] === originalAttempt.sessionId))
+    assert.ok(byName('选中 窗口 2 作为广播对象'))
+    assert.ok(byName('广播输入框'))
+    // Clear the temporary selection so later fresh workbenches start unselected.
+    standaloneRun = { ...standaloneRun, selection: undefined }
 
     // Leaving a source while its notification is in flight must not replace the active session.
     layout.selectPanel(null)
@@ -1340,39 +3286,24 @@ test('sidebar presets reopen independently while task actions and notifications 
     await settle()
     assert.deepEqual(requests.filter(({ method, payload }) => method === 'comparison.notifications' && payload.sourceSessionId === 'C')
       .map(({ payload }) => payload), [{ sourceSessionId: 'C' }, { sourceSessionId: 'C' }, { sourceSessionId: 'C' }])
-    assert.equal(selectedPanel, 'multipane-task')
-    assert.equal(byName('方案对比工作台').props['data-source-session-id'], 'C')
-    assert.equal(byName('方案对比工作台').props['data-comparison-run'], 'tool-run-c')
-    assert.equal(requests.filter(({ method }) => method === 'comparison.start').length, 2)
-
-    sourceBoundary = null
-    sourceActive = false
-    run = makeRun({ phase: 'waiting_source', startFrom: 'after-team', waitReason: '等待主线汇总团队结果。', mainline: { ...mainline, result: undefined },
-      routes: [{ ...routeA, phase: 'pending', title: '路线 B', cwd: undefined }] })
-    command.ui.run({ sessionId: 'B' })
+    assert.equal(selectedPanel, 'multipane')
+    assert.equal(byName('请外援工作台').props['data-source-session-id'], 'C')
+    assert.equal(byName('请外援工作台').props['data-comparison-run'], 'tool-run-c')
+    // If Git was prepared while the source was running, resume the same task with worktrees.
+    gitStates.set(run.sourceCwd, { status: 'ready', cwd: run.sourceCwd, root: run.sourceCwd, head: 'abcdef012345', branch: 'main' })
+    byText('准备工作树').props.onClick()
     await settle()
-    change(byName('新增窗口'), '1')
-    change(byName('对比问题'), 'Compare this')
-    render()
-    assert.ok(byText('请先在主线完成一轮对话。', 'p'))
-    assert.equal(byText('开始对比').props.disabled, true)
-    sourceActive = true
-    byText('重新读取主线').props.onClick()
-    await settle()
-    assert.ok(byText('主线汇总后，新增窗口才会开始。', 'p'))
-    assert.equal(byName('对话起点'), undefined)
-    assert.equal(byText('开始对比').props.disabled, false)
-    find(screen, (node) => node.type === 'form').props.onSubmit({ preventDefault() {} })
-    await settle()
-    assert.equal(requests.filter(({ method }) => method === 'comparison.start').at(-1).payload.slots.length, 1)
-    assert.equal(requests.filter(({ method }) => method === 'comparison.start').at(-1).payload.startFrom, 'after-team')
+    assert.equal(byText('打开独立工作树'), undefined)
+    assert.equal(requests.filter(({ method }) => method === 'comparison.git.launch').length, 1)
+    assert.equal(byText('外援窗口只读 · 共用项目目录', 'span'), undefined)
+    gitStates.delete(run.sourceCwd)
     assert.ok(byName('双格布局'))
-    assert.ok(byText('等待主线汇总团队结果。', 'span'))
-    assert.ok(find(byName('主线'), (node) => node.props['data-multipane-native-conversation'] === 'B'))
 
     // A directory suggested by an unregistered session needs explicit confirmation.
     layout.selectPanel(null)
     activeSession = 'unregistered'
+    // The host now offers native workbenches, so opened windows carry native cleanup semantics.
+    unifiedHost = true
     const opensBeforeSuggestion = requests.filter(({ method }) => method === 'comparison.standalone.open').length
     layout.selectPanel('multipane')
     await settle()
@@ -1386,7 +3317,8 @@ test('sidebar presets reopen independently while task actions and notifications 
     await settle()
     assert.deepEqual(requests.filter(({ method }) => method === 'comparison.standalone.prepare').at(-1).payload,
       { cwd: '/suggested-directory', layoutManaged: true, nativeWorkbench: true })
-    assert.ok(byName('广播消息'))
+    await settle()
+    assert.ok(byName('广播消息') || byName('广播给 窗口 1'), 'the opened workbench can broadcast to its windows')
     assert.equal(requests.filter(({ method }) => method === 'comparison.standalone.open').length, opensBeforeSuggestion + 1)
 
     // The explicit project entry cannot resume a run in the other workspace.
@@ -1402,25 +3334,44 @@ test('sidebar presets reopen independently while task actions and notifications 
     assert.equal(selectedProjectOpen.layout, 'quad')
     assert.equal(selectedProjectOpen.slots, undefined)
     assert.equal(selectedProjectOpen.testCommand, undefined)
-    assert.equal(byName('方案对比工作台').props['data-comparison-run'], projectRun.id)
+    assert.equal(byName('请外援工作台').props['data-comparison-run'], projectRun.id)
     assert.equal(byName('四格布局').props['aria-pressed'], true)
-    assert.equal(byName('方案对比工作台').props['data-maximized'], undefined)
+    assert.equal(byName('请外援工作台').props['data-maximized'], undefined)
     assert.equal(byName('主线'), undefined)
-    byText('都不采用').props.onClick()
+    byText('结束本次对比').props.onClick()
     await settle()
+    const cleanupCallsBeforeEnding = requests.filter(({ method }) => method === 'comparison.dismiss.cleanup').length
+    byText('确认结束').props.onClick()
+    await settle()
+    assert.equal(requests.filter(({ method }) => method === 'comparison.dismiss.cleanup').length, cleanupCallsBeforeEnding,
+      'ending without any checked worktree does not automatically run cleanup')
     assert.equal(selectedPanel, 'multipane')
-    assert.equal(byName('方案对比工作台').props['data-view'], 'results')
-    assert.ok(byText('已弃用', 'span'))
+    assert.equal(byName('请外援工作台').props['data-view'], 'results')
+    assert.ok(byText('对比已结束', 'span'))
     assert.ok(byName('清理工作树'))
     assert.equal(byName('广播消息'), undefined)
     byName('设置').props.onClick()
     await settle()
-    byText('任务内唤起').props.onClick()
+    byText('任务内请外援').props.onClick()
     render()
-    byText('删除预设').props.onClick()
-    render()
+    // The task tab offers its own default preset only; the standalone default is gone.
     assert.equal(byName('独立默认预设'), undefined)
-    assert.equal(byName('任务内默认预设').props.value, '')
+    assert.ok(byName('任务内默认预设'))
+    byText('管理预设').props.onClick()
+    render()
+    ;(function clickDeep(label) {
+      const walk = (n) => {
+        if (!n || typeof n !== 'object') return undefined
+        if (Array.isArray(n)) { for (const c of n) { const hit = walk(c); if (hit) return hit } return undefined }
+        const text = (n.children || []).map(c => typeof c === 'string' ? c : '').join('')
+        if (n.type === 'button' && text.includes(label) && n.props) return n
+        return walk(n.children)
+      }
+      const node = walk(screen)
+      assert.ok(node, 'settings button ' + label)
+      node.props.onClick()
+    })('删除预设')
+    render()
     find(byName('对比设置'), (node) => node.type === 'button' && node.children.includes('取消')).props.onClick()
     render()
     assert.ok(byText('有未保存的修改。', 'span'))
@@ -1429,17 +3380,30 @@ test('sidebar presets reopen independently while task actions and notifications 
     assert.equal(standaloneSettings.presets.length, 1)
     byName('设置').props.onClick()
     await settle()
-    change(byName('启动布局'), 'dual')
-    byText('任务内唤起').props.onClick()
+    change(byName('首次使用的布局'), 'dual')
+    byText('任务内请外援').props.onClick()
     render()
-    byText('删除预设').props.onClick()
+    byText('管理预设').props.onClick()
+    render()
+    ;(function clickDeepPreset() {
+      const walk = (n) => {
+        if (!n || typeof n !== 'object') return undefined
+        if (Array.isArray(n)) { for (const c of n) { const hit = walk(c); if (hit) return hit } return undefined }
+        const text = (n.children || []).map(c => typeof c === 'string' ? c : '').join('')
+        if (n.type === 'button' && text.includes('删除预设') && n.props) return n
+        return walk(n.children)
+      }
+      const node = walk(screen)
+      assert.ok(node, 'settings button 删除预设')
+      node.props.onClick()
+    })()
     render()
     byText('保存设置').props.onClick()
     await settle()
     assert.deepEqual(standaloneSettings.presets, [])
     assert.equal(standaloneSettings.standalonePresetId, '')
     assert.equal(standaloneSettings.taskPresetId, '')
-    assert.ok(byText('已弃用', 'span'))
+    assert.ok(byText('对比已结束', 'span'))
     assert.equal(byName('项目').props.title, '/selected-project')
     const beforeSwitch = requests.filter(({ method }) => method === 'comparison.standalone.open').length
     byName('项目').props.onClick()
@@ -1449,7 +3413,7 @@ test('sidebar presets reopen independently while task actions and notifications 
     assert.equal(byName('项目').props.title, '/another-project')
     const pairRunId = projectRun.id
     const pairSession = (index) => `${pairRunId}-${index}`
-    assert.equal(byName('方案对比工作台').props['data-comparison-run'], pairRunId)
+    assert.equal(byName('请外援工作台').props['data-comparison-run'], pairRunId)
     const opened = requests.filter(({ method }) => method === 'comparison.standalone.open')
     assert.equal(opened.length, beforeSwitch + 1)
     assert.equal(opened.at(-1).payload.layout, 'dual')
@@ -1481,14 +3445,24 @@ test('sidebar presets reopen independently while task actions and notifications 
     assert.ok(byName('单窗口布局'))
     const pairBeforeSingle = structuredClone(projectRun)
     const pairRequestsBeforeSingle = requests.length
-    byName('窗口 2').props.onPointerDownCapture()
-    render()
-    byName('单窗口布局').props.onClick()
+    assert.ok(byName('最大化窗口 · 窗口 1'))
+    assert.equal(byText('显示其他 1 个窗口'), undefined)
+    byName('最大化窗口 · 窗口 2').props.onClick()
     await settle()
     assert.ok(byName('窗口 2'))
     assert.equal(byName('窗口 1'), undefined)
     assert.equal(byName('广播消息'), undefined)
-    byName('双格布局').props.onClick()
+    assert.equal(byName('还原窗口 · 窗口 2').props.title, '还原窗口')
+    byText('显示其他 1 个窗口').props.onClick()
+    await settle()
+    assert.ok(byName('窗口 1'))
+    assert.ok(byName('窗口 2'))
+    assert.equal(byText('显示其他 1 个窗口'), undefined)
+    assert.equal(byName('广播消息').props.value, '保留这条草稿')
+    byName('最大化窗口 · 窗口 1').props.onClick()
+    await settle()
+    assert.equal(byName('窗口 2'), undefined)
+    byName('还原窗口 · 窗口 1').props.onClick()
     await settle()
     assert.ok(byName('窗口 1'))
     assert.ok(byName('窗口 2'))
@@ -1496,18 +3470,38 @@ test('sidebar presets reopen independently while task actions and notifications 
     assert.deepEqual(projectRun, pairBeforeSingle)
     assert.equal(requests.slice(pairRequestsBeforeSingle).some(({ method }) =>
       /comparison\.(select|cleanup|selection\.cleanup|workbench\.resize|standalone\.open)/.test(method)), false)
+    expansionGit.set(pairRunId, {originalCommit: 'a'.repeat(40), latestCommit: 'a'.repeat(40), branch: 'main', dirty: false})
     byName('四格布局').props.onClick()
     await settle()
     assert.equal(byName('四格布局').props['aria-pressed'], true)
-    assert.equal(projectRun.layout, 'dual')
-    assert.equal(projectRun.routes.length, 2)
+    assert.equal(byName('选择新窗口的 Git 起点'), undefined)
+    assert.deepEqual(requests.filter(({method}) => method === 'comparison.workbench.resize').at(-1).payload.base,
+      {choice: 'latest', commit: 'a'.repeat(40)})
+    // A live native workbench really grows: the resize adds windows and records the new layout.
+    assert.equal(projectRun.layout, 'quad')
+    assert.equal(projectRun.routes.length, 4)
     assert.equal(projectRun.routes[0].model, undefined)
-    assert.equal(byName('窗口 3'), undefined)
+    assert.ok(byName('窗口 3'))
     assert.equal(byName('广播消息').props.value, '保留这条草稿')
     assert.equal(requests.filter(({ method }) => method === 'comparison.standalone.open').length, opened.length)
+    assert.equal(byName('广播给 窗口 1').props.checked, false)
+    for (const index of [2, 3, 4]) {
+      assert.equal(byName(`选中 窗口 ${index} 作为广播对象`).props.checked, true)
+      assert.equal(byName(`广播给 窗口 ${index}`).props.checked, true)
+    }
+    byName('广播输入框').props.onSubmit({ preventDefault() {} })
+    await settle()
+    assert.deepEqual(requests.filter(({method}) => method === 'comparison.followup.check').at(-1).payload,
+      {runId: pairRunId, routeIds: ['b', 'added-3', 'added-4']})
     byName('双格布局').props.onClick()
     await settle()
-    assert.equal(byName('方案对比工作台').props['data-comparison-run'], pairRunId)
+    for (const index of [3, 4]) {
+      byName(`移出 窗口 ${index}`).props.onChange({ currentTarget: { checked: true } })
+      await settle()
+    }
+    byText('移出 2 个并切换').props.onClick()
+    await settle()
+    assert.equal(byName('请外援工作台').props['data-comparison-run'], pairRunId)
     assert.equal(byName('广播消息').props.value, '保留这条草稿')
     assert.ok(byName('广播附件'))
     assert.equal(byName('广播给 窗口 1').props.checked, false)
@@ -1544,7 +3538,8 @@ test('sidebar presets reopen independently while task actions and notifications 
     assert.equal(fallback.slots, undefined)
     assert.ok(byName('窗口 1'))
     assert.ok(byName('窗口 2'))
-    assert.deepEqual(projectRun.routes.map(({ model }) => model), [undefined, routeB.model])
+    assert.equal(projectRun.routes.length, 2)
+    assert.equal(projectRun.layout, 'dual')
 
     unifiedHost = true
     activeSession = 'A'
@@ -1559,7 +3554,7 @@ test('sidebar presets reopen independently while task actions and notifications 
     assert.equal(requests.filter(({ method }) => method === 'comparison.standalone.open').at(-1).payload.layout, 'triple')
     assert.equal(requests.filter(({ method }) => method === 'comparison.standalone.open').at(-1).payload.requireGitChoice, true)
     assert.ok(byText('网页对话'))
-    assert.equal(byText('普通对话窗口'), undefined)
+    assert.equal(byText('普通对话窗口'), undefined, 'native workbench has no separate ordinary-chat mode')
 
     byName('设置').props.onClick()
     await settle()
@@ -1606,13 +3601,14 @@ test('sidebar presets reopen independently while task actions and notifications 
         { ...routeB, id: 'mainline', title: '主线', sessionId: 'B', cwd: '/source/b', phase: 'idle', error: undefined },
         ...[routeA, routeB].map(route => ({ ...route, cwd: undefined, phase: 'pending', dispatches: [], result: undefined, error: undefined })),
       ] })
+    startResponseLost = false
     command.ui.run({ sessionId: 'B' })
-    await settle()
+    for (let i = 0; i < 4; i++) await settle()
     assert.equal(byName('请外援工作台').props['data-comparison-run'], 'unified-task')
     assert.equal(byName('新增窗口配置'), undefined)
     assert.ok(find(byName('主线'), (node) => node.props['data-multipane-native-conversation'] === 'B'))
     assert.ok(byText('等待官方子任务完成后汇总', 'span'))
-    assert.ok(!byName('采用并继续 · 主线') || byName('采用并继续 · 主线').props.disabled, 'an active official child prevents adopting an unfinished mainline')
+    assert.ok(!byName('采纳 · 主线') || byName('采纳 · 主线').props.disabled, 'an active official child prevents adopting an unfinished mainline')
     assert.ok(byText('检查现有实现', 'span'))
     assert.equal(byName('广播消息'), undefined)
     assert.deepEqual(find(screen, node => node.props['data-layout'] === 'triple').children.filter(node => node?.type === 'article')
@@ -1636,18 +3632,27 @@ test('sidebar presets reopen independently while task actions and notifications 
     assert.equal(byName('选中 主线 作为广播对象').props.checked, false)
     assert.equal(byName('选中 窗口 2 作为广播对象').props.checked, true)
     assert.equal(byName('选中 窗口 3 作为广播对象').props.checked, true)
-    assert.equal(byName('采用并继续 · 主线').props.disabled, false, 'the completed mainline is selectable alongside assistants')
+    assert.equal(byName('采纳 · 主线').props.disabled, false, 'the completed mainline is selectable alongside assistants')
+    const taskPaneHeader = find(byName('窗口 2'), node => node.type === 'header')
+    assert.ok(find(taskPaneHeader, node => node.props['aria-label'] === '采纳 · 窗口 2'))
+    const removeMainline = byName('移出此窗口 · 主线')
+    assert.ok(!removeMainline || removeMainline.props.disabled)
     const priorSinglePresentation = structuredClone(run)
     const requestsBeforeSingle = requests.length
-    byName('窗口 3').props.onPointerDownCapture()
-    render()
-    byName('单窗口布局').props.onClick()
+    byName('最大化窗口 · 主线').props.onClick()
+    await settle()
+    assert.ok(byName('主线'))
+    assert.equal(byName('窗口 2'), undefined)
+    assert.ok(byText('显示其他 2 个窗口'))
+    byName('还原窗口 · 主线').props.onClick()
+    await settle()
+    byName('最大化窗口 · 窗口 3').props.onClick()
     await settle()
     assert.ok(byName('窗口 3'))
     assert.equal(byName('窗口 2'), undefined)
     assert.equal(byName('主线'), undefined)
     assert.equal(byName('广播消息'), undefined)
-    assert.equal(byName('单窗口布局').props['aria-pressed'], true)
+    assert.equal(byName('单窗口布局').props['aria-pressed'], false)
     byName('三格布局').props.onClick()
     await settle()
     assert.ok(byName('主线'))
@@ -1685,32 +3690,31 @@ test('sidebar presets reopen independently while task actions and notifications 
     await settle()
     byName('窗口 2 的工作树').props.onClick()
     await settle()
-    const defaultsBeforeMode = JSON.stringify(standaloneSettings)
-    change(byName('窗口 2 的本轮方式'), 'trial')
+    // Permission is a fact shown on the pane, not a switch the user has to set.
+    assert.equal(byName('窗口 2 的任务权限'), undefined)
+    assert.ok(byName('窗口 2 的权限'))
+    byName('工作树设置').props.onClick()
     await settle()
-    assert.deepEqual(requests.filter(({ method }) => method === 'comparison.mode').at(-1).payload,
-      { runId: run.id, routeId: 'a', mode: 'trial' })
-    assert.equal(JSON.stringify(standaloneSettings), defaultsBeforeMode)
-    assert.equal(byName('窗口 2 的本轮方式').props.value, 'trial')
-    assert.equal(byName('主线 的本轮方式'), undefined)
-    byName('窗口 2 的工作树').props.onClick()
+    const locationDetails = find(screen, node => node.type === 'details' && node.children.some(child =>
+      child?.type === 'summary' && child.children.includes('工作树位置与命名')))
+    assert.equal(locationDetails?.props.open, true, 'the shortcut expands its destination')
+    byName('关闭设置').props.onClick()
     await settle()
     const nativeStart = requests.filter(({ method }) => method === 'comparison.start').at(-1).payload
     assert.equal(nativeStart.nativeWorkbench, true)
     assert.equal(nativeStart.requireGitChoice, true)
     assert.equal(nativeStart.question, '')
-    byText('结果').props.onClick()
+    compareRecent().props.onClick()
     await settle()
     assert.ok(byName('主线的结果'))
-    assert.equal(byName('广播记录').props.value, '')
-    assert.ok(byText('Later mainline reply', 'div'))
-    change(byName('广播记录'), 'native-auto')
-    render()
+    assert.equal(broadcastPicker().props.value, 'native-auto')
     assert.ok(byText('主线参考', 'h3'))
     assert.ok(byText('Original mainline reply', 'div'))
     assert.equal(byText('Later mainline reply', 'div'), undefined)
     assert.ok(byText(otherResult.replies[0], 'div'))
-    assert.equal(find(byName('窗口 2 的结果'), node => node.type === 'details' && node.props.className?.includes('result-response')).props.open, true)
+    const originalReply = rawReply(byName('窗口 2 的结果'))
+    assert.ok(originalReply)
+    assert.equal(Boolean(originalReply.props.open), false)
     const routeCard = byName('窗口 2 的结果')
     assert.equal(routeCard.children.some(node => node?.type === 'p' && node.children.includes(routeA.instruction)), false)
     const instructions = find(routeCard, node => node.type === 'details' &&
@@ -1722,31 +3726,41 @@ test('sidebar presets reopen independently while task actions and notifications 
     assert.equal(byName('清理工作树'), undefined)
     const adoptsBefore = requests.filter(({ method }) => method === 'comparison.select').length
     const promptsBeforeAdoption = requests.filter(({ method }) => method === 'comparison.followup' || method === 'comparison.implementation.prepare').length
-    const cleanupBeforeAdoption = requests.filter(({ method }) => method === 'comparison.cleanup.apply').length
+    const cleanupBeforeAdoption = requests.filter(({ method }) => method === 'comparison.cleanup.delete').length
     const applyBeforeAdoption = requests.filter(({ method }) => method === 'comparison.application.apply').length
-    byName('采用并继续 · 窗口 2').props.onClick()
+    const bringBack = byName('带回原对话 · 窗口 2')
+    assert.ok(byName('采纳 · 窗口 2'), 'the task result can stay in its own conversation')
+    assert.match(bringBack.props['aria-description'], /原会话.*未提交/)
+    bringBack.props.onClick()
     await settle()
-    assert.ok(byName('带回主线'))
+    assert.ok(byName('带回原对话'))
     assert.equal(requests.filter(({ method }) => method === 'comparison.select').length, adoptsBefore,
       'task adoption does not select a candidate or collapse windows before the handoff')
     assert.ok(byName('主线的结果'))
-    assert.equal(requests.filter(({ method }) => method === 'comparison.cleanup.apply').length, cleanupBeforeAdoption)
+    assert.equal(requests.filter(({ method }) => method === 'comparison.cleanup.delete').length, cleanupBeforeAdoption)
     assert.equal(requests.filter(({ method }) => method === 'comparison.application.apply').length, applyBeforeAdoption)
-    assert.ok(byText('保留并采用'))
-    assert.ok(byText('保留并采用').props.className.includes('primary'), 'keep is the default adoption action')
-    assert.ok(byText('删除并采用'))
-    assert.ok(byName('未选窗口删除范围'))
+    assert.ok(byText('确认带回').props.className.includes('primary'))
+    assert.equal(byText('删除其他窗口并带回'), undefined)
+    assert.equal(byName('未选窗口删除范围'), undefined)
+    assert.ok(byText('1 个改动文件', 'summary'))
+    assert.ok(byText('+chosen change', 'pre'))
     assert.ok(byText('将回复和改动带回原主线，保存为上下文。你下次发言时再继续。', 'p'))
     taskHandoffUnconfirmed = true
-    byText('保留并采用').props.onClick()
+    byText('确认带回').props.onClick()
     await settle()
-    assert.ok(byName('带回主线'))
+    assert.ok(byName('核对交接'))
     assert.equal(run.selection, undefined, 'an unconfirmed context record never changes the continuation')
     assert.equal(requests.some(({ method }) => method === 'comparison.task.adoption.cleanup.preview'), false,
       'cleanup cannot start before the mainline confirms receipt')
-    byText('重新检查').props.onClick()
+    const handoffDialog = byName('核对交接')
+    find(handoffDialog, node => node.type === 'button' && node.children.includes('关闭')).props.onClick()
     await settle()
-    byText('保留并采用').props.onClick()
+    byText('核对交接').props.onClick()
+    await settle()
+    assert.ok(byText('已写入主线', 'dd'))
+    assert.ok(byText('已保存', 'dd'))
+    assert.ok(byText('结束交接'))
+    byText('继续交接').props.onClick()
     await settle()
     assert.equal(focusedPane, '主线')
     assert.equal(requests.some(({ method }) => method === 'comparison.task.adoption.cleanup.preview'), false, 'successful adoption does not add a second cleanup dialog')
@@ -1758,12 +3772,12 @@ test('sidebar presets reopen independently while task actions and notifications 
     assert.equal(byText('开始实施'), undefined)
     assert.equal(requests.filter(({ method }) => method === 'comparison.followup' || method === 'comparison.implementation.prepare').length,
       promptsBeforeAdoption, 'bringing a result back only records context; the user decides when to send the next native message')
-    byText('结果').props.onClick()
+    openLatestWindowResults()
     await settle()
-    assert.ok(byName('回到主线继续 · 窗口 2'))
+    assert.ok(byName('采纳 · 主线'))
     assert.equal(find(byName('窗口 2 的结果'), node => node.type === 'button' && node.children.includes('预览并带回主线')), undefined,
       'task adoption has one handoff entry rather than a separate apply action')
-    byText('对话').props.onClick()
+    byText('返回对话').props.onClick()
     render()
     byName('三格布局').props.onClick()
     render()
@@ -1771,17 +3785,61 @@ test('sidebar presets reopen independently while task actions and notifications 
     assert.ok(byName('窗口 3'))
     assert.ok(byName('广播消息'), 'cleanup stays reachable from conversations')
     assert.equal(byName('窗口 3 的结果'), undefined)
-    const cleanupBefore = requests.filter(({ method }) => method === 'comparison.cleanup.apply').length
-    byName('清理工作树').props.onClick()
+    const cleanupBefore = requests.filter(({ method }) => method === 'comparison.cleanup.delete').length
+    const toolbar = find(screen, node => node.props.className === 'dsh-multipane__toolbar' &&
+      node.children.some(child => child?.type === 'details' && child.children[0]?.props['aria-label'] === '更多操作'))
+    assert.ok(toolbar)
+    assert.equal(toolbar.children.some(child => child?.props?.['aria-label'] === '清理工作树'), false)
+    const cleanupMenu = toolbar.children.find(child => child?.type === 'details' && child.children[0]?.props['aria-label'] === '更多操作')
+    const focusCountBeforeCleanup = cleanupHeadingFocuses
+    buttonIn(cleanupMenu, '清理工作树').props.onClick()
     await settle()
     const cleanup = byName('清理预览')
     assert.ok(cleanup)
     assert.equal(run.routes[2].cleanedAt, undefined)
-    assert.equal(requests.filter(({ method }) => method === 'comparison.cleanup.apply').length, cleanupBefore)
-    find(cleanup, node => node.type === 'button' && node.children.some(child => typeof child === 'string' && child.startsWith('确认回收'))).props.onClick()
+    assert.equal(requests.filter(({ method }) => method === 'comparison.cleanup.delete').length, cleanupBefore)
+    assert.equal(byText('永久删除所选工作树').props.disabled, true)
+    assert.equal(cleanupHeadingFocuses, focusCountBeforeCleanup + 1)
+    byName('选择删除 窗口 3').props.onChange({currentTarget: {checked: true}})
     await settle()
-    assert.equal(run.routes[2].cleanedAt, date)
+    assert.equal(cleanupHeadingFocuses, focusCountBeforeCleanup + 1, 'selecting an item keeps keyboard focus on it')
+    byText('永久删除 1 棵工作树 · 1.0 KiB').props.onClick()
+    await settle()
+    assert.ok(run.routes[2].releasedWorktree)
+    assert.equal(run.routes[2].cleanedAt, undefined)
+    assert.equal(run.routes[2].purgedAt, undefined)
     assert.equal(run.routes[1].cleanedAt, undefined)
+
+    byText('关闭清理预览').props.onClick()
+    const beforeRetainedOnly = run
+    run = {...run, mainline: undefined, routes: [], selection: undefined, appliedResult: undefined, taskAdoption: undefined,
+      retainedWorktrees: [{id: 'old-only', routeId: 'removed-window', title: '已移走的窗口', sessionId: 'old-archive',
+        path: '/old-worktree', cwd: '/old-worktree', quarantinePath: '/recycle/old-only'}]}
+    await [...intervals.values()].at(-1)()
+    await settle()
+    byName('清理工作树').props.onClick()
+    await settle()
+    assert.equal(cleanupHeadingFocuses, focusCountBeforeCleanup + 2, 'reopening cleanup focuses its heading again')
+    assert.ok(byText('旧版目录已保留', 'span'))
+    assert.equal(byName('恢复 已移走的窗口 · 旧工作树 · /old-worktree 的目录'), undefined)
+    assert.equal(byName('永久删除 已移走的窗口 · 旧工作树 · /old-worktree 的目录'), undefined)
+    assert.equal(run.retainedWorktrees[0].quarantinePath, '/recycle/old-only')
+    byText('关闭清理预览').props.onClick()
+    run = {...run, retainedWorktrees: [{...run.retainedWorktrees[0], purgePending: true}]}
+    await [...intervals.values()].at(-1)()
+    await settle()
+    byName('清理工作树').props.onClick()
+    await settle()
+    byText('继续永久删除').props.onClick()
+    await settle()
+    assert.equal(byText('同时删除本地分支 legacy/keep-me'), undefined)
+    byText('确认永久删除').props.onClick()
+    await settle()
+    assert.equal(run.retainedWorktrees[0].purgedAt, date)
+    byText('关闭清理预览').props.onClick()
+    run = beforeRetainedOnly
+    await [...intervals.values()].at(-1)()
+    await settle()
 
     const paired = saveProjectRun(makeRun({ entry: 'standalone', nativeWorkbench: true, id: 'saved-pair',
       sourceSessionId: 'saved-pair', sourceCwd: project, layout: 'triple', question: '讨论索引',
@@ -1792,12 +3850,10 @@ test('sidebar presets reopen independently while task actions and notifications 
           workspace: { mode: 'create' }, allocatedWorktree: { path: '/trees/third', branch: 'assist/third', linked: { ready: true } } }] }))
     const oldPair = saveProjectRun(makeRun({ entry: 'standalone', id: 'old-pair', sourceSessionId: 'old-pair',
       sourceCwd: project, layout: 'dual', question: '历史双窗口', routes: standaloneRoutes }))
-    const groupFor = (pair, hasConversation) => ({ id: pair.id, entry: pair.entry, layout: pair.layout,
-      sourceSessionId: pair.sourceSessionId, sourceCwd: pair.sourceCwd, title: pair.question || '空白工作台',
-      createdAt: pair.createdAt, updatedAt: pair.updatedAt, phase: pair.phase, hasConversation,
-      members: pair.routes.map((route, index) => ({ sessionId: route.sessionId, title: '窗口 ' + (index + 1) })) })
-    savedGroups = [groupFor(projectRun), groupFor(paired, true), groupFor(oldPair, true)]
-    storage.delete('dsh-multipane:last-workbench:' + project)
+    const archivedPair = saveProjectRun({ ...oldPair, id: 'archived-pair', question: '已归档的记录', archivedAt: date,
+      nativeWorkbench: true, sourceAtSeq: -1, baseCommit: 'abcdef012345' })
+    savedGroups = [groupFor(archivedPair, true), groupFor(projectRun), groupFor(paired, true), groupFor(oldPair, true)]
+    storage.set('dsh-multipane:last-workbench:' + project, archivedPair.id)
     const groupedOpens = requests.filter(({ method }) => method === 'comparison.standalone.open').length
     layout.selectPanel(null)
     await settle()
@@ -1806,6 +3862,92 @@ test('sidebar presets reopen independently while task actions and notifications 
     assert.equal(byName('请外援工作台').props['data-comparison-run'], paired.id)
     assert.equal(requests.filter(({ method }) => method === 'comparison.standalone.open').length, groupedOpens)
     assert.ok(byName('三格布局').props['aria-pressed'])
+
+    const archiveEvents = []
+    workbenchEvents.addEventListener('qask-workbenches-changed', event => archiveEvents.push(event.type))
+    byName('工作台列表').props.onClick()
+    await settle()
+    const archiveFilter = () => byName('工作台归档状态')
+    assert.equal(archiveFilter().props.value, 'active')
+    assert.equal(byName('恢复 已归档的记录'), undefined)
+    archiveBlockedOnce = true
+    byName('归档 历史双窗口').props.onClick()
+    await settle()
+    assert.ok(byText('工作台正在删除，请稍后重试。', 'p'))
+    assert.ok(byName('归档 历史双窗口'))
+    assert.equal(archiveEvents.length, 0)
+
+    byName('归档 历史双窗口').props.onClick()
+    await settle()
+    assert.equal(byName('归档 历史双窗口'), undefined)
+    assert.equal(projectRuns.get(oldPair.id).archivedAt, date)
+    assert.equal(archiveEvents.length, 1)
+    change(archiveFilter(), 'archived')
+    await settle()
+    assert.ok(byName('恢复 已归档的记录'))
+    assert.ok(byName('恢复 历史双窗口').children.includes('恢复'))
+    assert.equal(byName('归档 讨论索引'), undefined)
+
+    change(archiveFilter(), 'all')
+    await settle()
+    assert.ok(byName('恢复 已归档的记录'))
+    assert.ok(byName('归档 讨论索引'))
+    assert.ok(byText('已归档', 'span'))
+    byName('恢复 历史双窗口').props.onClick()
+    await settle()
+    assert.ok(byName('归档 历史双窗口'))
+    assert.equal(projectRuns.get(oldPair.id).archivedAt, undefined)
+    assert.equal(archiveEvents.length, 2)
+
+    savedGroups = savedGroups.map(group => group.id === archivedPair.id ? { ...group, archivedAt: undefined } : group)
+    workbenchEvents.dispatchEvent(new Event('qask-workbenches-changed'))
+    await settle()
+    assert.ok(byName('归档 已归档的记录'), 'the open list refreshes after a change elsewhere in the client')
+    savedGroups = savedGroups.filter(group => group.id !== archivedPair.id)
+    change(archiveFilter(), 'archived')
+    await settle()
+    assert.ok(byText('暂无已归档的工作台', 'p'))
+    change(archiveFilter(), 'active')
+    await settle()
+
+    const activeProjectGroups = savedGroups
+    savedGroups = [groupFor(archivedPair, true)]
+    workbenchEvents.dispatchEvent(new Event('qask-workbenches-changed'))
+    await settle()
+    assert.ok(byText('暂无未归档的工作台', 'p'))
+    change(archiveFilter(), 'archived')
+    await settle()
+    assert.ok(byName('恢复 已归档的记录'))
+
+    const previousGroup = byName('请外援工作台').props['data-comparison-run']
+    find(screen, node => node.type === 'button' && node.props.title === archivedPair.question).props.onClick()
+    await settle()
+    assert.equal(byName('请外援工作台').props['data-comparison-run'], archivedPair.id)
+    assert.ok(byText('已归档', 'span'))
+    assert.equal(byName('广播输入框'), undefined)
+    assert.equal(byName('选中 窗口 2 作为广播对象'), undefined)
+    assert.ok(find(byName('窗口 2'), node => node.props['data-multipane-history-only'] === true))
+    worktreeOptions = {git: true, projectWorktree: project, branches: ['main', 'available-branch'], worktrees: [
+      {path: project, branch: 'main'},
+      {path: '/extra-worktree', branch: 'available-tree', cleanupId: 'extra-worktree'},
+    ]}
+    byName('窗口 2 的工作树').props.onClick()
+    await settle()
+    assert.ok(byName('窗口 2 的工作树详情'))
+    assert.equal(byText('新建工作树'), undefined)
+    assert.equal(byName('在当前目录切换 Git 分支'), undefined)
+    assert.equal(byName('使用项目目录'), undefined)
+    assert.equal(byName('删除工作树目录 available-tree'), undefined)
+    byName('窗口 2 的工作树').props.onClick()
+    worktreeOptions = undefined
+    savedGroups = activeProjectGroups
+    byName('工作台列表').props.onClick()
+    await settle()
+    change(archiveFilter(), 'active')
+    await settle()
+    const previousGroupTitle = activeProjectGroups.find(group => group.id === previousGroup).title
+    find(screen, node => node.type === 'button' && node.props.title === previousGroupTitle).props.onClick()
+    await settle()
 
     for (const [options, message] of [
       [{ git: false, worktrees: [] }, '此项目尚未使用 Git，各窗口共享项目目录。'],
@@ -1822,7 +3964,118 @@ test('sidebar presets reopen independently while task actions and notifications 
     }
     worktreeOptions = undefined
 
-    byText('结果').props.onClick()
+    worktreeOptions = {git: true, projectWorktree: '/standalone', worktrees: [{path: '/stale-worktree', branch: 'stale-tree'}]}
+    byName('窗口 1 的工作树').props.onClick()
+    await settle()
+    assert.ok(find(byName('窗口 1 的工作树详情'), node => node.props['data-worktree-path'] === '/stale-worktree'))
+    byName('窗口 1 的工作树').props.onClick()
+    await settle()
+    let finishOldWorktrees
+    worktreeOptionsGate = new Promise(resolve => { finishOldWorktrees = resolve })
+    byName('窗口 1 的工作树').props.onClick()
+    await settle()
+    const oldWorktreeSignal = worktreeListSignal
+    assert.ok(byText('读取工作树…', 'p'))
+    assert.equal(find(byName('窗口 1 的工作树详情'), node => node.props['data-worktree-path'] === '/stale-worktree'), undefined,
+      'reopening never shows the previous read while a current request is pending')
+
+    worktreeOptions = {git: true, projectWorktree: '/standalone', worktrees: [
+      {path: '/standalone', branch: 'main'},
+      {path: '/existing-feature', branch: 'feature/review', inUse: '窗口 2'},
+      {path: '/previous-worktree', branch: 'feature/previous', inUse: '其他工作台'},
+      {path: '/standalone/src', branch: 'nested'},
+      {path: '/standalone/src/p', branch: 'sibling'},
+    ], branches: ['main', 'feature/review', 'feature/previous', 'nested', 'sibling', 'release']}
+    let finishNestedWorktrees
+    worktreeOptionsGate = new Promise(resolve => { finishNestedWorktrees = resolve })
+    saveProjectRun({...paired, sourceCwd: '/standalone/src', routes: paired.routes.map((route, index) => index === 0
+      ? {...route, phase: 'running', cwd: '/standalone/src/pkg'}
+      : route)})
+    await [...intervals.values()].at(-1)()
+    await settle()
+    assert.equal(oldWorktreeSignal.aborted, true)
+    assert.notEqual(worktreeListSignal, oldWorktreeSignal)
+    const beforeBoundWorktree = requests.findLastIndex(({method}) => method === 'comparison.worktree.list')
+    finishOldWorktrees()
+    await settle()
+    assert.ok(byText('读取工作树…', 'p'))
+    assert.equal(byName('工作目录'), undefined, 'a delayed result for the previous project cannot fill the current chooser')
+    finishNestedWorktrees()
+    worktreeOptionsGate = undefined
+    await settle()
+    const boundTrees = byName('工作目录')
+    assert.equal(boundTrees.children[0].props.key, '/standalone/src')
+    assert.equal(boundTrees.children[0].props['aria-current'], 'true', 'the longest worktree ancestor with a path boundary is current')
+    assert.equal(boundTrees.children[1].props.key, '/standalone', 'the project root stays in the list')
+    assert.ok(find(boundTrees.children[1], node => node.type === 'small' && node.children.includes('项目目录')))
+    assert.ok(find(boundTrees, node => node.type === 'small' && node.children.includes('窗口 2') &&
+      node.props.title === '正在被「窗口 2」使用'))
+    assert.ok(find(boundTrees, node => node.type === 'small' && node.children.includes('其他工作台') &&
+      node.props.title === '仍被其他工作台引用'))
+    assert.equal(find(boundTrees, node => node.type === 'button'), undefined, 'a bound pane cannot switch worktrees')
+    assert.equal(byName('在当前目录切换 Git 分支'), undefined, 'a running pane does not offer a branch switch')
+    const createBoundWorktree = byText('新建工作树').props.onClick
+    createBoundWorktree()
+    createBoundWorktree()
+    await settle()
+    assert.ok(byText('分支名已存在。', 'p'))
+    assert.ok(byName('窗口 1 的工作树详情'), 'a failed create keeps the selector open')
+    assert.equal(find(byName('窗口 1 的工作树详情'), node => node.type === 'input'), undefined)
+    assert.deepEqual(requests.slice(beforeBoundWorktree).map(({method}) => method),
+      ['comparison.worktree.list', 'comparison.worktree.create'], 'a rapid double click sends only one create request')
+    byText('新建工作树').props.onClick()
+    await settle()
+    assert.ok(byText('已新建工作树「feature/new-tree」，当前窗口继续使用原工作树。', 'p'))
+    const updatedTrees = byName('工作目录')
+    assert.deepEqual(updatedTrees.children.slice(0, 3).map(row => row.props.key),
+      ['/standalone/src', '/standalone', '/trees/new-tree'])
+    assert.ok(find(updatedTrees.children[2], node => node.type === 'small' && node.children.includes('刚创建')))
+    assert.deepEqual(byName('工作目录路径').children, ['…/src/pkg'])
+    assert.equal(byName('工作目录路径').props.title, '/standalone/src/pkg')
+    assert.deepEqual(requests.slice(beforeBoundWorktree).map(({method}) => method),
+      ['comparison.worktree.list', 'comparison.worktree.create', 'comparison.worktree.create'])
+    byName('窗口 1 的工作树').props.onClick()
+
+    byName('窗口 3 的工作树').props.onClick()
+    await settle()
+    byName('使用项目目录').props.onClick()
+    await settle()
+    assert.equal(byName('窗口 3 的工作树详情'), undefined)
+    assert.match(byName('窗口 3 的工作树').props.title, /\/standalone\/src/)
+
+    byName('窗口 3 的工作树').props.onClick()
+    await settle()
+    const beforeCreateAndSwitch = requests.length
+    byText('新建工作树').props.onClick()
+    await settle()
+    const switched = requests.slice(beforeCreateAndSwitch).filter(({method}) => method === 'comparison.worktree.set')
+    assert.deepEqual(switched.map(({payload}) => payload), [{runId: 'saved-pair', routeId: 'c', workspace: {mode: 'create'}}])
+    assert.equal(byName('窗口 3 的工作树详情'), undefined)
+    assert.match(byName('窗口 3 的工作树').props.title, /assist\/new-third.*\/trees\/new-third/)
+
+    byName('窗口 3 的工作树').props.onClick()
+    await settle()
+    byText('指定分支名…').props.onClick()
+    render()
+    const createForm = byName('新建工作树')
+    assert.deepEqual(createForm.children.filter(node => node.type === 'label').map(label => label.children[0]), ['Git 分支名'])
+    const branchInput = find(createForm, node => node.type === 'input')
+    assert.equal(branchInput.props.placeholder, '留空自动生成')
+    change(branchInput, ' feature/named-third ')
+    render()
+    byText('新建并使用').props.onClick()
+    await settle()
+    assert.deepEqual(requests.at(-1).payload, {runId: 'saved-pair', routeId: 'c',
+      workspace: {mode: 'create', branch: 'feature/named-third'}})
+    assert.equal(byName('窗口 3 的工作树详情'), undefined)
+    assert.match(byName('窗口 3 的工作树').props.title, /feature\/named-third.*\/trees\/named-third/)
+
+    worktreeOptions = undefined
+    saveProjectRun(paired)
+    await [...intervals.values()].at(-1)()
+    await settle()
+
+    openLatestWindowResults()
     render()
     assert.equal(byName('清理工作树'), undefined)
     assert.equal(find(byName('窗口 1 的结果'), node => node.type === 'button' && node.children.includes('预览并带回窗口 1')), undefined)
@@ -1834,7 +4087,7 @@ test('sidebar presets reopen independently while task actions and notifications 
     assert.match(windowOneDraft, /^窗口已有草稿\n\n.*\n\nOriginal reply$/s)
     assert.ok(byText('建议已加入「窗口 1」的草稿，确认后发送。', 'p'))
     assert.equal(requests.filter(({ method, payload }) => method === 'comparison.followup' && payload.runId === paired.id).length, 0)
-    byText('结果').props.onClick()
+    openLatestWindowResults()
     render()
     change(byName('窗口 2 的结果版本'), 'latest')
     render()
@@ -1860,7 +4113,7 @@ test('sidebar presets reopen independently while task actions and notifications 
     assert.equal(focusedPane, '窗口 1')
     assert.equal(byName('窗口 2'), undefined)
     assert.ok(byText('改动已带回窗口 1。请在这里重新测试。', 'p'))
-    assert.ok(byText('待验证', 'strong'))
+    assert.ok(byText('待复测', 'strong'))
     assert.equal(projectRuns.get(paired.id).routes[1].cleanedAt, undefined)
     byText('填入验收请求').props.onClick()
     await settle()
@@ -1870,14 +4123,15 @@ test('sidebar presets reopen independently while task actions and notifications 
     await [...intervals.values()].at(-1)()
     await settle()
     assert.ok(byText('验证通过', 'strong'))
-    byText('结果').props.onClick()
+    openLatestWindowResults()
     render()
     assert.ok(byText('已带回窗口 1', 'span'))
-    const cleanupWrites = requests.filter(({ method }) => method === 'comparison.cleanup.apply').length
+    const cleanupWrites = requests.filter(({ method }) => method === 'comparison.cleanup.delete').length
     byName('清理工作树').props.onClick()
     await settle()
-    assert.ok(byText('确认回收 1 个目录 · 1.0 KiB'))
-    assert.equal(requests.filter(({ method }) => method === 'comparison.cleanup.apply').length, cleanupWrites)
+    assert.equal(byText('永久删除所选工作树').props.disabled, true)
+    assert.equal(byName('选择删除 窗口 3').props.checked, false)
+    assert.equal(requests.filter(({ method }) => method === 'comparison.cleanup.delete').length, cleanupWrites)
 
     byName('工作台列表').props.onClick()
     await settle()
@@ -1886,7 +4140,7 @@ test('sidebar presets reopen independently while task actions and notifications 
     assert.ok(byName('收起 历史双窗口').props['aria-expanded'])
     find(screen, (node) => node.type === 'button' && node.props.title === '历史双窗口').props.onClick()
     await settle()
-    assert.equal(byName('方案对比工作台').props['data-comparison-run'], oldPair.id)
+    assert.equal(byName('请外援工作台').props['data-comparison-run'], oldPair.id)
     assert.ok(byName('双格布局').props['aria-pressed'])
     assert.ok(find(byName('窗口 1'), (node) => node.props['data-multipane-native-conversation'] === 'standalone-a'))
 
@@ -1906,16 +4160,16 @@ test('sidebar presets reopen independently while task actions and notifications 
     assert.equal(selectedPanel, null)
     layout.selectPanel('multipane')
     await settle()
-    assert.equal(byName('方案对比工作台').props['data-comparison-run'], oldPair.id)
+    assert.equal(byName('请外援工作台').props['data-comparison-run'], oldPair.id)
     assert.equal(requests.filter(({ method }) => method === 'comparison.standalone.open').length, groupedOpens)
 
-    const deletionRun = saveProjectRun(makeRun({ entry: 'standalone', nativeWorkbench: true, id: 'adoption-delete',
-      sourceSessionId: 'adoption-delete', sourceCwd: project, layout: 'dual', question: '工作树删除确认', snapshotId: 'baseline',
-      routes: [{ ...routeA, sessionId: 'delete-first', cwd: project }, { ...routeB, sessionId: 'delete-second', result: latest, repoRoot: routeB.cwd, allocatedWorktree: { path: routeB.cwd, linked: { ready: true } } }] }))
-    savedGroups = [groupFor(deletionRun, true), ...savedGroups]
+    const continuationRun = saveProjectRun(makeRun({ entry: 'standalone', nativeWorkbench: true, id: 'adoption-with-worktree',
+      sourceSessionId: 'adoption-with-worktree', sourceCwd: project, layout: 'dual', question: '保留其他工作树直接继续', snapshotId: 'baseline',
+      routes: [{ ...routeA, sessionId: 'continue-first', cwd: project }, { ...routeB, sessionId: 'retained-second', result: latest, repoRoot: routeB.cwd, allocatedWorktree: { path: routeB.cwd, linked: { ready: true } } }] }))
+    savedGroups = [groupFor(continuationRun, true), ...savedGroups]
     byName('工作台列表').props.onClick()
     await settle()
-    find(screen, node => node.type === 'button' && node.props.title === '工作树删除确认').props.onClick()
+    find(screen, node => node.type === 'button' && node.props.title === continuationRun.question).props.onClick()
     await settle()
     assert.ok(byName('窗口 1'), 'the saved workbench opens its native conversations')
     assert.equal(byName('窗口 1 的结果'), undefined, 'adoption does not require visiting results')
@@ -1928,10 +4182,10 @@ test('sidebar presets reopen independently while task actions and notifications 
       { result: { ...latest, status: 'running' } },
       { result: { ...latest, replies: [] } },
     ]) {
-      saveProjectRun({ ...deletionRun, routes: [{ ...deletionRun.routes[0], ...unavailable }, deletionRun.routes[1]] })
+      saveProjectRun({ ...continuationRun, routes: [{ ...continuationRun.routes[0], ...unavailable }, continuationRun.routes[1]] })
       await [...intervals.values()].at(-1)()
       await settle()
-      const unavailableAdoption = byName('采用并继续 · 窗口 1')
+      const unavailableAdoption = byName('采纳 · 窗口 1')
       assert.ok(!unavailableAdoption || unavailableAdoption.props.disabled, 'only a complete idle reply can be adopted')
       if (unavailable.phase) {
         assert.equal(unavailableAdoption, undefined, 'a previous completed reply must not hide the current running or failure status')
@@ -1940,93 +4194,54 @@ test('sidebar presets reopen independently while task actions and notifications 
       }
     }
     assert.equal(requests.filter(({ method }) => method === 'comparison.select').length, adoptionCallsBefore)
-    saveProjectRun(deletionRun)
+    saveProjectRun(continuationRun)
     await [...intervals.values()].at(-1)()
     await settle()
-    const retainedBefore = structuredClone(projectRuns.get(deletionRun.id).routes[1])
+    const retainedBefore = structuredClone(projectRuns.get(continuationRun.id).routes[1])
     const cleanupRequestsBefore = requests.filter(({ method }) => /comparison\.(selection\.cleanup|cleanup\.)/.test(method)).length
     const completedHeader = find(byName('窗口 1'), node => node.type === 'header')
-    assert.equal(find(completedHeader, node => node.props.role === 'status' && node.props['data-phase'] === 'completed'), undefined,
-      'the adoption button replaces the completed status instead of adding a second header control')
-    byName('采用并继续 · 窗口 1').props.onClick()
+    const adoptHere = find(completedHeader, node => node.props['aria-label'] === '采纳 · 窗口 1')
+    assert.ok(adoptHere, 'the completed pane can be adopted directly from its header')
+    adoptHere.props.onClick()
     await settle()
-    assert.ok(byName('采用窗口'))
-    assert.equal(projectRuns.get(deletionRun.id).selection, undefined, 'preview does not adopt or delete')
-    assert.equal(requests.filter(({ method }) => method === 'comparison.select').length, adoptionCallsBefore)
-    assert.ok(byText('保留并继续').props.className.includes('primary'), 'keep is the primary choice')
-    byText('保留并继续').props.onClick()
-    await settle()
-    assert.equal(byName('采用窗口'), undefined)
+    await confirmPaneAdoption()
+    assert.equal(byText('保留并继续'), undefined)
+    assert.equal(projectRuns.get(continuationRun.id).selection.sessionId, 'continue-first')
+    assert.equal(requests.filter(({ method }) => method === 'comparison.select').length, adoptionCallsBefore + 1)
     assert.equal(focusedPane, '窗口 1')
-    assert.deepEqual(projectRuns.get(deletionRun.id).routes[1], retainedBefore)
+    assert.deepEqual(projectRuns.get(continuationRun.id).routes[1], retainedBefore)
     assert.equal(byName('窗口 2'), undefined)
     assert.equal(byName('广播消息'), undefined)
+    byText('显示其他 1 个窗口').props.onClick()
+    await settle()
+    assert.ok(byName('窗口 2'))
+    assert.ok(byName('广播消息'))
     const adoptedHeader = find(byName('窗口 1'), node => node.type === 'header')
-    assert.ok(find(adoptedHeader, node => node.props.role === 'status' && node.children.includes('已采用')))
-    const selectedRun = projectRuns.get(deletionRun.id)
+    assert.equal(find(adoptedHeader, node => node.props.role === 'status' && node.children.includes('已采用')), undefined)
+    const selectedRun = projectRuns.get(continuationRun.id)
     saveProjectRun({ ...selectedRun, routes: selectedRun.routes.map((route, index) => index ? route : {
       ...route, result: { ...route.result, id: 'continued-after-adoption' },
     }) })
     await [...intervals.values()].at(-1)()
     await settle()
-    assert.equal(byName('采用并继续 · 窗口 1'), undefined, 'continuing an adopted single window never asks the user to adopt it again')
-    assert.equal(requests.filter(({ method }) => /comparison\.(selection\.cleanup|cleanup\.)/.test(method)).length, cleanupRequestsBefore + 1,
-      'keep previews the choice without cleanup writes')
+    assert.ok(adoptedIndicator('窗口 1'))
+    assert.equal(byName('合入主线 · 窗口 1'), undefined)
+    byName('最大化窗口 · 窗口 1').props.onClick()
+    await settle()
+    assert.ok(byName('窗口 1'))
+    assert.equal(byName('窗口 2'), undefined)
+    assert.equal(byName('采纳 · 窗口 1'), undefined)
+    assert.ok(adoptedIndicator('窗口 1'), 'the focused pane shows its state when it has no merge action')
+    assert.equal(requests.filter(({ method }) => method === 'comparison.select').length, adoptionCallsBefore + 1,
+      'continuing an adopted single window never asks the user to adopt it again')
+    assert.equal(requests.filter(({ method }) => /comparison\.(selection\.cleanup|cleanup\.)/.test(method)).length, cleanupRequestsBefore,
+      'continuing never previews or performs cleanup')
     assert.equal(requests.filter(({ method }) => method === 'comparison.select').at(-1).payload.cleanupFingerprint, undefined)
-
-    for (const [id, previewFailure, stale, partial] of [
-      ['adoption-delete-retry', true, true, false],
-      ['adoption-delete-partial', false, false, true],
-    ]) {
-      const fixture = saveProjectRun({ ...deletionRun, id, sourceSessionId: id, question: id,
-        routes: [...deletionRun.routes, ...(partial ? [{ ...routeB, id: 'c', title: '窗口 3', sessionId: 'protected-third', phase: 'running' }] : [])] })
-      savedGroups = [groupFor(fixture, true), ...savedGroups]
-      byName('工作台列表').props.onClick()
-      await settle()
-      find(screen, node => node.type === 'button' && node.props.title === id).props.onClick()
-      await settle()
-      adoptionPreviewFailure = previewFailure
-      adoptionDeleteStale = stale
-      const selectionsBefore = requests.filter(({ method }) => method === 'comparison.select').length
-      byName('采用并继续 · 窗口 1').props.onClick()
-      await settle()
-      assert.ok(byName('采用窗口'))
-      if (previewFailure) {
-        assert.ok(byText('删除并继续').props.disabled)
-        assert.equal(byText('保留并继续').props.disabled, false)
-        assert.equal(requests.filter(({ method }) => method === 'comparison.select').length, selectionsBefore)
-        byText('重新预览').props.onClick()
-        await settle()
-      }
-      assert.equal(byText('删除并继续').props.disabled, false)
-      byText('删除并继续').props.onClick()
-      await settle()
-      if (stale) {
-        assert.ok(byName('采用窗口'))
-        assert.equal(projectRuns.get(id).selection, undefined)
-        assert.ok(byText('删除并继续').props.disabled)
-        const sentBeforeRepreview = requests.filter(({ method }) => method === 'comparison.select').length
-        byText('重新预览').props.onClick()
-        await settle()
-        assert.equal(requests.filter(({ method }) => method === 'comparison.select').length, sentBeforeRepreview,
-          'a refreshed preview never repeats deletion automatically')
-        byText('删除并继续').props.onClick()
-        await settle()
-      }
-      assert.equal(byName('采用窗口'), undefined)
-      assert.equal(byName('广播消息'), undefined)
-      assert.equal(projectRuns.get(id).selection.sessionId, 'delete-first')
-      assert.equal(projectRuns.get(id).routes[1].purgedAt, date)
-      if (partial) {
-        assert.equal(projectRuns.get(id).routes[2].cleanedAt, undefined)
-        assert.ok(find(screen, node => node.type === 'p' && node.children.some(child => typeof child === 'string' && child.includes('该窗口仍在执行'))))
-      }
-      assert.equal(requests.filter(({ method }) => method === 'comparison.select').at(-1).payload.cleanupFingerprint, `selection-cleanup-${id}`)
-    }
 
     for (const [id, title, overrides] of [
       ['adoption-chat', '仅对话直接采用', { chatOnly: true, routes: [routeA, routeB].map(route => ({ ...route, cwd: project })) }],
-      ['adoption-read-only', '只读方案直接采用', { entry: 'task', chatOnly: true, sourceSessionId: 'B', mainline,
+      ['adoption-read-only', '只读方案直接采用', { entry: 'task', chatOnly: true, sourceSessionId: 'B',
+        mainline: { ...mainline, phase: 'completed', children: [] },
         routes: [{ ...routeB, id: 'mainline', title: '主线', sessionId: 'B', cwd: '/source/b' }, routeA, routeB] }],
       ['adoption-protected', '保留受保护工作树', { mode: 'trial', snapshotId: 'baseline', routes: [routeA, { ...routeB, repoRoot: routeB.cwd, allocatedWorktree: { path: routeB.cwd, linked: { ready: true } } }] }],
     ]) {
@@ -2039,41 +4254,66 @@ test('sidebar presets reopen independently while task actions and notifications 
       await settle()
       find(screen, node => node.type === 'button' && node.props.title === title).props.onClick()
       await settle()
-      byText('结果').props.onClick()
+      openLatestWindowResults()
       await settle()
       const candidateTitle = fixture.entry === 'task' ? '窗口 2' : '窗口 1'
-      byName('采用并继续 · ' + candidateTitle).props.onClick()
+      byName((fixture.entry === 'task' ? '带回原对话' : '采纳') + ' · ' + candidateTitle).props.onClick()
       await settle()
-      if (id === 'adoption-protected') {
-        assert.ok(byName('采用窗口'))
-        assert.ok(byText('删除并继续').props.disabled)
-        byText('保留并继续').props.onClick()
-        await settle()
-      }
       if (fixture.entry === 'task') {
-        assert.ok(byName('带回主线'))
+        assert.ok(byName('带回原对话'))
         assert.equal(projectRuns.get(id).selection, undefined)
-        byText('保留并采用').props.onClick()
+        byText('取消').props.onClick()
+        await settle()
+        byText('返回对话').props.onClick()
+        await settle()
+        const handoffsBefore = requests.filter(({ method }) => method === 'comparison.task.adoption.confirm').length
+        focusedComposer = undefined
+        byName('采纳 · 窗口 2').props.onClick()
+        await settle()
+        await confirmPaneAdoption()
+        assert.equal(projectRuns.get(id).selection.sessionId, routeA.sessionId)
+        assert.equal(focusedComposer, '窗口 2')
+        assert.equal(byName('主线'), undefined)
+        assert.equal(byName('窗口 3'), undefined)
+        assert.equal(byName('采纳 · 窗口 2'), undefined)
+        assert.equal(byName('合入主线 · 窗口 2'), undefined)
+        assert.equal(requests.filter(({ method }) => method === 'comparison.task.adoption.confirm').length, handoffsBefore)
+        byName('带回原对话 · 窗口 2').props.onClick()
+        await settle()
+        assert.ok(byName('带回原对话'))
+        byText('确认带回').props.onClick()
         await settle()
         assert.equal(projectRuns.get(id).selection.sessionId, 'B')
         assert.equal(focusedPane, '主线')
+        assert.equal(byName('广播消息'), undefined)
+        byText('显示其他 2 个窗口').props.onClick()
+        await settle()
+        assert.ok(byName('主线') && byName('窗口 3'), 'restoring shows the same task windows')
       } else {
+        await confirmPaneAdoption()
         assert.equal(projectRuns.get(id).selection.sessionId, routeA.sessionId)
-        assert.ok(byText('已采用', 'span'))
+        assert.equal(byName('采纳 · 窗口 1'), undefined)
+        assert.equal(byName('窗口 1').props['data-adopted'], true)
+        assert.equal(byName('广播消息'), undefined)
+        byText('显示其他 1 个窗口').props.onClick()
+        await settle()
+        assert.ok(byName('广播消息'))
       }
-      assert.equal(byName('采用窗口'), undefined)
-      assert.equal(byName('广播消息'), undefined)
       assert.ok(projectRuns.get(id).routes.every(route => !route.cleanedAt))
-      assert.equal(requests.some(({ method, payload }) => method === 'comparison.selection.cleanup.preview' && payload.runId === id), id === 'adoption-protected')
+      assert.equal(requests.some(({ method, payload }) => method === 'comparison.selection.cleanup.preview' && payload.runId === id), false)
       assert.equal(byText('开始实施'), undefined)
       if (id === 'adoption-chat') {
         gitStates.set(fixture.sourceCwd, { status: 'missing', cwd: fixture.sourceCwd, root: fixture.sourceCwd })
         const originalDispatches = structuredClone(projectRuns.get(id).routes[0].dispatches)
         byText('准备工作树').props.onClick()
         await settle()
-        byText('预览首个提交').props.onClick()
-        await settle()
+        // Previewing requires no extra step, and the file controls start collapsed.
+        assert.equal(byText('预览首个提交'), undefined)
+        assert.ok(byName('初始化 Git'))
+        assert.ok(byText('将把 2 个文件纳入首个本地提交，再创建工作树。', 'p'))
+        // This is the "prepare a window" flow, where skipping is not offered.
         assert.equal(byText('仅打开对话'), undefined)
+        openInitialCommitFiles()
         const optional = find(byName('首个提交的文件'), node => node.type === 'label' &&
           node.children.some(child => child?.type === 'code' && child.children.includes('optional.txt')))
         find(optional, node => node.type === 'input').props.onChange({ currentTarget: { checked: false } })
@@ -2091,95 +4331,88 @@ test('sidebar presets reopen independently while task actions and notifications 
         'adoption never dispatches an implementation instruction')
     }
 
-    for (const scenario of ['blocked', 'delete', 'retry']) {
-      const id = `task-adopt-${scenario}`
-      const title = `任务采纳清理 ${scenario}`
-      const fixture = saveProjectRun(makeRun({ entry: 'task', nativeWorkbench: true, id, sourceSessionId: 'B',
-        sourceCwd: project, layout: 'triple', question: title, snapshotId: 'baseline',
-        mainline: { ...mainline, phase: 'completed', children: [] }, routes: [
-          { ...routeB, id: 'mainline', title: '主线', sessionId: 'B', cwd: '/source/b', phase: 'completed', result: nativeResult },
-          routeA, { ...routeB, title: '未选窗口', phase: 'completed', result: latest, workspace: { kind: 'project' } },
-        ] }))
-      savedGroups = [groupFor(fixture, true), ...savedGroups]
-      layout.selectPanel('multipane')
-      await settle()
-      byName('工作台列表').props.onClick()
-      await settle()
-      find(screen, node => node.type === 'button' && node.props.title === title).props.onClick()
-      await settle()
-      taskCleanupBlocked = scenario === 'blocked'
-      byName('采用并继续 · 窗口 2').props.onClick()
-      await settle()
-      assert.ok(byText('保留并采用').props.className.includes('primary'))
-      assert.equal(byText('删除并采用').props.disabled, taskCleanupBlocked)
-      assert.ok(byText('仅删除会话记录，目录及文件保留', 'span'))
-      const scope = byName('未选窗口删除范围')
-      assert.ok(find(scope, node => node.type === 'strong' && node.children.includes('未选窗口')))
-      assert.equal(find(scope, node => node.type === 'strong' && node.children.includes('主线')), undefined)
-      if (scenario === 'blocked') {
-        assert.ok(byText('窗口仍在执行，暂不能删除', 'span'))
-        byText('保留并采用').props.onClick()
-        await settle()
-        assert.equal(projectRuns.get(id).routes.length, 3)
-        assert.equal(requests.filter(({ method }) => method === 'comparison.task.adoption.confirm').at(-1).payload.cleanupFingerprint, undefined)
-      } else {
-        const original = structuredClone(projectRuns.get(id))
-        taskHandoffUnconfirmed = true
-        byText('删除并采用').props.onClick()
-        await settle()
-        assert.deepEqual(projectRuns.get(id), original, 'handoff failure does not collapse or delete any window')
-        assert.ok(byName('带回主线'))
-        byText('重新检查').props.onClick()
-        await settle()
-        taskCleanupPartial = scenario === 'retry'
-        byText('删除并采用').props.onClick()
-        await settle()
-        assert.equal(projectRuns.get(id).selection.sessionId, 'B')
-        assert.equal(byName('带回主线'), undefined)
-        assert.equal(byName('广播消息'), undefined)
-        assert.equal(requests.filter(({ method }) => method === 'comparison.task.adoption.confirm').at(-1).payload.cleanupFingerprint, 'task-cleanup')
-        if (scenario === 'retry') {
-          assert.equal(projectRuns.get(id).routes.length, 3, 'failed deletion remains visible in the journal')
-          assert.ok(byText('重试删除'))
-          byName('工作台列表').props.onClick()
-          await settle()
-          find(screen, node => node.type === 'button' && node.props.title === title).props.onClick()
-          await settle()
-          assert.ok(byText('重试删除'), 'reopening derives the retry action from the persisted adoption journal')
-          byText('重试删除').props.onClick()
-          await settle()
-          assert.equal(byText('重试删除'), undefined)
-        }
-        assert.deepEqual(projectRuns.get(id).routes.map(route => route.id), ['mainline', 'a'])
-        assert.ok(projectRuns.get(id).taskAdoption.cleanup.completedAt)
-      }
-      taskCleanupBlocked = false
-      assert.equal(requests.some(({ method, payload }) => method === 'comparison.task.adoption.cleanup.preview' && payload.runId === id), false)
-    }
+    const legacyCleanupRun = saveProjectRun(makeRun({
+      entry: 'task', nativeWorkbench: true, id: 'legacy-adoption-cleanup', sourceSessionId: 'B',
+      sourceCwd: project, layout: 'triple', question: '此前已确认的未选窗口清理', snapshotId: 'baseline',
+      mainline: { ...mainline, phase: 'completed', children: [] },
+      selection: { routeId: 'mainline', sessionId: 'B' },
+      taskAdoption: { kind: 'code', routeId: routeA.id, resultId: latest.id, confirmedAt: date, fingerprint: 'task-handoff',
+        cleanup: { fingerprint: 'task-cleanup', items: [{ routeId: routeB.id, title: routeB.title, canRemove: true }], removed: [] } },
+      routes: [
+        { ...routeB, id: 'mainline', title: '主线', sessionId: 'B', cwd: '/source/b', phase: 'completed', result: nativeResult },
+        routeA, routeB,
+      ],
+    }))
+    savedGroups = [groupFor(legacyCleanupRun, true), ...savedGroups]
+    layout.selectPanel('multipane')
+    await settle()
+    byName('工作台列表').props.onClick()
+    await settle()
+    const legacyCleanupRequests = () => requests.filter(({ method, payload }) =>
+      method === 'comparison.task.adoption.confirm' && payload.runId === legacyCleanupRun.id)
+    find(screen, node => node.type === 'button' && node.props.title === legacyCleanupRun.question).props.onClick()
+    await settle()
+    assert.equal(legacyCleanupRequests().length, 0, 'reopening does not retry an earlier cleanup automatically')
+    assert.deepEqual(projectRuns.get(legacyCleanupRun.id).routes.map(route => route.id), ['mainline', 'a', 'b'])
+    byText('重试删除').props.onClick()
+    await settle()
+    assert.equal(legacyCleanupRequests().length, 1)
+    assert.equal(legacyCleanupRequests()[0].payload.cleanupFingerprint, 'task-cleanup')
+    assert.equal(byText('重试删除'), undefined)
+    assert.deepEqual(projectRuns.get(legacyCleanupRun.id).routes.map(route => route.id), ['mainline', 'a'])
+    assert.ok(projectRuns.get(legacyCleanupRun.id).taskAdoption.cleanup.completedAt)
 
     const noGit = '/no-git-workbench'
     gitStates.set(noGit, { status: 'missing', cwd: noGit, root: noGit })
     const openCount = requests.filter(({ method }) => method === 'comparison.standalone.open').length
     projectMenu.resolve({ path: noGit })[0].run()
     await settle()
-    assert.ok(byName('此项目还没有 Git 仓库'))
+    // The first-commit preview loads on open, so the dialog is already actionable.
+    assert.ok(byName('初始化 Git'))
+    assert.equal(byText('预览首个提交'), undefined)
     assert.equal(requests.filter(({ method }) => method === 'comparison.standalone.open').length, openCount)
-    byText('仅打开对话').props.onClick()
+    assert.equal(byText('仅打开对话'), undefined)
+    assert.equal(requests.some(({ method, payload }) => method === 'comparison.git.initial.commit' && payload.cwd === noGit), false)
+    assert.ok(byText('将把 2 个文件纳入首个本地提交，再创建工作树。', 'p'))
+    assert.equal(byText('已选 2 / 2 个文件', 'span'), undefined)
+    openInitialCommitFiles()
+    assert.ok(byText('已选 2 / 2 个文件', 'span'))
+    byText('清空').props.onClick()
+    render()
+    assert.ok(byText('已选 0 / 2 个文件', 'span'))
+    assert.ok(byText('初始化 Git 并打开').props.disabled, 'nothing selected means nothing to commit')
+    byText('全选').props.onClick()
+    render()
+    assert.ok(byText('已选 2 / 2 个文件', 'span'))
+    const optionalFile = find(byName('首个提交的文件'), node => node.type === 'label' &&
+      node.children.some(child => child?.type === 'code' && child.children.includes('optional.txt')))
+    find(optionalFile, node => node.type === 'input').props.onChange({ currentTarget: { checked: false } })
+    render()
+    assert.ok(byText('将把 1 个文件纳入首个本地提交，再创建工作树。', 'p'))
+    byText('查看或调整文件').props.onClick()
+    render()
+    assert.equal(byText('查看或调整文件').props['aria-expanded'], false)
+    assert.equal(byName('首个提交的文件'), undefined)
+    assert.equal(requests.some(({ method, payload }) => method === 'comparison.git.initial.commit' && payload.cwd === noGit), false)
+    byText('初始化 Git 并打开').props.onClick()
     await settle()
-    assert.equal(projectRun.chatOnly, true)
-    assert.ok(projectRun.routes.every(route => route.cwd === noGit))
-    assert.ok(byText('仅对话 · 新增窗口共用项目目录', 'span'))
-    const chatRunId = projectRun.id
-    const chatSessions = projectRun.routes.map(route => route.sessionId)
+    assert.equal(projectRun.chatOnly, undefined)
+    assert.ok(projectRun.routes.every(route => route.cwd !== noGit))
+    assert.equal(byText('窗口只读 · 共用项目目录', 'span'), undefined)
+
+    const resizedRunId = projectRun.id
+    const startingSessions = projectRun.routes.map(route => route.sessionId)
     byName('三格布局').props.onClick()
     await settle()
-    assert.equal(projectRun.id, chatRunId)
-    assert.deepEqual(projectRun.routes.slice(0, 2).map(route => route.sessionId), chatSessions)
+    assert.equal(projectRun.id, resizedRunId)
+    assert.equal(byName('选择新窗口的 Git 起点'), undefined)
+    assert.equal(requests.filter(({method}) => method === 'comparison.workbench.resize').at(-1).payload.base, undefined)
+    assert.deepEqual(projectRun.routes.slice(0, 2).map(route => route.sessionId), startingSessions)
     assert.ok(byName('窗口 3'))
     byName('双格布局').props.onClick()
     await settle()
     assert.ok(byName('切换到双格布局'))
-    assert.ok(byText('移出并切换').props.disabled)
+    assert.ok(byText('移出 1 个并切换').props.disabled)
     assert.ok(byName('窗口 3'))
     byText('取消').props.onClick()
     await settle()
@@ -2189,7 +4422,7 @@ test('sidebar presets reopen independently while task actions and notifications 
     await settle()
     byName('移出 窗口 3').props.onChange({ currentTarget: { checked: true } })
     await settle()
-    byText('移出并切换').props.onClick()
+    byText('移出 1 个并切换').props.onClick()
     await settle()
     assert.equal(byName('窗口 3'), undefined)
     assert.equal(byName('广播给 窗口 3'), undefined)
@@ -2198,47 +4431,80 @@ test('sidebar presets reopen independently while task actions and notifications 
     byName('加回 窗口 3').props.onClick()
     await settle()
     assert.ok(find(byName('窗口 3'), node => node.props['data-multipane-native-conversation'] === 'added-session-3'))
-    byText('新建并行修改工作台').props.onClick()
+
+    // A failed preview explains the blocker and lets the user retry or cancel.
+    initialPreviewFailure = true
+    gitStates.set('/too-many-files', { status: 'missing', cwd: '/too-many-files', root: '/too-many-files' })
+    projectMenu.resolve({ path: '/too-many-files' })[0].run()
     await settle()
-    byText('预览首个提交').props.onClick()
+    assert.ok(byText('项目文件太多，请先在 Git 中确认首个提交。', 'p'))
+    assert.equal(byText('预览首个提交'), undefined)
+    assert.ok(byText('重试读取'))
+    assert.equal(byText('仅打开对话'), undefined)
+    const beforeRetry = requests.length
+    initialPreviewFailure = false
+    byText('重试读取').props.onClick()
     await settle()
-    assert.ok(byName('确认首个 Git 提交'))
-    assert.equal(requests.some(({ method }) => method === 'comparison.git.initial.commit'), false)
-    const optionalFile = find(byName('首个提交的文件'), node => node.type === 'label' &&
-      node.children.some(child => child?.type === 'code' && child.children.includes('optional.txt')))
-    find(optionalFile, node => node.type === 'input').props.onChange({ currentTarget: { checked: false } })
-    render()
-    byText('初始化 Git 并打开').props.onClick()
+    assert.ok(byName('初始化 Git'))
+    assert.equal(byText('查看或调整文件').props['aria-expanded'], false)
+    byText('取消').props.onClick()
     await settle()
-    assert.equal(projectRun.chatOnly, undefined)
-    assert.ok(projectRun.routes.every(route => route.cwd !== noGit))
-    assert.equal(byText('仅对话 · 新增窗口共用项目目录', 'span'), undefined)
+    assert.ok(!requests.slice(beforeRetry).some(({ method }) =>
+      method === 'comparison.standalone.open' || method === 'comparison.git.initial.commit'))
+
+    // Closing the dialog while the preview is still loading must not let the late
+    // reply reopen it.
+    initialPreviewGate = new Promise((resolve) => { releaseInitialPreview = resolve })
+    gitStates.set('/slow-preview', { status: 'missing', cwd: '/slow-preview', root: '/slow-preview' })
+    projectMenu.resolve({ path: '/slow-preview' })[0].run()
+    await settle()
+    assert.ok(byName('初始化 Git'))
+    assert.ok(byText('正在读取…'))
+    byText('取消').props.onClick()
+    await settle()
+    assert.equal(byName('初始化 Git'), undefined)
+    releaseInitialPreview()
+    initialPreviewGate = undefined
+    await settle()
+    assert.equal(byName('初始化 Git'), undefined, 'a late preview must not reopen the dialog')
+    assert.equal(byText('查看或调整文件'), undefined)
 
     run = makeRun({ id: 'task-needs-git', entry: 'task', nativeWorkbench: true, gitSetupRequired: true,
       phase: 'preparing', mainline, routes: [{ ...routeA, id: 'mainline', title: '主线', sessionId: 'B', cwd: '/source/b' },
         { ...routeB, cwd: undefined, phase: 'pending', error: undefined }] })
+    gitStates.set(run.sourceCwd, { status: 'unborn', cwd: run.sourceCwd, root: run.sourceCwd })
+    const beforeTaskSetup = requests.length
+    const taskSetupWrites = () => requests.slice(beforeTaskSetup)
+      .filter(({ method }) => method === 'comparison.git.initial.commit' || method === 'comparison.git.launch')
     command.ui.run({ sessionId: 'B' })
     await settle()
-    assert.ok(byName('项目需要 Git 设置'))
+    assert.ok(byName('创建首个 Git 提交'))
     byText('取消').props.onClick()
     render()
     assert.ok(byName('主线'))
-    byText('选择如何打开').props.onClick()
-    render()
-    byText('仅打开对话').props.onClick()
+    byText('准备工作树').props.onClick()
     await settle()
-    assert.equal(run.chatOnly, true)
-    assert.ok(byText('仅对话 · 新增窗口共用项目目录', 'span'))
+    assert.ok(byName('创建首个 Git 提交'))
+    assert.equal(byText('仅打开对话'), undefined)
+    assert.equal(run.gitSetupRequired, true)
+    assert.deepEqual(taskSetupWrites(), [])
+    byText('创建首个提交并打开').props.onClick()
+    await settle()
+    assert.deepEqual(taskSetupWrites().map(({ method }) => method), ['comparison.git.initial.commit', 'comparison.git.launch'])
+    assert.equal(run.gitSetupRequired, undefined)
+    assert.equal(run.routes[0].cwd, run.sourceCwd)
+    assert.equal(run.routes[1].cwd, run.sourceCwd + '/tree-b')
+    gitStates.delete(run.sourceCwd)
 
     const mergeRun = saveProjectRun(makeRun({ entry: 'standalone', nativeWorkbench: true, id: 'git-merge-run',
       sourceSessionId: 'git-merge-run', sourceCwd: project, layout: 'dual', question: '采用窗口合入验证', gitWarning: 'dirty',
       mergeTarget: { cwd: project, branch: 'main', repositoryIdentity: 'repository-id' },
-      selection: { routeId: 'a', sessionId: routeA.sessionId, resultId: 'latest' }, routes: [routeA, routeB] }))
+      selection: { routeId: 'a', sessionId: routeA.sessionId, resultId: 'latest' }, routes: [{ ...routeA, branch: 'candidate-a' }, routeB] }))
     const main = { cwd: project, branch: 'main', head: 'abcdef012345' }
     const release = { cwd: '/release-worktree', branch: 'release', head: 'abcdef012345' }
     mergePreview = { source: { cwd: routeA.cwd, branch: 'candidate-a' }, target: main, targets: [main, release],
       commits: [{ id: 'abc12345', subject: 'Fix regression' }], files: ['module.ts'], truncated: false,
-      canApply: false, status: 'target-dirty', reason: '目标分支有未提交改动。', fingerprint: 'merge-main', testStatus: 'passed' }
+      canApply: false, uncommitted: {cwd: project, files: ['original.ts'], truncated: false}, reason: '目标分支有未提交改动。' }
     savedGroups = [groupFor(mergeRun, true), ...savedGroups]
     layout.selectPanel(null)
     await settle()
@@ -2248,32 +4514,33 @@ test('sidebar presets reopen independently while task actions and notifications 
     await settle()
     find(screen, node => node.type === 'button' && node.props.title === '采用窗口合入验证').props.onClick()
     await settle()
-    assert.ok(byText('打开原项目目录'))
-    assert.equal(byText('查看原目录改动'), undefined, 'a standalone workbench ID must not be opened as a native session')
-    assert.equal(byName('广播消息'), undefined)
-    byText('预览合入').props.onClick()
+    assertLaunchWarning(false)
+    assert.ok(byName('广播消息'))
+    openLatestWindowResults()
+    render()
+    byName('合入提交到目标分支').props.onClick()
     await settle()
-    assert.ok(byName('预览合入项目分支'))
+    assert.ok(byName('合入提交'))
     assert.ok(byText('目标分支有未提交改动。', 'p'))
-    assert.equal(byText('确认合入'), undefined)
+    assert.ok(byText('打开工作树'))
+    assert.ok(byText('确认合入').props.disabled)
     change(byName('合入到分支'), 'release')
     await settle()
-    assert.equal(requests.some(({ method }) => method === 'comparison.git.merge.apply'), false)
+    assert.equal(requests.some(({ method, payload }) => method === 'comparison.git.integration.apply' && payload.runId === mergeRun.id), false)
     byText('确认合入').props.onClick()
     await settle()
-    assert.ok(byName('已合入项目分支'))
+    assert.ok(byName('已合入目标分支'))
     byText('完成').props.onClick()
     await settle()
-    assert.ok(byText('已合入 release', 'p'))
-    assert.equal(byName('广播消息'), undefined)
+    assert.equal(projectRuns.get(mergeRun.id).integrations.at(-1).target.branch, 'release')
+    assert.equal(byName('广播消息'), undefined, 'the results tab remains visible after merge confirmation')
     const mergeReceipt = { id: 'merge-receipt', routeId: 'a', decisionId: 'choice', fingerprint: 'reviewed',
       source: { cwd: routeA.cwd, branch: 'candidate-a', head: 'abc12345' }, target: { ...release, head: 'abc12345' },
       startedAt: date, appliedAt: date, status: 'applied', verification: { status: 'pending', sourceAtSeq: 10 } }
     saveProjectRun({ ...projectRuns.get(mergeRun.id), merges: [mergeReceipt] })
     await [...intervals.values()].at(-1)()
     await settle()
-    byText('结果').props.onClick()
-    await settle()
+    render()
     assert.ok(byText('目标分支待复测', 'span'))
     saveProjectRun({ ...projectRuns.get(mergeRun.id), merges: [{ ...mergeReceipt, verification: { status: 'passed', sourceAtSeq: 10 } }] })
     await [...intervals.values()].at(-1)()
@@ -2286,59 +4553,919 @@ test('sidebar presets reopen independently while task actions and notifications 
     assert.ok(byText('目标代码已变化，需重新复测', 'span'))
     assert.equal(byText('目标分支复测通过', 'span'), undefined)
 
+    const historical = groupFor({ ...oldPair, id: 'forget-historical', question: '另一个历史工作台' }, true)
+    savedGroups = [historical, ...savedGroups]
+
+    byName('工作台列表').props.onClick()
+    await settle()
+    byName('删除 另一个历史工作台').props.onClick()
+    render()
+    byText('永久删除').props.onClick()
+    await settle()
+    assert.ok(byText('会话仍在执行，请稍后重试。', 'p'))
+    assert.ok(byName('删除 另一个历史工作台'))
+    byText('永久删除').props.onClick()
+    await settle()
+    assert.equal(byName('删除 另一个历史工作台'), undefined)
+    assert.equal(byName('请外援工作台').props['data-comparison-run'], mergeRun.id)
+
+    run = makeRun({ id: 'independent-or-all', entry: 'task', nativeWorkbench: true, mode: 'trial', mainline,
+      mergeTarget: { cwd: '/source/b', branch: 'main', repositoryIdentity: 'repository-id' },
+      routes: [{ ...routeA, id: 'mainline', sessionId: 'B', cwd: '/source/b' },
+        { ...routeA, branch: 'work/a' }, { ...routeB, branch: 'work/b', phase: 'completed', result: latest },
+        { ...routeB, id: 'c', sessionId: 'candidate-c', cwd: '/routes/c', branch: 'work/c', phase: 'completed', result: latest }] })
+    command.ui.run({ sessionId: 'B' })
+    await settle()
+    openLatestWindowResults()
+    render()
+    const integrationCalls = suffix => requests.filter(({ method, payload }) =>
+      method === 'comparison.git.integration.' + suffix && payload.runId === run.id)
+    conflictPreview = true
+    const selectBeforeMerge = requests.filter(({ method, payload }) =>
+      method === 'comparison.select' && payload.runId === run.id).length
+    const mergeThisWindow = byName('合入此窗口 · 窗口 2')
+    assert.equal(mergeThisWindow.props['aria-description'], '预览此窗口的已提交改动')
+    assert.equal(mergeThisWindow.props.title, mergeThisWindow.props['aria-description'])
+    assert.deepEqual(mergeThisWindow.children, ['合入此窗口'])
+    mergeThisWindow.props.onClick()
+    await settle()
+    change(byName('处理窗口与模型'), 'pick-model')
+    render()
+    const priorConflictDraft = candidateDraft
+    byText('在窗口准备处理').props.onClick()
+    await settle()
+    assert.ok(candidateDraft.startsWith(priorConflictDraft + '\n\n'))
+    assert.match(candidateDraft.slice(priorConflictDraft.length), /shared file\.ts/)
+    assert.equal(requests.filter(({method, payload}) => method === 'comparison.followup' && payload.runId === run.id).length, 0)
+    conflictPreview = false
+    byText('重新预检合并').props.onClick()
+    await settle()
+    assert.deepEqual(integrationCalls('preview').at(-1).payload.routeIds, ['a'])
+    assert.equal(byName('合入 窗口 2').props.checked, true)
+    assert.equal(byName('合入 窗口 3').props.checked, false)
+    assert.equal(integrationCalls('apply').length, 0)
+    byText('确认合入').props.onClick()
+    worktreeGitStatus = { [routeA.sessionId]: { branch: 'work/a', commit: 'abc12345', includedInTarget: true,
+      changed: 0, conflicts: 0, files: [] } }
+    await settle()
+    assert.deepEqual(integrationCalls('apply').at(-1).payload.routeIds, ['a'])
+    byText('完成').props.onClick()
+    render()
+    conflictPreview = true
+    byName('合入提交到目标分支').props.onClick()
+    await settle()
+    assert.equal(requests.filter(({ method, payload }) =>
+      method === 'comparison.select' && payload.runId === run.id).length, selectBeforeMerge)
+    assert.ok(byText('确认合入').props.disabled)
+    assert.equal(byName('处理窗口与模型').props.value, 'c')
+    change(byName('处理窗口与模型'), 'pick-model')
+    render()
+    assert.ok(byText('在窗口准备处理'))
+    change(byName('处理窗口与模型'), 'b')
+    render()
+    byText('交给模型处理').props.onClick()
+    await settle()
+    const sentConflict = requests.filter(({method, payload}) => method === 'comparison.followup' && payload.runId === run.id)
+    assert.equal(sentConflict.length, 1)
+    assert.deepEqual(sentConflict[0].payload.routeIds, ['b'])
+    for (const text of ['initial-target', 'source-b', 'source-c', 'shared file.ts', '/routes/b']) {
+      assert.ok(sentConflict[0].payload.text.includes(text))
+    }
+    assert.equal(integrationCalls('apply').length, 1, 'sending to a resolver does not merge')
+    conflictPreview = false
+    byText('重新预检合并').props.onClick()
+    await settle()
+    assert.deepEqual(integrationCalls('preview').at(-1).payload.routeIds, ['b', 'c'])
+    assert.equal(byName('合入 窗口 2'), undefined)
+    assert.ok(byName('合入 窗口 3').props.checked && byName('合入 窗口 4').props.checked)
+    byText('确认合入').props.onClick()
+    await settle()
+    assert.deepEqual(integrationCalls('apply').at(-1).payload.routeIds, ['b', 'c'])
+    byText('完成').props.onClick()
+    render()
+    worktreeGitStatus = {
+      [routeA.sessionId]: { branch: 'work/a', commit: 'next-commit-a', includedInTarget: false, changed: 0, conflicts: 0, files: [] },
+      [routeB.sessionId]: { branch: 'work/b', commit: 'abc12345', includedInTarget: true, changed: 0, conflicts: 0, files: [] },
+      'candidate-c': { branch: 'work/c', commit: 'abc12345', includedInTarget: true, changed: 0, conflicts: 0, files: [] },
+    }
+    await [...gitStatusIntervals.values()].at(-1)()
+    await settle()
+    byName('合入提交到目标分支').props.onClick()
+    await settle()
+    assert.deepEqual(integrationCalls('preview').at(-1).payload.routeIds, ['a'],
+      'new commits on an already merged window branch become eligible again without recreating its worktree')
+    byText('取消').props.onClick()
+    await settle()
+    layout.selectPanel(null)
+    await settle()
+
+    worktreeGitStatus = {}
     run = makeRun({ id: 'git-merge-task', entry: 'task', nativeWorkbench: true, mainline, gitWarning: 'dirty',
       mergeTarget: { cwd: '/source/b', branch: 'main', repositoryIdentity: 'repository-id' },
       selection: { routeId: 'a', sessionId: routeA.sessionId, resultId: 'latest' }, routes: [
-        { ...routeA, id: 'mainline', title: '主线', sessionId: 'B', cwd: '/source/b' }, routeA,
+        { ...routeA, id: 'mainline', title: '主线', sessionId: 'B', cwd: '/source/b' }, { ...routeA, branch: 'candidate-a' },
       ] })
     const source = { ...main, cwd: '/source/b' }
-    mergePreview = { ...mergePreview, target: source, targets: [source], status: 'source-dirty', canApply: false,
+    const dirtySourcePreview = { ...mergePreview, target: source, targets: [source], targetSessionId: 'B', status: 'source-dirty', canApply: false,
       fingerprint: 'merge-task-main', reason: '所选窗口有未提交改动。', testCommand: 'npm test',
-      uncommitted: { files: ['module.ts', 'new spec.ts'], truncated: false } }
+      uncommitted: { cwd: routeA.cwd, sessionId: routeA.sessionId, files: ['module.ts', 'new spec.ts'], truncated: false } }
+    const previewTaskMerge = async () => {
+      const maximize = byName('最大化窗口 · 窗口 2')
+      if (maximize) {
+        maximize.props.onClick()
+        await settle()
+      }
+      assert.equal(byName('合入主线 · 窗口 2'), undefined)
+      await openPaneMenuAction('窗口 2', '合入主线')
+    }
+    mergePreview = { ...dirtySourcePreview, uncommitted: {...dirtySourcePreview.uncommitted, cwd: source.cwd, sessionId: 'B'}, reason: '目标分支有未提交改动。' }
     command.ui.run({ sessionId: 'B' })
     await settle()
-    assert.ok(byText('新窗口从共同提交开始，不包含原目录的未提交改动。原目录及其改动会保留。', 'span'))
-    byText('查看原目录改动').props.onClick()
+    assertLaunchWarning(false)
+    await previewTaskMerge()
+    byText('审阅目标分支改动').props.onClick()
     await settle()
-    assert.equal(reviewedResources.at(-1), 'dsh-resource://forge-changes/B/local', 'dirty baseline review opens the original mainline')
+    assert.equal(reviewedResources.at(-1), 'dsh-resource://forge-changes/B/local')
+
+    mergePreview = dirtySourcePreview
     command.ui.run({ sessionId: 'B' })
     await settle()
-    byText('预览合入').props.onClick()
+    await previewTaskMerge()
+    byText('审阅窗口改动').props.onClick()
     await settle()
+    assert.equal(reviewedResources.at(-1), 'dsh-resource://forge-changes/candidate-a/local')
+    command.ui.run({ sessionId: 'B' })
+    await settle()
+    await previewTaskMerge()
     assert.equal(byText('确认合入'), undefined)
-    assert.ok(byText('审阅所选窗口改动'))
-    const writesBeforeCommitDraft = requests.filter(({ method }) => method === 'comparison.git.merge.apply' || method === 'comparison.followup').length
-    const candidateDraftBefore = candidateDraft
-    byText('填入提交请求').props.onClick()
+    assert.ok(byName('未提交文件'))
+    assert.equal(byText('填入提交请求'), undefined)
+    const draftBeforeReview = candidateDraft
+    mergePreview = { ...mergePreview, reason: undefined, uncommitted: undefined }
+    byText('重新检查').props.onClick()
     await settle()
-    assert.ok(byName('窗口 2'))
-    assert.equal(byName('广播消息'), undefined)
-    assert.equal(byName('预览合入项目分支'), undefined)
-    assert.ok(candidateDraft.startsWith(candidateDraftBefore + '\n\n'), 'commit request preserves the existing native draft')
-    const commitDraft = candidateDraft.slice(candidateDraftBefore.length)
-    assert.match(commitDraft, /module\.ts/)
-    assert.match(commitDraft, /new spec\.ts/)
-    assert.match(commitDraft, /不要.*推送|不.*推送/)
-    assert.match(commitDraft, /不要.*合入|不.*合入/)
-    assert.equal(requests.filter(({ method }) => method === 'comparison.git.merge.apply' || method === 'comparison.followup').length, writesBeforeCommitDraft,
-      'preparing a native commit draft does not send a message or merge files')
-    mergePreview = { ...mergePreview, status: 'ready', canApply: true, reason: undefined, uncommitted: undefined }
-    byText('重新检查合入').props.onClick()
-    await settle()
+    assert.equal(candidateDraft, draftBeforeReview)
     byText('确认合入').props.onClick()
     await settle()
     const draftBeforeVerification = mainlineDraft
     const sendsBeforeVerification = requests.filter(({ method }) => method === 'comparison.followup').length
-    byText('填入验收请求').props.onClick()
+    byText('填入复测请求').props.onClick()
     await settle()
     assert.ok(find(byName('主线'), node => node.props['data-multipane-native-conversation'] === 'B'))
     assert.equal(run.selection.sessionId, 'candidate-a')
     assert.equal(byName('广播消息'), undefined)
     assert.equal(mainlineDraft.slice(draftBeforeVerification.length).split('npm test').length, 2)
     assert.equal(requests.filter(({ method }) => method === 'comparison.followup').length, sendsBeforeVerification)
+
+    const integratedHead = 'abc12345def67890'
+    run = { ...run, selection: undefined, merges: undefined, integrations: [{ id: 'saved-integration', at: date,
+      target: { cwd: '/source/b', branch: 'main', head: integratedHead }, before: 'original', after: integratedHead,
+      sources: [{ routeId: 'a', label: '路线 A', commit: 'source-a' }, { routeId: 'b', label: '路线 B', commit: 'source-b' }],
+      targetSessionId: 'B', targetChanged: false, warning: '合入期间有未跟踪文件。',
+      verification: { status: 'pending', command: 'npm test', sourceAtSeq: 4, version: { head: integratedHead, contentFingerprint: 'verified-tree' } } }] }
+    layout.selectPanel(null)
+    await settle()
+    command.ui.run({ sessionId: 'B' })
+    await settle()
+    openLatestWindowResults()
+    await settle()
+    assert.ok(find(screen, node => node.type === 'code' && node.props.title === integratedHead))
+    assert.ok(byText('目标分支待复测', 'span'))
+    assert.ok(byText('路线 A、路线 B', 'span'))
+    assert.ok(byText('合入时提示：合入期间有未跟踪文件。', 'span'))
+    const draftBeforeIntegrationRetest = mainlineDraft
+    const writesBeforeIntegrationRetest = requests.filter(({ method }) => method === 'comparison.followup' || method === 'comparison.git.integration.apply').length
+    byText('填入复测请求').props.onClick()
+    await settle()
+    assert.ok(find(byName('主线'), node => node.props['data-multipane-native-conversation'] === 'B'))
+    assert.match(mainlineDraft.slice(draftBeforeIntegrationRetest.length), /abc12345def6[\s\S]*\nnpm test$/)
+    assert.equal(requests.filter(({ method }) => method === 'comparison.followup' || method === 'comparison.git.integration.apply').length, writesBeforeIntegrationRetest)
+
+    standaloneSettings = { ...standaloneSettings, startupBehavior: 'preset', defaultLayout: 'dual' }
+    storage.set('dsh-multipane:last-layout:' + project, 'triple')
+    const beforePreset = requests.filter(({ method }) => method === 'comparison.standalone.open').length
+    layout.selectPanel(null)
+    await settle()
+    layout.selectPanel('multipane')
+    await settle()
+    const afterPreset = requests.filter(({ method }) => method === 'comparison.standalone.open')
+    assert.equal(afterPreset.length, beforePreset + 1)
+    // Layout memory wins over the first-use default once a project has one.
+    assert.equal(afterPreset.at(-1).payload.layout, 'triple')
+    byName('工作台列表').props.onClick()
+    await settle()
+    find(screen, node => node.type === 'button' && node.props.title === '保留原有对话').props.onClick()
+    await settle()
+    assert.equal(byName('请外援工作台').props['data-comparison-run'], oldPair.id)
+
+    // The confirmation starts at the proposed count. Confirming a different
+    // count sends that choice without changing the Agent's confirmation preference.
+    run = makeRun({ id: 'layout-ask', phase: 'waiting_layout', waitingLayout: true, pendingLayout: 'triple',
+      nativeWorkbench: true, gitLaunch: true })
+    layout.selectPanel(null)
+    await settle()
+    command.ui.run({ sessionId: 'B' })
+    await settle()
+    assert.ok(byName('确认窗口布局'))
+    assert.equal(byName('三格，3 个窗口').props['aria-checked'], true)
+    // The layout bar no longer carries a mode selector.
+    assert.equal(byName('首轮方式'), undefined)
+    assert.equal(byName('以后都用这个布局'), undefined)
+    const savesBeforeConfirm = requests.filter(({ method }) => method === 'comparison.settings.save').length
+    byName('五窗，5 个窗口').props.onClick()
+    render()
+    assert.equal(byName('五窗，5 个窗口').props['aria-checked'], true)
+    byText('确认并开始').props.onClick()
+    await settle()
+    assert.equal(requests.filter(({ method }) => method === 'comparison.settings.save').length, savesBeforeConfirm)
+    const confirmedLayout = requests.filter(({ method }) => method === 'comparison.confirmLayout').at(-1)
+    assert.deepEqual(confirmedLayout.payload, { runId: 'layout-ask', layout: 'five' })
+    assert.equal(byName('确认窗口布局'), undefined)
+
+    run = makeRun({id: 'cancel-five', phase: 'waiting_layout', waitingLayout: true, pendingLayout: 'five', nativeWorkbench: true})
+    layout.selectPanel(null)
+    await settle()
+    command.ui.run({sessionId: 'B'})
+    await settle()
+    assert.equal(byName('五窗，5 个窗口').props['aria-checked'], true)
+    const confirmationCount = requests.filter(({method}) => method === 'comparison.confirmLayout').length
+    byText('取消本次请求').props.onClick()
+    await settle()
+    assert.equal(requests.filter(({method}) => method === 'comparison.confirmLayout').length, confirmationCount)
+    assert.deepEqual(requests.filter(({method}) => method === 'comparison.cancelLayout').at(-1).payload, {runId: 'cancel-five'})
+
+    const draftPair = saveProjectRun(makeRun({ id: 'draft-pair', entry: 'standalone', nativeWorkbench: true,
+      sourceSessionId: 'draft-pair', sourceCwd: project, layout: 'dual', sourceAtSeq: -1, question: '独立草稿验证',
+      routes: standaloneRoutes.map((route, index) => ({ ...route, title: '窗口 ' + (index + 1), sessionId: 'draft-pair-' + index })),
+    }))
+    const draftTask = saveProjectRun(makeRun({ id: 'draft-task', entry: 'task', nativeWorkbench: true,
+      sourceCwd: project, layout: 'triple', sourceAtSeq: 1, startFrom: 'after-team', question: '任务草稿验证',
+      routes: [
+        { ...standaloneRoutes[0], id: 'mainline', title: '主线', sessionId: 'B', cwd: project },
+        ...standaloneRoutes.map((route, index) => ({ ...route, title: '窗口 ' + (index + 2), sessionId: 'draft-task-' + index })),
+      ],
+    }))
+    savedGroups = [groupFor(draftPair, true), groupFor(draftTask, true)]
+    async function openFromSessionMenu(run, index = 0) {
+      menuSessionId = run.routes[index].sessionId
+      await settle()
+      assert.ok(sessionMenuItem.children.includes('打开所属工作台'))
+      sessionMenuItem.props.onClick()
+      await settle()
+      assert.equal(byName('请外援工作台').props['data-comparison-run'], run.id)
+    }
+    function editDraft(text, deselect, filename) {
+      change(byName('广播消息'), text)
+      byName(deselect).props.onChange({ currentTarget: { checked: false } })
+      byName('广播输入框').props.onDrop({ preventDefault() {}, dataTransfer: {
+        files: [Object.assign(new Blob([text], { type: 'text/plain' }), { name: filename })],
+      } })
+    }
+
+    await openFromSessionMenu(draftPair)
+    editDraft('独立草稿', '广播给 窗口 1', 'pair.txt')
+    await openFromSessionMenu(draftTask, 1)
+    assert.equal(byName('广播消息').props.value, '')
+    assert.equal(byName('广播附件'), undefined)
+    editDraft('任务草稿', '广播给 窗口 2', 'task.txt')
+    await openFromSessionMenu(draftPair)
+    assert.equal(byName('广播消息').props.value, '独立草稿')
+    assert.ok(byName('移除附件 pair.txt'))
+    assert.equal(byName('广播给 窗口 1').props.checked, false)
+    assert.equal(byName('广播给 窗口 2').props.checked, true)
+
+    loseBroadcastReservation = true
+    byName('广播输入框').props.onSubmit({ preventDefault() {} })
+    await settle()
+    assert.equal(byName('广播消息').props.readOnly, true)
+    await openFromSessionMenu(draftTask, 1)
+    assert.equal(byName('广播消息').props.value, '任务草稿')
+    assert.ok(byName('移除附件 task.txt'))
+    assert.equal(byName('广播给 窗口 2').props.checked, false)
+    assert.equal(byName('广播给 窗口 3').props.checked, true)
+    await openFromSessionMenu(draftPair)
+    assert.equal(byName('广播消息').props.readOnly, true)
+    byText('核对并继续本次广播').props.onClick()
+    await settle()
+    const pairReservations = requests.filter(({ method, payload }) => method === 'comparison.followup.reserve' && payload.runId === draftPair.id)
+    assert.equal(pairReservations.length, 2)
+    assert.deepEqual(pairReservations[0].payload.routeIds, ['b'])
+    assert.deepEqual(pairReservations[1].payload, pairReservations[0].payload)
+    assert.deepEqual(uploads.at(-1), { sessionId: draftPair.routes[1].sessionId, name: 'pair.txt' })
+    await openFromSessionMenu(draftTask, 1)
+    await openFromSessionMenu(draftPair)
+    assert.equal(byName('广播消息').props.value, '')
+    assert.equal(byName('广播附件'), undefined)
+    assert.equal(byName('广播给 窗口 1').props.checked, false)
+
+    byName('最大化窗口 · 窗口 1').props.onClick()
+    await settle()
+    assert.equal(byName('窗口 2'), undefined)
+    byName('移出此窗口 · 窗口 1').props.onClick()
+    await settle()
+    byText('移出窗口').props.onClick()
+    await settle()
+    assert.equal(byName('窗口 1'), undefined)
+    assert.ok(find(byName('窗口 2'), node => node.props['data-multipane-native-conversation'] === draftPair.routes[1].sessionId))
+    assert.equal(focusedPane, '窗口 2')
+    notice = undefined
+    await poll()
+    assert.equal(requests.at(-1).method, 'comparison.notifications')
+    assert.equal(requests.at(-1).payload.sourceSessionId, draftPair.routes[1].sessionId)
+
+    byName('双格布局').props.onClick()
+    await settle()
+    assert.equal(byName('广播给 窗口 1'), undefined)
+    assert.equal(byName('广播给 窗口 2').props.checked, true)
+    assert.equal(byName('广播给 窗口 3').props.checked, true)
+    byName('广播给 窗口 3').props.onChange({ currentTarget: { checked: false } })
+
+    change(byName('广播消息'), '登记断开时保留草稿')
+    render()
+    reserveFailures.push('network', 'model-required')
+    const followsBeforeFailure = requests.filter(({ method }) => method === 'comparison.followup').length
+    byName('广播输入框').props.onSubmit({ preventDefault() {} })
+    await settle()
+    assert.equal(byName('广播消息').props.readOnly, true)
+    byText('核对并继续本次广播').props.onClick()
+    await settle()
+    assert.equal(byText('核对并继续本次广播'), undefined)
+    assert.equal(byName('广播消息').props.value, '登记断开时保留草稿')
+    assert.equal(byName('广播消息').props.readOnly, false)
+    assert.equal(requests.filter(({ method }) => method === 'comparison.followup').length, followsBeforeFailure)
+    const failedReservations = requests.filter(({ method }) => method === 'comparison.followup.reserve').slice(-2)
+    assert.deepEqual(failedReservations[0].payload, failedReservations[1].payload)
+
+    const sites = ['https://chatgpt.com/', 'https://chat.deepseek.com/', 'https://www.doubao.com/chat/']
+    storage.set('dsh-multipane.web-chat', JSON.stringify({ layout: 'triple',
+      sites: sites.map((url, index) => ({ id: 'site-' + index, name: '网站 ' + (index + 1), url })),
+    }))
+    webDeliveries.set(sites[0], { status: 'sent' })
+    webDeliveries.set(sites[1], { status: 'blocked', message: '测试：当前页面阻止填写。' })
+    webDeliveries.set(sites[2], new Error('网页关闭了，投递状态不明'))
+
+    byName('最大化窗口 · 窗口 2').props.onClick()
+    await settle()
+    byText('网页对话').props.onClick()
+    await settle()
+    assert.equal(selectedPanel, 'multipane-web')
+    change(byName('网页广播消息'), '每个网页最多处理一次')
+    render()
+    byName('网页广播输入框').props.onSubmit({ preventDefault() {} })
+    byName('网页广播输入框').props.onSubmit({ preventDefault() {} })
+    render()
+    assert.equal(byName('网页广播消息').props.value, '')
+    await settle()
+    assert.deepEqual(webCalls, sites)
+    assert.equal(byName('网页广播消息').props.readOnly, false)
+    assert.ok(find(byName('网站 1'), node => node.type === 'span' && node.children.includes('已发送')))
+    assert.ok(find(byName('网站 2'), node => node.type === 'span' && node.children.includes('未填入') &&
+      node.props.title === '测试：当前页面阻止填写。'))
+    assert.ok(find(byName('网站 3'), node => node.type === 'span' && node.children.includes('已发送') && !node.props.title))
+    assert.equal(byText('未确认', 'span'), undefined)
+    assert.equal(byText('结束本次广播'), undefined)
+    byName('网页广播输入框').props.onSubmit({ preventDefault() {} })
+    assert.deepEqual(webCalls, sites)
+    byText('DSH 会话').props.onClick()
+    await settle()
+    assert.equal(selectedPanel, 'multipane')
+    assert.equal(byName('请外援工作台').props['data-comparison-run'], draftPair.id)
+    assert.ok(byText('显示其他 1 个窗口'))
+    assert.equal(byName('双格布局').props['aria-pressed'], true)
+    assert.ok(byName('窗口 2'))
+
+    await openFromSessionMenu(draftTask, 1)
+    openLatestWindowResults()
+    await settle()
+    assert.ok(byText('返回对话'))
+    byText('网页对话').props.onClick()
+    await settle()
+    assert.equal(byName('网页广播消息').props.value, '')
+    assert.equal(byName('网页广播消息').props.readOnly, false)
+    assert.ok(byText('已发送', 'span'))
+    async function changeWebAddress(url) {
+      byText('设置').props.onClick()
+      render()
+      change(byName('网站 2 网址'), url)
+      render()
+      byName('常用网站').props.onSubmit({ preventDefault() {} })
+      await settle()
+    }
+    await changeWebAddress('https://example.com/chat')
+    assert.equal(byText('补发未处理窗口'), undefined)
+    assert.equal(byText('有广播目标已隐藏或更改，请在原网页核对。', 'div'), undefined)
+    await changeWebAddress(sites[1])
+    webDeliveries.set(sites[1], { status: 'filled' })
+    for (const site of [1, 3]) {
+      byName(`选中 网站 ${site} 作为广播对象`).props.onChange({ currentTarget: { checked: false } })
+    }
+    change(byName('网页广播消息'), '下一条发送给选中的网页')
+    render()
+    byName('网页广播输入框').props.onSubmit({ preventDefault() {} })
+    await settle()
+    assert.deepEqual(webCalls, [...sites, sites[1]])
+    assert.ok(byText('已填入，待手动发送', 'span'))
+    assert.equal(byName('网页广播消息').props.value, '')
+
+    webDeliveries.set(sites[1], { status: 'unavailable', message: '未找到可用的聊天输入框' })
+    change(byName('网页广播消息'), '网页没有接收时保留草稿')
+    render()
+    byName('网页广播输入框').props.onSubmit({ preventDefault() {} })
+    await settle()
+    assert.equal(byName('网页广播消息').props.value, '网页没有接收时保留草稿')
+    assert.equal(byName('网页广播消息').props.readOnly, false)
+
+    byText('设置').props.onClick()
+    render()
+    const baseline = storage.get('dsh-multipane.web-chat')
+    change(byName('网站 1 名称'), '改名但未保存')
+    render()
+    byName('关闭设置').props.onClick()
+    render()
+    assert.equal(byName('网站 1 名称').props.value, '改名但未保存')
+    byText('继续编辑').props.onClick()
+    render()
+    find(screen, node => node.type === 'dialog').props.onCancel({ preventDefault() {} })
+    render()
+    byText('放弃修改').props.onClick()
+    render()
+    assert.equal(byName('网页对话设置'), undefined)
+    assert.equal(storage.get('dsh-multipane.web-chat'), baseline)
+
+    byText('DSH 会话').props.onClick()
+    await settle()
+    assert.equal(selectedPanel, 'multipane')
+    assert.equal(byName('请外援工作台').props['data-comparison-run'], draftTask.id)
+    assert.ok(byText('返回对话'))
+
+    const originalCommit = 'a'.repeat(40)
+    const latestCommit = 'b'.repeat(40)
+    const newLatestCommit = 'c'.repeat(40)
+    const expansionDialog = () => byName('选择新窗口的 Git 起点')
+    for (const choice of ['latest', 'original']) {
+      const id = 'expand-' + choice
+      const routes = draftPair.routes.map((route, index) => ({...route, sessionId: id + '-' + index}))
+      const pair = saveProjectRun({...draftPair, id, sourceSessionId: id, baseCommit: originalCommit,
+        routes, ...(choice === 'original' ? {selection: {routeId: routes[1].id, sessionId: routes[1].sessionId}} : {})})
+      savedGroups.push(groupFor(pair, true))
+      expansionGit.set(id, {originalCommit, latestCommit, branch: 'main', dirty: true})
+      const writes = () => requests.filter(({method, payload}) => method === 'comparison.workbench.resize' && payload.runId === id)
+      const previews = () => requests.filter(({method, payload}) =>
+        method === 'comparison.workbench.resize.preview' && payload.runId === id)
+      await openFromSessionMenu(pair)
+      byName('六格布局').props.onClick()
+      await settle()
+      assert.deepEqual(previews().at(-1).payload, {runId: id, layout: 'hexa', windowIds: ['a', 'b']})
+      assert.ok(expansionDialog())
+      assert.equal(byName('从主线最新提交开始').props.checked, true)
+      assert.equal(byName('从组合原起点开始').props.checked, false)
+      assert.equal(writes().length, 0)
+      if (choice === 'latest') {
+        buttonIn(expansionDialog(), '取消').props.onClick()
+        await settle()
+        assert.equal(expansionDialog(), undefined)
+        assert.equal(writes().length, 0)
+        assert.equal(byName('双格布局').props['aria-pressed'], true)
+        assert.equal(projectRuns.get(id), pair)
+
+        expansionGit.set(id, {...expansionGit.get(id), latestCommit: originalCommit})
+        expansionHeadBeforeApply = latestCommit
+        byName('六格布局').props.onClick()
+        await settle()
+        assert.deepEqual(writes().at(-1).payload.base, {choice, commit: originalCommit})
+        assert.equal(writes().length, 1)
+        assert.equal(projectRuns.get(id), pair)
+        assert.ok(expansionDialog())
+        assert.equal(byName('从主线最新提交开始').props.checked, true)
+
+        expansionGit.set(id, {...expansionGit.get(id), latestCommit: newLatestCommit})
+        buttonIn(expansionDialog(), '确认扩容').props.onClick()
+        await settle()
+        assert.deepEqual(writes().at(-1).payload.base, {choice, commit: latestCommit})
+        assert.equal(projectRuns.get(id), pair)
+        buttonIn(expansionDialog(), '重新核对起点').props.onClick()
+        await settle()
+        assert.equal(writes().length, 2)
+        assert.equal(byName('从主线最新提交开始').props.checked, true)
+      } else {
+        byName('从组合原起点开始').props.onChange({currentTarget: {checked: true}})
+        await settle()
+        assert.equal(byName('从组合原起点开始').props.checked, true)
+      }
+      buttonIn(expansionDialog(), '确认扩容').props.onClick()
+      await settle()
+      assert.deepEqual(writes().at(-1).payload,
+        {runId: id, layout: 'hexa', windowIds: ['a', 'b'], removeIds: [],
+          base: {choice, commit: choice === 'latest' ? newLatestCommit : originalCommit}})
+      assert.equal(expansionDialog(), undefined)
+      assert.equal(byName('六格布局').props['aria-pressed'], true)
+      assert.deepEqual(projectRuns.get(id).routes.slice(0, 2), pair.routes)
+      assert.equal(projectRuns.get(id).routes.length, 6)
+      if (choice === 'original') {
+        assert.equal(byName('选中 窗口 3 作为广播对象').props.disabled, true)
+        const expanded = projectRuns.get(id)
+        saveProjectRun({...expanded, routes: expanded.routes.map(route => route.phase === 'pending'
+          ? {...route, phase: 'idle', cwd: expanded.sourceCwd + '/' + route.id} : route)})
+        await [...intervals.values()].at(-1)()
+        await settle()
+        assert.equal(byName('广播给 窗口 1').props.checked, false)
+        for (const index of [2, 3, 4, 5, 6]) assert.equal(byName(`广播给 窗口 ${index}`).props.checked, true)
+      }
+    }
+
+    const detachable = saveProjectRun({...draftPair, id: 'detach-cleanup-ui', sourceSessionId: 'detach-cleanup-ui',
+      baseCommit: 'abcdef012345', routes: draftPair.routes.map(route => ({ ...route,
+        repoRoot: route.cwd, sessionId: `detach-cleanup-${route.id}`, branch: `codex/${route.id}` }))})
+    savedGroups.push(groupFor(detachable, true))
+    await openFromSessionMenu(detachable)
+    const requestSecondRemoval = () => {
+      const pane = byName('窗口 2')
+      find(pane, node => node.props['aria-label'] === '移出此窗口 · 窗口 2').props.onClick()
+    }
+    const removalDialog = () => byName('移出「窗口 2」')
+    const removeSecond = async () => {
+      requestSecondRemoval()
+      await settle()
+      assert.ok(removalDialog())
+      assert.ok(byText('没有发现未提交的改动。', 'p'))
+      assert.equal(byName('永久删除 窗口 2 的工作树').props.checked, false)
+    }
+    const runDeleteCount = () => requests.filter(({method}) => method === 'comparison.cleanup.delete').length
+    const priorDeletes = runDeleteCount()
+    const singleResizes = () => requests.filter(({method, payload}) =>
+      method === 'comparison.workbench.resize' && payload.runId === detachable.id && payload.layout === 'single')
+    const singleDialog = () => byName('切换到单格布局')
+    byName('单窗口布局').props.onClick()
+    await settle()
+    assert.ok(singleDialog())
+    assert.ok(byName('窗口 1') && byName('窗口 2'))
+    assert.equal(buttonIn(singleDialog(), '移出 1 个并切换').props.disabled, true)
+    byName('移出 窗口 2').props.onChange({ currentTarget: { checked: true } })
+    await settle()
+    assert.equal(byName('永久删除 窗口 2 的工作树').props.checked, false)
+    buttonIn(singleDialog(), '取消').props.onClick()
+    await settle()
+    assert.equal(singleDialog(), undefined)
+    assert.equal(singleResizes().length, 0)
+    assert.ok(byName('窗口 1') && byName('窗口 2'))
+
+    byName('窗口 1').props.onPointerDownCapture()
+    render()
+    byName('单窗口布局').props.onClick()
+    await settle()
+    byName('移出 窗口 1').props.onChange({ currentTarget: { checked: true } })
+    await settle()
+    buttonIn(singleDialog(), '移出 1 个并切换').props.onClick()
+    await settle()
+    assert.deepEqual(singleResizes().map(({payload}) => payload), [{
+      runId: detachable.id, layout: 'single', windowIds: ['a', 'b'], removeIds: ['a'],
+    }])
+    assert.equal(byName('单窗口布局').props['aria-pressed'], true)
+    assert.equal(byText('显示其他 1 个窗口'), undefined)
+    assert.equal(byName('最大化窗口 · 窗口 2'), undefined)
+    assert.equal(byName('还原窗口 · 窗口 2'), undefined)
+    assert.equal(byName('窗口 1'), undefined)
+    assert.ok(byName('窗口 2'))
+    assert.equal(focusedPane, '窗口 2')
+    assert.equal(runDeleteCount(), priorDeletes)
+    byName('加回 窗口 1').props.onClick()
+    await settle()
+    assert.equal(byName('双格布局').props['aria-pressed'], true)
+    assert.ok(byName('窗口 1') && byName('窗口 2'))
+    assert.equal(projectRuns.get(detachable.id).routes[0].sessionId, detachable.routes[0].sessionId)
+    let releasePaneWorktreePreview
+    paneWorktreePreviewGate = new Promise(resolve => { releasePaneWorktreePreview = resolve })
+    blockPaneWorktreeDelete = true
+    requestSecondRemoval()
+    await settle()
+    assert.deepEqual(requests.findLast(({method}) => method === 'comparison.cleanup.delete.preview').payload,
+      { runId: detachable.id, routeIds: ['b'] })
+    assert.ok(removalDialog())
+    assert.ok(byText('正在核对工作树…', 'p'))
+    assert.ok(buttonIn(removalDialog(), '移出窗口').props.disabled)
+    releasePaneWorktreePreview()
+    paneWorktreePreviewGate = undefined
+    await settle()
+    assert.ok(byText('工作树有未提交改动或本地文件，会保留。', 'p'))
+    assert.equal(byName('永久删除 窗口 2 的工作树'), undefined)
+    assert.equal(buttonIn(removalDialog(), '移出窗口').props.disabled, false)
+    buttonIn(removalDialog(), '取消').props.onClick()
+    await settle()
+    assert.equal(removalDialog(), undefined)
+    assert.equal(projectRuns.get(detachable.id).routes[1].detachedAt, undefined)
+    assert.equal(runDeleteCount(), priorDeletes)
+    blockPaneWorktreeDelete = false
+
+    await removeSecond()
+    byText('移出窗口').props.onClick()
+    await settle()
+    assert.equal(runDeleteCount(), priorDeletes)
+    const headerLeading = find(byName('请外援工作台'), node => node.props.className === 'dsh-multipane__header-leading')
+    const projectIndex = headerLeading.children.findIndex(node => find(node, child => child.props['aria-label'] === '项目'))
+    const detachedIndex = headerLeading.children.findIndex(node => find(node, child => child.props['aria-label'] === '已移出的会话'))
+    assert.ok(projectIndex >= 0)
+    assert.equal(detachedIndex, projectIndex + 1)
+    const [, detachedPopover] = headerLeading.children[detachedIndex].children
+    assert.ok(detachedPopover.props.className.split(' ').includes('dsh-multipane__popover'))
+    assert.ok(find(detachedPopover, node => node.type === 'p' && node.children.includes('移出的窗口退出广播，运行中的会话会继续。')))
+    assert.ok(find(detachedPopover, node => node.props['aria-label'] === '加回 窗口 2'))
+    byName('加回 窗口 2').props.onClick()
+    await settle()
+    assert.equal(projectRuns.get(detachable.id).routes[1].sessionId, detachable.routes[1].sessionId)
+    await removeSecond()
+    byText('移出窗口').props.onClick()
+    await settle()
+    byText('管理工作树…').props.onClick()
+    await settle()
+    assert.equal(byName('选择删除 窗口 2').props.checked, false)
+    byName('选择删除 窗口 2').props.onChange({currentTarget: {checked: true}})
+    await settle()
+    byText('永久删除 1 棵工作树 · 128 B').props.onClick()
+    await settle()
+    assert.ok(byName('加回 窗口 2'))
+    assert.equal(byName('恢复 窗口 2 的目录'), undefined)
+    assert.ok(projectRuns.get(detachable.id).routes[1].releasedWorktree)
+    assert.equal(projectRuns.get(detachable.id).routes[1].purgedAt, undefined)
+    assert.equal(projectRuns.get(detachable.id).routes[1].quarantinePath, undefined)
+    byText('关闭清理预览').props.onClick()
+    await settle()
+    assert.ok(byName('已移出的会话'))
+    saveProjectRun(detachable)
+    await openFromSessionMenu(detachable)
+    await removeSecond()
+    byText('移出窗口').props.onClick()
+    await settle()
+    const [currentTree, detachedTree] = detachable.routes
+    const targetedWorktreeOptions = {git: true, projectWorktree: detachable.sourceCwd,
+      branches: [currentTree.branch, detachedTree.branch, 'independent-branch'], worktrees: [
+      {path: detachable.sourceCwd, branch: 'main', cleanupId: 'never-project'},
+      {path: currentTree.cwd, branch: currentTree.branch, cleanupId: 'never-current'},
+      {path: detachedTree.cwd, branch: detachedTree.branch, cleanupId: 'project-b'},
+      {path: '/borrowed', branch: 'feature/borrowed'},
+      {path: '/busy', branch: 'feature/busy', cleanupId: 'never-busy', inUse: '其他窗口'},
+    ]}
+    worktreeOptions = targetedWorktreeOptions
+    const chooser = async () => {
+      if (!byName('窗口 1 的工作树详情')) {
+        byName('窗口 1 的工作树').props.onClick()
+        await settle()
+      }
+      assert.equal(byName('删除工作树目录 main'), undefined)
+      assert.equal(byName('删除工作树目录 ' + currentTree.branch), undefined)
+      assert.equal(byName('删除工作树目录 feature/borrowed'), undefined)
+      assert.equal(byName('删除工作树目录 feature/busy'), undefined)
+      let releasePreview
+      targetedWorktreePreviewGate = new Promise(resolve => { releasePreview = resolve })
+      const deleteTree = byName('删除工作树目录 ' + detachedTree.branch)
+      assert.equal(deleteTree.props.title, '删除工作树目录 ' + detachedTree.branch)
+      deleteTree.props.onClick()
+      await settle()
+      assert.ok(byName('窗口 1 的工作树详情'))
+      assert.ok(byText('正在检查工作树…', 'p'))
+      assert.equal(byName('删除工作树目录'), undefined)
+      assert.equal(byName('删除工作树目录 ' + detachedTree.branch).props.disabled, true)
+      releasePreview()
+      targetedWorktreePreviewGate = undefined
+      await settle()
+      assert.deepEqual(requests.filter(({method}) => method === 'comparison.cleanup.project.delete.preview').at(-1).payload,
+        {cwd: detachable.sourceCwd, id: 'project-b'})
+      assert.equal(byName('窗口 1 的工作树详情'), undefined)
+      assert.ok(byName('删除工作树目录'))
+    }
+    const projectDeletes = () => requests.filter(({method}) => method === 'comparison.cleanup.project.delete').length
+    const deleteCount = projectDeletes()
+    const selections = requests.filter(({method}) => method === 'comparison.worktree.set').length
+    blockTargetedWorktreeDelete = true
+    await chooser()
+    assert.ok(byText('工作树有未提交改动，会保留。', 'span'))
+    assert.equal(byText('永久删除工作树目录'), undefined)
+    assert.equal(byName('同时删除本地分支'), undefined)
+    buttonIn(byName('清理预览'), '取消').props.onClick()
+    await settle()
+    assert.ok(byName('窗口 1 的工作树详情'))
+    assert.ok(byName('删除工作树目录 ' + detachedTree.branch))
+    blockTargetedWorktreeDelete = false
+    await chooser()
+    assert.ok(byText('永久删除工作树目录'))
+    assert.equal(byName('同时删除本地分支'), undefined)
+    buttonIn(byName('清理预览'), '取消').props.onClick()
+    await settle()
+    targetedWorktreeBranchEligible = true
+    await chooser()
+    assert.ok(byText('永久删除工作树目录'))
+    assert.ok(byText(detachedTree.branch, 'code'))
+    assert.equal(projectDeletes(), deleteCount)
+    assert.equal(byName('同时删除本地分支').props.checked, false)
+    byName('同时删除本地分支').props.onChange({currentTarget: {checked: true}})
+    await settle()
+    assert.ok(byText('永久删除目录及分支'))
+    assert.ok(byText('将先永久删除工作树目录，成功后再删除本地分支。聊天记录和原项目会保留。', 'p'))
+    buttonIn(byName('清理预览'), '取消').props.onClick()
+    await settle()
+    assert.equal(projectDeletes(), deleteCount)
+    assert.ok(byName('窗口 1 的工作树详情'))
+    await chooser()
+    assert.equal(byName('同时删除本地分支').props.checked, false, 'branch opt-in resets when reopening')
+    byText('永久删除工作树目录').props.onClick()
+    await settle()
+    assert.equal(projectDeletes(), deleteCount + 1)
+    assert.equal(requests.filter(({method}) => method === 'comparison.cleanup.project.delete').at(-1).payload.skipProjectPreview, true)
+    assert.deepEqual(requests.filter(({method}) => method === 'comparison.cleanup.project.delete').at(-1).payload.items,
+      [{id: 'project-b', fingerprint: 'project-fingerprint-b'}])
+    assert.equal(requests.filter(({method}) => method === 'comparison.worktree.set').length, selections)
+    assert.equal(byName('清理预览'), undefined)
+    assert.ok(byName('窗口 1 的工作树详情'))
+    assert.equal(byName('删除工作树目录 ' + detachedTree.branch), undefined)
+    const deletionNotice = `已永久删除 1 棵工作树。已保留分支 ${detachedTree.branch}。`
+    assert.ok(byText(deletionNotice, 'p'))
+    assert.ok(projectRuns.get(detachable.id).routes[1].releasedWorktree)
+    assert.equal(projectRuns.get(detachable.id).routes[1].purgedAt, undefined)
+    advanceTime(3999)
+    await settle()
+    assert.ok(byText(deletionNotice, 'p'))
+    advanceTime(1)
+    await settle()
+    assert.equal(byText(deletionNotice, 'p'), undefined)
+    assert.ok(byName('窗口 1 的工作树详情'))
+    worktreeOptions = undefined
+
+    saveProjectRun(detachable)
+    await openFromSessionMenu(detachable)
+    await removeSecond()
+    byText('移出窗口').props.onClick()
+    await settle()
+    worktreeOptions = targetedWorktreeOptions
+    await chooser()
+    assert.equal(byName('同时删除本地分支').props.checked, false)
+    byName('同时删除本地分支').props.onChange({currentTarget: {checked: true}})
+    await settle()
+    rejectTargetedBranchDelete = true
+    byText('永久删除目录及分支').props.onClick()
+    await settle()
+    assert.ok(byText('本地分支状态已变化。', 'span'))
+    assert.equal(byName('同时删除本地分支').props.checked, false, 'branch opt-in resets after re-preview')
+    byName('同时删除本地分支').props.onChange({currentTarget: {checked: true}})
+    await settle()
+    let reloadWorktreeOptions
+    worktreeOptionsGate = new Promise(resolve => { reloadWorktreeOptions = resolve })
+    byText('永久删除目录及分支').props.onClick()
+    await settle()
+    assert.equal(projectDeletes(), deleteCount + 3)
+    assert.deepEqual(requests.filter(({method}) => method === 'comparison.cleanup.project.delete').at(-1).payload.items,
+      [{id: 'project-b', fingerprint: 'project-fingerprint-b', deleteBranch: true, branchFingerprint: 'branch-fingerprint-b'}])
+    assert.equal(byName('清理预览'), undefined)
+    assert.ok(byName('窗口 1 的工作树详情'))
+    assert.ok(byText('读取工作树…', 'p'))
+    assert.equal(byName('在当前目录切换 Git 分支'), undefined, 'the reopened menu waits for fresh Git options')
+    assert.ok(byText(`已永久删除 1 棵工作树。已删除本地分支 ${detachedTree.branch}。`, 'p'))
+    reloadWorktreeOptions()
+    worktreeOptionsGate = undefined
+    await settle()
+    const branchGroup = byName('在当前目录切换 Git 分支')
+    assert.ok(find(branchGroup, node => node.props.key === 'independent-branch'))
+    assert.equal(find(branchGroup, node => node.props.key === detachedTree.branch), undefined, 'the fresh list excludes the deleted branch')
+    worktreeOptions = undefined
+    targetedWorktreeBranchEligible = false
+
+    saveProjectRun(detachable)
+    await openFromSessionMenu(detachable)
+    await removeSecond()
+    byName('永久删除 窗口 2 的工作树').props.onChange({ currentTarget: {checked: true} })
+    await settle()
+    byText('移出并永久删除工作树').props.onClick()
+    await settle()
+    assert.ok(projectRuns.get(detachable.id).routes[1].releasedWorktree)
+    assert.equal(projectRuns.get(detachable.id).routes[1].purgedAt, undefined)
+    assert.equal(projectRuns.get(detachable.id).routes[1].quarantinePath, undefined)
+    assert.ok(byName('打开 窗口 2'))
+    byName('加回 窗口 2').props.onClick()
+    await settle()
+    assert.equal(projectRuns.get(detachable.id).routes[1].sessionId, detachedTree.sessionId)
+    assert.ok(find(byName('窗口 2'), node => node.props['data-multipane-history-only'] === true))
+    assert.equal(requests.filter(({method}) => method === 'comparison.worktree.resume').length, 0)
+    byName('重建工作树 · 窗口 2').props.onClick()
+    await settle()
+    assert.equal(projectRuns.get(detachable.id).routes[1].releasedWorktree, undefined)
+    assert.equal(projectRuns.get(detachable.id).routes[1].sessionId, detachedTree.sessionId)
+    const totalOpens = requests.filter(({method}) => method === 'comparison.standalone.open').length
+    projectMenu.resolve({path: detachable.sourceCwd}).find(action => action.id === 'cleanup').run()
+    await settle()
+    assert.ok(byName('清理工作树'))
+    assert.equal(requests.filter(({method}) => method === 'comparison.standalone.open').length, totalOpens,
+      'opening a project cleanup preview never creates a workbench')
+    byText('关闭清理预览').props.onClick()
+    await settle()
+
   } finally {
     layout.selectPanel(null)
     render()
     disposers.reverse().forEach((dispose) => dispose())
   }
+}
+
+test('ending a comparison reviews queued windows and requires opt-in and fresh confirmation for worktree cleanup', () =>
+  exerciseComparisonClient({ endOnly: true }))
+
+test('dragging the blank pane header saves window order without remounting the conversations', () =>
+  exerciseComparisonClient({ orderOnly: true }))
+
+test('single-window merge preserves selection until receipt continuation is explicitly requested', () =>
+  exerciseComparisonClient({ mergeOnly: true }))
+
+test('a current result card can merge and continue without adopting during preview or acting on a historical result', () =>
+  exerciseComparisonClient({ decisionOnly: true }))
+
+test('Pi can opt in to continuation after merging one window with its own worktree policy', () =>
+  exerciseComparisonClient({ piMergeOnly: true }))
+
+test('bulk integration requests receipt-scoped worktree cleanup only after an opted-in successful merge', () =>
+  exerciseComparisonClient({ mergeCleanupOnly: true }))
+
+test('maximizing is view-only; multi-round adoption requires a newer reply and preserves each window checkout', () =>
+  exerciseComparisonClient({ paneActionsOnly: true }))
+
+test('adoption can opt in to merging and continuing on mainline, while an already included window can still continue from its menu', () =>
+  exerciseComparisonClient({ mainlineContinuationOnly: true }))
+
+test('adoption can clean worktrees independently of merging and bulk selection preserves local branches', () =>
+  exerciseComparisonClient({ adoptionCleanupOnly: true }))
+
+test('adoption shows dirty and conflicting files and rechecks Git without changing cleanup choices', () =>
+  exerciseComparisonClient({ adoptionConflictOnly: true }))
+
+test('reopening adoption cleanup rechecks and retries only the unfinished local branch', () =>
+  exerciseComparisonClient({ adoptionRecoveryOnly: true }))
+
+test('mainline merge previews other worktrees and cleans only confirmed alternatives after applying', () =>
+  exerciseComparisonClient({ alternativesCleanupOnly: true }))
+
+test('sidebar presets reopen independently while task actions and notifications retain the real source', () =>
+  exerciseComparisonClient())
+
+test('history entries are deletable only when settled and not adopted', () => {
+  const base = { phase: 'ready', dismissedAt: undefined, selectedRouteId: undefined }
+  assert.equal(canForgetEntry(base), true)
+  assert.equal(canForgetEntry({ ...base, phase: 'cancelled' }), true)
+  assert.equal(canForgetEntry({ ...base, dismissedAt: '2025-01-01T00:00:00Z' }), true)
+  assert.equal(canForgetEntry({ ...base, selectedRouteId: 'a' }), false)
+  assert.equal(canForgetEntry({ ...base, canForget: false }), false)
+  assert.equal(canForgetEntry({ ...base, phase: 'running' }), false)
+  assert.equal(canForgetEntry({ ...base, phase: 'preparing' }), false)
+})
+
+test('change matrix distinguishes known changes, missing evidence and untouched files', () => {
+  const diff = { files: ['notes.md', 'photo.png', 'large.txt'], stats: [
+    { path: 'notes.md', added: 1, removed: 1 }, { path: 'photo.png', binary: true },
+  ] }
+  assert.equal(roundChangeCell(diff, 'notes.md'), '+1 −1')
+  assert.equal(roundChangeCell(diff, 'photo.png'), '二进制')
+  assert.equal(roundChangeCell(diff, 'large.txt'), '已改动')
+  assert.equal(roundChangeCell(diff, 'absent'), '—')
+  assert.equal(roundChangeCell({ ...diff, truncated: true }, 'absent'), '待核实')
+  assert.equal(roundChangeCell(undefined, 'absent'), '待核实')
+  assert.equal(roundChangeCell({ files: ['legacy.ts'], patch: '+old' }, 'legacy.ts'), '已改动')
+})
+
+test('nextStepHint names the single next action for each run state', () => {
+  const route = (id, phase) => ({ id, sessionId: 's-' + id, title: '窗口 ' + id, phase, cwd: '/w/' + id, attempt: 1, dispatches: [] })
+  const run = (overrides) => ({ phase: 'ready', routes: [], ...overrides })
+
+  assert.equal(nextStepHint(run({ phase: 'waiting_layout' })).kind, 'confirm-layout')
+  assert.equal(nextStepHint(run({ phase: 'waiting_source' })).kind, 'waiting')
+  assert.equal(nextStepHint(run({ phase: 'preparing' })).kind, 'waiting')
+  assert.equal(nextStepHint(run({ phase: 'needs_attention' })).kind, 'attention')
+  assert.equal(nextStepHint(run({ dismissedAt: '2025-01-01T00:00:00Z' })).kind, 'dismissed')
+
+  const running = nextStepHint(run({ routes: [route('a', 'running'), route('b', 'completed')] }))
+  assert.equal(running.kind, 'running')
+  assert.equal(running.count, 1)
+
+  const choose = nextStepHint(run({ routes: [route('a', 'completed'), route('b', 'failed')] }))
+  assert.equal(choose.kind, 'choose')
+  assert.equal(choose.count, 1)
+  assert.doesNotMatch(choose.text, /合并|合入/)
+  const selected = run({ routes: [route('a', 'completed')], selection: { routeId: 'a', decisionId: 'd1' } })
+  const receipt = { id: 'm1', routeId: 'a', decisionId: 'd1', status: 'applied' }
+  assert.equal(nextStepHint(selected), undefined)
+  assert.equal(nextStepHint(selected, { merge: true }).kind, 'merge')
+  assert.equal(nextStepHint({ ...selected, merges: [receipt] }), undefined)
+  assert.equal(nextStepHint({ ...selected, merges: [receipt] }, { cleanup: true }).kind, 'cleanup')
+  // A merge that is still running or whose outcome is unknown must NOT be reported
+  // as merged: that would invite the user to reclaim worktrees whose commits never landed.
+  for (const merge of [{ ...receipt, status: 'applying' }, { ...receipt, status: 'uncertain' }, { ...receipt, decisionId: 'old' }]) {
+    assert.equal(nextStepHint({ ...selected, merges: [merge] }, { merge: true, cleanup: true }).kind, 'merge')
+  }
+  const windows = run({ routes: [route('a', 'completed'), route('b', 'completed')] })
+  assert.doesNotMatch(nextStepHint(windows).text, /合并|合入/)
+  assert.match(nextStepHint(windows, { integration: true }).text, /预览合入/)
+  const integrated = { ...windows, integrations: [{ sources: [{ routeId: 'a' }, { routeId: 'b' }] }] }
+  assert.equal(nextStepHint(integrated, { integration: true }), undefined, 'a reopened integration shows its receipt rather than suggesting another merge')
+})
+test('nextStepHint ignores cleaned or detached windows and returns nothing when idle', () => {
+  const route = (id, phase, extra) => ({ id, sessionId: 's-' + id, title: id, phase, cwd: '/w/' + id, attempt: 1, dispatches: [], ...extra })
+  const done = nextStepHint({ phase: 'ready', routes: [
+    route('a', 'completed', { cleanedAt: '2025-01-01T00:00:00Z' }),
+    route('b', 'running', { detachedAt: '2025-01-01T00:00:00Z' }),
+  ] })
+  assert.equal(done, undefined)
 })

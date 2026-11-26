@@ -1,17 +1,19 @@
 import { createHash, randomUUID } from 'node:crypto'
-import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, writeFileSync } from 'node:fs'
+import { constants, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
 import { realpath, stat } from 'node:fs/promises'
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
 import {
   buildSessionContext, createAgentSessionFromServices, createAgentSessionServices, createReadToolDefinition,
   generateUnifiedPatch, getAgentDir, parseSessionEntries, SessionManager,
-  type AgentSession, type AgentSessionEvent, type ToolDefinition,
+  type AgentSession, type AgentSessionEvent, type Skill, type ToolDefinition,
 } from '@earendil-works/pi-coding-agent'
 import type { ThinkingLevel } from '@earendil-works/pi-agent-core'
 import type { ImageContent, Message } from '@earendil-works/pi-ai'
 import type { PiLiveConnection, PiLiveEvent } from './pi-live.js'
+import { requestedSkillNames, verifiedDirectory, withSkillReferences, type PiSkillReference } from './session-catalogs.ts'
 import type { SnapshotFile } from '../../workbench-core/src/comparison-snapshot.js'
+import { NativeSessionDeleteError, type NativeSessionDeletionOptions } from '../../workbench-core/src/session-deletion-port.ts'
 
 export interface PiSelection {
   provider: string
@@ -59,6 +61,8 @@ interface StoredSession {
   permission: Permission
   approval: 'ask' | 'never'
   liveSource?: boolean
+  liveOwnerPid?: number
+  runningOwnerPid?: number
   nativeFile?: string
   events: WorkbenchEvent[]
   nextTurn: QueuedPrompt[]
@@ -115,6 +119,7 @@ interface Attachment {
 interface Live {
   data: StoredSession
   agent: PiRuntimeAgent
+  saved: boolean
   sdk?: AgentSession
   open?: Promise<AgentSession>
   running?: Promise<void>
@@ -156,6 +161,7 @@ type EvidenceFile = SnapshotFile & { content?: Buffer }
 type WorktreeEvidence = { root: string; head: string; files: Map<string, EvidenceFile> }
 
 const opaqueId = /^[A-Za-z0-9_-]{1,128}$/
+const sdkLogFilename = /^\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3}Z_[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}\.jsonl$/i
 const allowedImages = new Set(['image/jpeg', 'image/png', 'image/gif', 'image/webp'])
 const effortLevels = new Set(['off', 'minimal', 'low', 'medium', 'high', 'xhigh'])
 const attachmentLimit = 30 * 1024 * 1024
@@ -178,6 +184,13 @@ function writeJson(path: string, data: unknown) {
 function isWithin(root: string, path: string) {
   const offset = relative(root, path)
   return !isAbsolute(offset) && offset !== '..' && !offset.startsWith('..' + sep)
+}
+
+function processMayBeRunning(pid: number | undefined) {
+  if (!Number.isSafeInteger(pid) || !pid || pid < 1) return false
+  try { process.kill(pid, 0); return true } catch (error) {
+    return (error as NodeJS.ErrnoException).code !== 'ESRCH'
+  }
 }
 
 function snapshotFile(root: string, path: string): Buffer | null {
@@ -267,8 +280,9 @@ export function createPiRuntime(options: PiRuntimeOptions) {
   const filesDir = join(dataDir, 'attachments')
   mkdirSync(sessionsDir, { recursive: true, mode: 0o700 })
   mkdirSync(filesDir, { recursive: true, mode: 0o700 })
+  const canonicalSessionsDir = join(realpathSync(dataDir), 'sessions')
   const sessions = new Map<string, Live>()
-  const creating = new Map<string, Promise<{ agent: PiRuntimeAgent; dispose(): Promise<void> }>>()
+  const creating = new Map<string, { cwd: string; workingDirectory: string }>()
   const eventListeners = new Set<(session: PiRuntimeSession, event: WorkbenchEvent) => unknown>()
   const createdListeners = new Set<(event: { agent: PiRuntimeAgent }) => unknown>()
   let serviceLookup: (key: string, session: PiRuntimeSession) => unknown = () => undefined
@@ -284,7 +298,11 @@ export function createPiRuntime(options: PiRuntimeOptions) {
   }
 
   function persist(data: StoredSession) {
-    writeJson(pathFor(data.header.id), data)
+    const owner = sessions.get(data.header.id)
+    const file = pathFor(data.header.id)
+    if (owner?.data !== data || (owner.saved && !existsSync(file))) throw missingSession(data.header.id)
+    writeJson(file, data)
+    owner.saved = true
   }
 
   function append(live: Live, type: string, data: WorkbenchEvent['data'], surfaceOp?: 'append', time = Date.now()) {
@@ -301,7 +319,7 @@ export function createPiRuntime(options: PiRuntimeOptions) {
     return event
   }
 
-  function register(data: StoredSession): Live {
+  function register(data: StoredSession, saved = false): Live {
     // Historical models remain provenance, never a default for a new task window.
     const owner = data.events[data.inheritedEventCount + 1]
     if (owner?.type === 'plugin:dsh-multipane/comparison-candidate' && owner.data.taskModelManaged === true) {
@@ -352,7 +370,7 @@ export function createPiRuntime(options: PiRuntimeOptions) {
       followup: message => send(message, 'queue'),
       steer: message => send(message, 'steer'),
     }
-    const live: Live = { data, agent, aborting: false, streamed: '', admittedSteers: new Map(), shellExits: new Map() }
+    const live: Live = { data, agent, saved, aborting: false, streamed: '', admittedSteers: new Map(), shellExits: new Map() }
     sessions.set(session.id, live)
     return live
   }
@@ -366,11 +384,16 @@ export function createPiRuntime(options: PiRuntimeOptions) {
 
   function openStored(id: string) {
     const loaded = sessions.get(id)
-    if (loaded) return loaded
     const file = pathFor(id)
+    if (loaded && (!loaded.saved || existsSync(file))) return loaded
+    if (loaded) {
+      closeSdk(loaded)
+      sessions.delete(id)
+    }
     if (!existsSync(file)) throw missingSession(id)
     const data = JSON.parse(readFileSync(file, 'utf8')) as StoredSession
-    const live = register(data)
+    const live = register(data, true)
+    if (processMayBeRunning(data.liveOwnerPid) || processMayBeRunning(data.runningOwnerPid)) return live
     const unfinished = [...data.events].reverse().find(event => event.type === 'turn/start' || event.type === 'turn/end')
     if (unfinished?.type === 'turn/start') {
       append(live, 'turn/end', { turn: unfinished.data.turn, reason: { kind: 'interrupted' } })
@@ -421,6 +444,40 @@ export function createPiRuntime(options: PiRuntimeOptions) {
     const { modelRuntime } = await modelServices()
     const rows = await modelRuntime.getAvailable()
     return rows.map(model => ({ provider: model.provider, model: model.id, name: model.name }))
+  }
+
+  function readSessionData(sessionId: string) {
+    const loaded = sessions.get(sessionId)
+    if (loaded) return loaded.data
+    const file = pathFor(sessionId)
+    if (!existsSync(file)) throw missingSession(sessionId)
+    return JSON.parse(readFileSync(file, 'utf8')) as StoredSession
+  }
+
+  function allowedSkillReferences(data: StoredSession, entries: Skill[]): PiSkillReference[] {
+    const allowed = data.permission === 'danger-full-access' ? entries : entries.filter(skill => {
+      try { return isWithin(data.header.cwd, realpathSync(skill.filePath)) }
+      catch { return false }
+    })
+    return allowed.map(({ name, description, filePath: path }) => ({ name, description, path }))
+  }
+
+  async function sessionSkillReferences(sessionId: string): Promise<PiSkillReference[]> {
+    const live = sessions.get(sessionId)
+    const data = readSessionData(sessionId)
+    if (data.liveSource) return live?.attached?.source.skills?.() ?? []
+    await verifiedDirectory(data.cwd)
+    const loader = live?.sdk?.resourceLoader ?? (await services(data.cwd)).resourceLoader
+    return allowedSkillReferences(data, loader.getSkills().skills)
+  }
+
+  function promptWithSkillReferences(live: Live, request: PiPrompt, text: string) {
+    if (request.source?.kind === 'agent') return text
+    const requested = requestedSkillNames(text)
+    if (!requested.length) return text
+    const skills = live.data.liveSource ? live.attached?.source.skills?.() ?? [] :
+      allowedSkillReferences(live.data, live.sdk?.resourceLoader.getSkills().skills ?? [])
+    return withSkillReferences(text, requested, skills)
   }
 
   async function requireModel(selection: PiSelection) {
@@ -822,7 +879,8 @@ export function createPiRuntime(options: PiRuntimeOptions) {
     binding.submitted.set(request.requestId, timer)
     try {
       const { text, images } = preparePrompt(request)
-      void Promise.resolve(binding.source.send(text, images, request.mode, request.requestId)).catch(unconfirmed)
+      const prompt = promptWithSkillReferences(live, request, text)
+      void Promise.resolve(binding.source.send(prompt, images, request.mode, request.requestId)).catch(unconfirmed)
     } catch {
       unconfirmed()
     }
@@ -842,6 +900,8 @@ export function createPiRuntime(options: PiRuntimeOptions) {
       }
     }
     finishTurn(live, 'interrupted')
+    delete live.data.liveOwnerPid
+    persist(live.data)
   }
 
   function syncAttachedSelection(live: Live, selection: PiSelection | undefined) {
@@ -904,6 +964,8 @@ export function createPiRuntime(options: PiRuntimeOptions) {
     const sessionId = 'pi-live-' + createHash('sha256').update(JSON.stringify([source.id, cwd])).digest('hex')
     if (sessions.get(sessionId)?.attached?.source === source) return sessionId
     if (sessions.get(sessionId)?.attached) throw new Error('这个 Pi 会话已连接到工作台')
+    const saved = readDeletionState(sessionId)
+    if (processMayBeRunning(saved?.data.liveOwnerPid)) throw new Error('这个 Pi 会话已连接到工作台')
     const history = source.history.filter((message): message is Message =>
       message.role === 'user' || message.role === 'assistant' || message.role === 'toolResult')
     const live = existsSync(pathFor(sessionId))
@@ -917,6 +979,7 @@ export function createPiRuntime(options: PiRuntimeOptions) {
       throw new Error('Pi 对话历史已改写。请在当前分支重新打开工作台。')
     }
     live.data.title = source.title || live.data.title
+    live.data.liveOwnerPid = process.pid
     replayHistory(live, history.slice(existing.length), source.isIdle())
     syncAttachedSelection(live, source.selection)
     persist(live.data)
@@ -950,6 +1013,8 @@ export function createPiRuntime(options: PiRuntimeOptions) {
     const request = live.data.nextTurn[0]
     live.sharedWorktree = false
     markSharedWorktrees(live)
+    live.data.runningOwnerPid = process.pid
+    persist(live.data)
     const running = (async () => {
       try {
         const sdk = await sdkFor(live)
@@ -962,7 +1027,7 @@ export function createPiRuntime(options: PiRuntimeOptions) {
           if (evidence?.root === live.data.header.cwd) live.worktreeEvidence = evidence
         }
         if (live.aborting) throw new Error('已取消当前轮次')
-        await sdk.prompt(input.text, {
+        await sdk.prompt(promptWithSkillReferences(live, request, input.text), {
           images: input.images, source: 'extension', expandPromptTemplates: false,
           preflightResult: () => { if (live.aborting) void sdk.abort() },
         })
@@ -997,6 +1062,8 @@ export function createPiRuntime(options: PiRuntimeOptions) {
         live.admittedSteers.clear()
         live.shellExits.clear()
         live.sdk?.agent.clearSteeringQueue()
+        delete live.data.runningOwnerPid
+        persist(live.data)
         schedule(live)
       }
     })()
@@ -1035,7 +1102,8 @@ export function createPiRuntime(options: PiRuntimeOptions) {
       }
     } else if (input.mode === 'steer' && live.running && live.sdk?.isStreaming && !live.aborting) {
       const message: Message = {
-        role: 'user', content: [{ type: 'text', text: prepared.text }, ...prepared.images], timestamp: Date.now(),
+        role: 'user', content: [{ type: 'text', text: promptWithSkillReferences(live, request, prepared.text) },
+          ...prepared.images], timestamp: Date.now(),
       }
       enqueue(live, request, 'next-step')
       live.admittedSteers.set(request.id, message)
@@ -1129,9 +1197,10 @@ export function createPiRuntime(options: PiRuntimeOptions) {
     const id = options.sessionId ?? randomUUID()
     assertId(id)
     if (creating.has(id)) throw new Error('会话正在创建')
-    const pending = doCreate(id, options).finally(() => creating.delete(id))
-    creating.set(id, pending)
-    return pending
+    const cwd = options.meta?.cwd ?? process.cwd()
+    const seededCwd = options.seed?.findLast(event => event.type === 'working-directory/change')?.data?.cwd
+    creating.set(id, { cwd: resolve(cwd), workingDirectory: typeof seededCwd === 'string' ? resolve(seededCwd) : resolve(cwd) })
+    return doCreate(id, options).finally(() => creating.delete(id))
   }
 
   async function resolveAgent(sessionId: string) {
@@ -1236,12 +1305,175 @@ export function createPiRuntime(options: PiRuntimeOptions) {
   }
 
   function archive(sessionId: string, archived: boolean) {
-    const live = openStored(sessionId)
-    if (live.data.liveSource) throw new Error('Pi 当前会话由终端管理')
-    if (live.running || live.agent.inbox.hasPending) throw new Error('请等会话空闲后再归档')
+    const saved = readDeletionState(sessionId)
+    if (!saved) throw missingSession(sessionId)
+    const live = sessions.get(sessionId)
+    if (saved.data.liveSource) throw new Error('Pi 当前会话由终端管理')
+    if (sessionActivity(saved.data, live)) throw new Error('请等会话空闲后再归档')
+    saved.requireCurrent()
+    if (!live || !isDeepStrictEqual(live.data, saved.data)) {
+      if (live) {
+        closeSdk(live)
+        sessions.delete(sessionId)
+      }
+      writeJson(saved.path, { ...saved.data, archived })
+      return
+    }
     live.data.archived = archived
     if (archived) closeSdk(live)
     persist(live.data)
+  }
+
+  const invalidDeletionStorage = () => new NativeSessionDeleteError('unsupported', '无法确认此 Pi 会话的存储位置。')
+
+  function deletionDirectory() {
+    if (!lstatSync(sessionsDir, { throwIfNoEntry: false })?.isDirectory() ||
+        realpathSync(sessionsDir) !== canonicalSessionsDir) throw invalidDeletionStorage()
+    return canonicalSessionsDir
+  }
+
+  function readDeletionState(sessionId: string) {
+    if (!opaqueId.test(sessionId)) throw invalidDeletionStorage()
+    const path = join(deletionDirectory(), sessionId + '.json')
+    const info = lstatSync(path, { throwIfNoEntry: false })
+    if (!info) return
+    if (!info.isFile() || info.nlink !== 1) throw invalidDeletionStorage()
+    const stale = () => new NativeSessionDeleteError('stale', '会话记录已变化，请重新确认操作。')
+    const requireCurrent = () => {
+      const current = lstatSync(path, { throwIfNoEntry: false })
+      if (!current?.isFile() || current.nlink !== 1 || current.dev !== info.dev ||
+          current.ino !== info.ino || current.ctimeMs !== info.ctimeMs) throw stale()
+    }
+    let raw: Buffer
+    try { raw = readFileSync(path, { flag: constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK }) }
+    catch (error) {
+      if (['ENOENT', 'ELOOP'].includes((error as NodeJS.ErrnoException).code ?? '')) throw stale()
+      throw error
+    }
+    requireCurrent()
+    let data: StoredSession
+    try { data = JSON.parse(raw.toString()) } catch { throw invalidDeletionStorage() }
+    if (data?.header?.id !== sessionId || typeof data.header.cwd !== 'string' || !isAbsolute(data.header.cwd) ||
+        typeof data.cwd !== 'string' || !isAbsolute(data.cwd) ||
+        !Array.isArray(data.events) || !Array.isArray(data.nextTurn) || !Array.isArray(data.nextStep)) {
+      throw invalidDeletionStorage()
+    }
+    return {
+      data, path, requireCurrent,
+      // An atomically replaced or recreated record is a new revision even if its contents match.
+      get revision() {
+        return createHash('sha256').update(JSON.stringify([info.dev, info.ino, info.ctimeMs])).update(raw).digest('hex')
+      },
+    }
+  }
+
+  function sessionActivity(data: StoredSession, live: Live | undefined) {
+    if (live?.attached || processMayBeRunning(data.liveOwnerPid)) {
+      return '此会话仍连接到 Pi 终端，请先断开工作台连接。'
+    }
+    const latestTurn = data.events.findLast(event => event.type === 'turn/start' || event.type === 'turn/end')
+    if (creating.has(data.header.id) || live?.open || live?.running || live?.active || live?.turn !== undefined ||
+        processMayBeRunning(data.runningOwnerPid) ||
+        latestTurn?.type === 'turn/start' || data.nextTurn.length || data.nextStep.length) {
+      return '会话仍在运行或有待发消息，请处理后再删除。'
+    }
+  }
+
+  function activeWorktreeSessions(cwd: string) {
+    const inside = (directory: string) => isWithin(cwd, directory)
+    const active = new Set<string>()
+    for (const [id, session] of creating) {
+      if (inside(session.cwd) || inside(session.workingDirectory)) active.add(id)
+    }
+    for (const file of readdirSync(deletionDirectory())) {
+      if (!file.endsWith('.json')) continue
+      const id = file.slice(0, -5)
+      const saved = readDeletionState(id)
+      if (!saved) continue
+      const { data } = saved
+      if ((inside(data.header.cwd) || inside(data.cwd)) && sessionActivity(data, sessions.get(id))) active.add(id)
+    }
+    return [...active]
+  }
+
+  function deletionTarget(sessionId: string, options: NativeSessionDeletionOptions = {}) {
+    const saved = readDeletionState(sessionId)
+    if (!saved) return
+    const { data, revision } = saved
+    if (options.expectedRevision !== undefined && revision !== options.expectedRevision) {
+      throw new NativeSessionDeleteError('stale', '会话记录已变化，请重新确认删除。')
+    }
+    if (options.parentSessionId === undefined && data.header.origin === 'subagent') {
+      throw new NativeSessionDeleteError('unsupported', '此子任务由上级会话管理，可随所属组合一起删除。')
+    }
+    if (options.parentSessionId !== undefined &&
+        (data.header.origin !== 'subagent' || data.header.parentSession !== options.parentSessionId ||
+          !readDeletionState(options.parentSessionId))) {
+      throw new NativeSessionDeleteError('stale', '子会话的上级会话已变化，请重新确认删除。')
+    }
+    const live = sessions.get(sessionId)
+    const blockedReason = sessionActivity(data, live)
+    const artifactDirectories = [...new Set([data.header.cwd, data.cwd, ...data.events.flatMap(event =>
+      event.type === 'working-directory/change' && typeof event.data?.cwd === 'string' && isAbsolute(event.data.cwd)
+        ? [event.data.cwd] : [])])]
+    return { data, path: saved.path, requireCurrent: saved.requireCurrent, live,
+      preview: { sessionId, title: data.title || '未命名会话', cwd: data.cwd,
+      artifactDirectories, revision, requiresRestart: false, blockedReason } }
+  }
+
+  function ownedSdkLog(data: StoredSession) {
+    const file = data.nativeFile
+    if (data.liveSource || typeof file !== 'string' || !isAbsolute(file)) return
+    const directory = deletionDirectory()
+    if (dirname(file) !== sessionsDir && dirname(file) !== directory) return
+    const filename = basename(file)
+    if (!sdkLogFilename.test(filename)) throw invalidDeletionStorage()
+    const path = join(directory, filename)
+    const info = lstatSync(path, { throwIfNoEntry: false })
+    if (!info) return
+    if (!info.isFile() || info.nlink !== 1) throw invalidDeletionStorage()
+    return path
+  }
+
+  function removeSession(sessionId: string, options: NativeSessionDeletionOptions, hasPendingApproval: () => boolean) {
+    const target = deletionTarget(sessionId, options)
+    if (!target) return // The shared deletion service may be retrying after the record was removed.
+    if (target.preview.blockedReason || hasPendingApproval()) {
+      throw new NativeSessionDeleteError('busy', target.preview.blockedReason ?? '会话还有待处理的工作区审批。')
+    }
+    const nativePath = ownedSdkLog(target.data)
+    if (target.live) closeSdk(target.live)
+    target.requireCurrent()
+    // Leave the authoritative Qask record in place if unlinking the SDK copy fails.
+    if (nativePath) unlinkSync(nativePath)
+    unlinkSync(target.path)
+    sessions.delete(sessionId)
+  }
+
+  function sessionDescendants(sessionId: string) {
+    const children = new Map<string, Array<{sessionId: string; parentSessionId: string; external?: true}>>()
+    for (const file of readdirSync(deletionDirectory())) {
+      if (!file.endsWith('.json')) continue
+      const id = file.slice(0, -5)
+      const saved = readDeletionState(id)
+      const parent = saved?.data.header.parentSession
+      if (!parent) continue
+      const siblings = children.get(parent) ?? []
+      siblings.push({ sessionId: id, parentSessionId: parent, ...(saved.data.header.origin !== 'subagent' && { external: true }) })
+      children.set(parent, siblings)
+    }
+    const seen = new Set([sessionId])
+    const pending = [sessionId]
+    const result: Array<{sessionId: string; parentSessionId: string; external?: true}> = []
+    for (const parent of pending) {
+      for (const member of children.get(parent) ?? []) {
+        if (seen.has(member.sessionId)) throw invalidDeletionStorage()
+        seen.add(member.sessionId)
+        result.push(member)
+        if (!member.external) pending.push(member.sessionId)
+      }
+    }
+    return result
   }
 
   function setWorkspacePermission(session: PiRuntimeSession, permission: 'read-only' | 'workspace-write') {
@@ -1271,7 +1503,19 @@ export function createPiRuntime(options: PiRuntimeOptions) {
 
   return {
     create, resolveAgent, get, observe, listSessions, importSession, models, requireModel, requireSessionModel, setWorkspacePermission,
-    attachLiveSession, detachLiveSession,
+    sessionSkillReferences,
+    sessionDirectory: (id: string) => readSessionData(id).cwd,
+    attachLiveSession, detachLiveSession, activeWorktreeSessions,
+    sessionArchived: (id: string) => readDeletionState(id)?.data.archived,
+    sessionDeletion: {
+      preview(id: string, options?: NativeSessionDeletionOptions) {
+        const target = deletionTarget(id, options)
+        if (target && !target.preview.blockedReason) ownedSdkLog(target.data)
+        return target?.preview
+      },
+      remove: removeSession,
+      descendants: sessionDescendants,
+    },
     connectionState(id: string) {
       const live = openStored(id)
       return live.data.liveSource ? live.attached ? 'connected' : 'disconnected' : undefined

@@ -21,7 +21,7 @@ async function waitFor(read, accept) {
 }
 
 test('Pi runs the shared trial, apply, verification and cleanup lifecycle against real worktrees', {
-  skip: !await probeWorkspaceSandbox(), timeout: 30000,
+  skip: !await probeWorkspaceSandbox(), timeout: 45000,
 }, async (t) => {
   const home = await mkdtemp(join(homedir(), '.qask-trial-fixture-'))
   const cwd = join(home, 'project')
@@ -43,7 +43,9 @@ test('applied result', () => assert.equal(readFileSync('result.txt', 'utf8'), 'a
   await writeFile(join(cwd, 'local.txt'), 'user-untracked\n')
   const beforeIndex = await readFile(join(cwd, '.git', 'index'))
   const beforeHead = git('rev-parse', 'HEAD').toString()
+  let providerRequests = 0
   const server = createServer(async (req, res) => {
+    providerRequests++
     const chunks = []
     for await (const part of req) chunks.push(part)
     const request = JSON.parse(Buffer.concat(chunks).toString())
@@ -136,6 +138,13 @@ test('applied result', () => assert.equal(readFileSync('result.txt', 'utf8'), 'a
   const readCurrent = () => core('get', { runId })
   const current = await readCurrent()
   const [, chosen, spare] = current.routes
+  const projectWorktrees = await core('worktree.list', { runId })
+  assert.equal(projectWorktrees.projectWorktree, cwd)
+  assert.ok(projectWorktrees.worktrees.some(tree => tree.path === spare.repoRoot))
+  const manual = await core('worktree.create', { runId,
+    workspace: { mode: 'create', branch: 'codex/manual-checkout' } })
+  assert.deepEqual((await core('worktree.list', { runId })).worktrees.find(tree => tree.path === manual.path), manual)
+  assert.equal(await readFile(join(manual.path, 'README.md'), 'utf8'), 'original\n')
   assert.ok(chosen.result?.snapshot)
   assert.equal(await readFile(join(chosen.cwd, 'README.md'), 'utf8'), 'original\n')
   assert.equal(await readFile(join(spare.cwd, 'README.md'), 'utf8'), 'original\n')
@@ -216,4 +225,97 @@ test('applied result', () => assert.equal(readFileSync('result.txt', 'utf8'), 'a
   assert.equal(await readFile(join(historical.routes[0].cwd, 'result.txt'), 'utf8'), 'spare\n')
   assert.notEqual(historical.routes[0].sessionId, spare.sessionId)
   assert.equal(await readFile(join(cwd, 'result.txt'), 'utf8'), 'approved\n')
+  assert.equal(await readFile(join(manual.path, 'README.md'), 'utf8'), 'original\n')
+
+  const mergeTarget = join(home, 'destination')
+  git('worktree', 'add', '-qb', 'merge-destination', mergeTarget)
+  const mergeWorkbench = await core('standalone.open', {cwd: mergeTarget, clientRequestId: 'pi-merge-continuation',
+    nativeWorkbench: true, requireGitChoice: true, layout: 'dual'})
+  const mergeRunId = mergeWorkbench.id
+  const readMergeRun = () => core('get', {runId: mergeRunId})
+  const mergeReady = await waitFor(readMergeRun, value => value.phase === 'ready')
+  const selectedWindow = mergeReady.routes[1]
+  await core('layout.model.select', {sessionId: selectedWindow.sessionId, selection: model})
+  await core('followup', {runId: mergeRunId, routeIds: [selectedWindow.id], clientRequestId: 'before-merge', text: '请写入文件'})
+  const [write] = await waitFor(() => api('api/approval/list'), rows => rows.length === 1)
+  await api('api/approval/decide', {id: write.id, approved: true})
+  const written = await waitFor(readMergeRun, value => value.routes[1].result?.status === 'completed')
+  git('-C', selectedWindow.cwd, 'add', 'result.txt')
+  git('-C', selectedWindow.cwd, '-c', 'user.name=Qask Test', '-c', 'user.email=qask@example.invalid',
+    'commit', '-qm', 'Ready to merge')
+  const integration = {runId: mergeRunId, routeIds: [selectedWindow.id], continuationResultId: written.routes[1].result.id}
+  const mergePreview = await core('git.integration.preview', integration)
+  assert.equal(mergePreview.canApply, true, mergePreview.reason)
+  const submitted = providerRequests
+  const merge = await core('git.integration.apply', {...integration, fingerprint: mergePreview.fingerprint})
+  assert.ok(merge.applied, merge.reason)
+  assert.equal(merge.receipt.continuationSource.resultId, integration.continuationResultId)
+  const continued = await core('git.integration.continue', {runId: mergeRunId, integrationId: merge.receipt.id})
+  assert.equal(providerRequests, submitted)
+  assert.equal(continued.routeId, selectedWindow.id)
+  const resumed = continued.run.routes[1]
+  assert.equal(resumed.cwd, mergeTarget)
+  assert.equal(resumed.branch, 'merge-destination')
+  assert.equal(continued.sessionId, resumed.sessionId)
+  assert.notEqual(resumed.sessionId, selectedWindow.sessionId)
+  const transcript = await api('api/session/get', {sessionId: resumed.sessionId})
+  assert.match(JSON.stringify(transcript.events), /请写入文件/)
+  assert.equal(git('-C', mergeTarget, 'rev-parse', 'HEAD').toString().trim(), merge.target.head)
+  await core('followup', {runId: mergeRunId, routeIds: [resumed.id], clientRequestId: 'after-merge', text: '用命令生成另一结果'})
+  const [runCommand] = await waitFor(() => api('api/approval/list'), rows => rows.length === 1)
+  assert.equal(runCommand.sessionId, resumed.sessionId)
+  assert.equal(runCommand.cwd, mergeTarget)
+  await api('api/approval/decide', {id: runCommand.id, approved: true})
+  await waitFor(readMergeRun, value => value.routes[1].result?.status === 'completed')
+  assert.equal(await readFile(join(mergeTarget, 'result.txt'), 'utf8'), 'spare\n')
+  assert.equal(await readFile(join(selectedWindow.cwd, 'result.txt'), 'utf8'), 'approved\n')
+  const originalBranch = git('rev-parse', 'refs/heads/' + selectedWindow.branch).toString()
+  const cleanedMerge = await core('git.integration.cleanup', {runId: mergeRunId, integrationId: merge.receipt.id})
+  assert.deepEqual(cleanedMerge, {removed: [selectedWindow.id], kept: []})
+  await assert.rejects(readFile(join(selectedWindow.cwd, 'result.txt')), {code: 'ENOENT'})
+  assert.equal(git('rev-parse', 'refs/heads/' + selectedWindow.branch).toString(), originalBranch)
+  assert.match(JSON.stringify((await api('api/session/get', {sessionId: selectedWindow.sessionId})).events), /请写入文件/)
+
+  const beforeSwitch = providerRequests
+  const changed = await core('worktree.set', {runId: mergeRunId, routeId: resumed.id,
+    workspace: {mode: 'create', branch: 'continue-work', baseRef: 'merge-destination'}})
+  const moved = changed.routes.find(route => route.id === resumed.id)
+  assert.equal(providerRequests, beforeSwitch)
+  assert.notEqual(moved.sessionId, resumed.sessionId)
+  assert.equal(changed.selection.sessionId, moved.sessionId)
+  assert.match(JSON.stringify((await api('api/session/get', {sessionId: moved.sessionId})).events), /用命令生成另一结果/)
+  await core('followup', {runId: mergeRunId, routeIds: [moved.id], clientRequestId: 'after-worktree-switch', text: '请写入文件'})
+  const [writeInMovedTree] = await waitFor(() => api('api/approval/list'), rows => rows.length === 1)
+  assert.equal(writeInMovedTree.sessionId, moved.sessionId)
+  assert.equal(writeInMovedTree.cwd, moved.repoRoot)
+  await api('api/approval/decide', {id: writeInMovedTree.id, approved: true})
+  await waitFor(readMergeRun, run => run.routes.find(route => route.id === moved.id)?.result?.status === 'completed')
+  assert.equal(await readFile(join(moved.cwd, 'result.txt'), 'utf8'), 'approved\n')
+  assert.equal(await readFile(join(mergeTarget, 'result.txt'), 'utf8'), 'spare\n')
+
+  const endTarget = join(home, 'end-target')
+  git('worktree', 'add', '-qb', 'end-test', endTarget)
+  const endRun = await core('standalone.open', {cwd: endTarget, clientRequestId: 'pi-end-cleanup',
+    nativeWorkbench: true, requireGitChoice: true, layout: 'dual'})
+  const readyEnd = await waitFor(() => core('get', {runId: endRun.id}), run => run.phase === 'ready')
+  const window = readyEnd.routes[1]
+  const {items} = await core('dismiss.preview', {runId: endRun.id})
+  const removable = items.find(item => item.routeId === window.id)
+  assert.equal(removable.canRemove, true, removable.reason)
+  await core('dismiss', {runId: endRun.id})
+  const ended = await core('dismiss.cleanup', {runId: endRun.id,
+    items: [{routeId: window.id, fingerprint: removable.fingerprint}]})
+  assert.equal(ended.results[0].directoryRemoved, true, JSON.stringify(ended))
+  await assert.rejects(readFile(join(window.cwd, 'README.md')), {code: 'ENOENT'})
+  assert.ok((await core('worktree.released')).some(session => session.sessionIds.includes(window.sessionId)))
+  await core('worktree.resume', {runId: endRun.id, routeId: window.id})
+  assert.equal(await readFile(join(window.cwd, 'README.md'), 'utf8'), 'original\n')
+
+  await api('api/session/send', {sessionId: selectedWindow.sessionId, text: '接着处理原工作树'})
+  const [continuedWrite] = await waitFor(() => api('api/approval/list'), rows => rows.length === 1)
+  assert.equal(continuedWrite.sessionId, selectedWindow.sessionId)
+  assert.equal(continuedWrite.cwd, selectedWindow.repoRoot)
+  assert.equal(await readFile(join(selectedWindow.cwd, 'result.txt'), 'utf8'), 'approved\n')
+  await api('api/approval/decide', {id: continuedWrite.id, approved: false})
+  await waitFor(() => api('api/session/get', {sessionId: selectedWindow.sessionId}), result => result.status === 'idle')
 })

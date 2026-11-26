@@ -6,8 +6,11 @@ import { readFile, realpath, stat } from 'node:fs/promises'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { createHost } from './host.js'
 import { attachmentWireContentType, createBrowserStorage, MAX_ATTACHMENT_WIRE_BYTES } from './browser-storage.js'
+import { filterSessionSkills, listSessionFileReferences } from './session-catalogs.js'
+import { readSessionChanges } from './session-changes.js'
 export { createPiLiveBridge } from './pi-live.js'
 export { piTeamToolDefinitions } from './pi-team.js'
+export { piThemeRoles } from './theme.js'
 
 const web = join(dirname(fileURLToPath(import.meta.url)), 'web')
 const assets = new Map([
@@ -170,9 +173,34 @@ export async function startWorkbench({
             model: agent?.model.current() ?? observation.projections.values.modelSelection?.next,
             status: agent?.status ?? 'idle', queue: [...(agent?.inbox?.nextTurn ?? []), ...(agent?.inbox?.nextStep ?? [])],
             connection: runtime.connectionState(id), teamMember: observation.header.origin === 'subagent',
-            archived: runtime.listSessions().find((row) => row.id === id)?.archived }
+            archived: runtime.sessionArchived(id) }
           break
         }
+        case 'api/session/changes':
+          value = await readSessionChanges(runtime.sessionDirectory(id))
+          break
+        case 'api/session/files': {
+          if (typeof payload.query !== 'string') throw new Error('需要文件搜索词')
+          const controller = new AbortController()
+          const abort = () => controller.abort()
+          response.once('close', abort)
+          try {
+            value = await listSessionFileReferences(runtime.sessionDirectory(id), payload.query,
+              AbortSignal.any([controller.signal, AbortSignal.timeout(4000)]))
+          } finally {
+            response.off('close', abort)
+          }
+          break
+        }
+        case 'api/session/skills':
+          if (typeof payload.query !== 'string' || payload.query.length > 64) throw new Error('技能搜索词无效')
+          value = { skills: filterSessionSkills(await runtime.sessionSkillReferences(id), payload.query) }
+          break
+        case 'api/session/archive':
+          if (typeof payload.archived !== 'boolean') throw new Error('需要归档状态')
+          await workbench.setSessionArchived(id, payload.archived)
+          value = { archived: payload.archived }
+          break
         case 'api/session/model': {
           requireEditableSession()
           await runtime.requireSessionModel(payload.selection, id)
@@ -184,9 +212,10 @@ export async function startWorkbench({
         }
         case 'api/session/send':
           requireEditableSession()
-          value = await runtime.prompt({ sessionId: id, requestId: randomUUID(), mode: payload.mode === 'steer' ? 'steer' : 'queue',
+          value = await workbench.withSessionWorktree(id, () => runtime.prompt({
+            sessionId: id, requestId: randomUUID(), mode: payload.mode === 'steer' ? 'steer' : 'queue',
             content: [...(Array.isArray(payload.receipts) ? payload.receipts : []).map((receiptId) => ({ type: 'file', receiptId })),
-              ...(typeof payload.text === 'string' && payload.text ? [{ type: 'text', text: payload.text }] : [])] })
+              ...(typeof payload.text === 'string' && payload.text ? [{ type: 'text', text: payload.text }] : [])] }))
           break
         case 'api/session/stop':
           workbench.approvals.cancelSession(id)
@@ -200,6 +229,7 @@ export async function startWorkbench({
       }
       json(response, 200, { ok: true, value })
     }).catch((error) => {
+      if (response.destroyed) return
       if (response.headersSent) response.destroy()
       else json(response, error.status ?? 400, { ok: false, error: { code: 'workbench-error', message: String(error.message ?? error) } })
     })

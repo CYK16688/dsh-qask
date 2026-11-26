@@ -13,10 +13,11 @@ import {
   parseComparisonSnapshot, validateComparisonStorageId,
 } from './comparison-snapshot.js'
 
-export interface ManagedRouteTarget { snapshotId: string; routeKey: string; sourceRoot?: string }
+export interface ManagedRouteTarget { snapshotId: string; routeKey: string; sourceRoot?: string; protectSavedChanges?: true }
 export interface ManagedRoutePreview {
   snapshotId: string; routeKey: string; wrapperPath: string; worktreePath: string; cwd: string
   bytes: number; files: number; dirty: boolean; fingerprint: string
+  purgeBlockedReason?: string
 }
 export interface QuarantinedRouteTarget extends ManagedRouteTarget { quarantinePath: string }
 export interface QuarantinedRoute extends ManagedRoutePreview {
@@ -193,6 +194,24 @@ async function routeInspectionPaths(target: ManagedRouteTarget | QuarantinedRout
   return { ...location, wrapperPath, worktreePath, cwd }
 }
 
+/** Older databases kept only a path. Match it against Qask's private route layouts. */
+export async function findManagedRouteProvenance(snapshotId: string, routeId: string, path: string, sourceRoot: string) {
+  validateComparisonStorageId(snapshotId)
+  validateComparisonStorageId(routeId)
+  const store = await realpath(comparisonStorageRoot())
+  const names = await readdir(join(store, 'routes', snapshotId))
+  const keys = new Set(names.map(name => name.replace(/\.json$/, '')).filter(key =>
+    key.startsWith(routeId + '-') && /^[1-9]\d*$/.test(key.slice(routeId.length + 1))))
+  for (const routeKey of keys) {
+    const target: ManagedRouteTarget = {snapshotId, routeKey, sourceRoot}
+    const layout = await routeInspectionPaths(target)
+    if (layout.worktreePath !== path && layout.originalPath !== path) continue
+    const inspected = await findQuarantinedRoute(target) ?? await inspectManagedRoute(target)
+    return {snapshotId, routeKey, sourceRoot, path: layout.worktreePath,
+      cwd: layout.cwd, quarantinePath: 'quarantinePath' in inspected ? inspected.quarantinePath as string : undefined}
+  }
+}
+
 type RouteInspectionPaths = Awaited<ReturnType<typeof routeInspectionPaths>>
 
 function routeFingerprint(paths: RouteInspectionPaths, target: ManagedRouteTarget) {
@@ -308,7 +327,15 @@ async function inspect(target: ManagedRouteTarget | QuarantinedRouteTarget, path
   const index = comparisonGitRecords(Buffer.from(staged))
   dirty ||= present.size !== baseline.size || head !== snapshot.commit ||
     index.length !== expectedIndex.size || index.some((entry) => !expectedIndex.has(entry))
-  const preview = { snapshotId, routeKey, wrapperPath, worktreePath, cwd, bytes, files, dirty, fingerprint: hash.digest('hex') }
+  let purgeBlockedReason: string | undefined
+  if (target.protectSavedChanges) {
+    const unfinishedGit = ['MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'rebase-apply', 'rebase-merge',
+      'sequencer', 'BISECT_START', 'index.lock'].some(name => byPath.has(join(gitDir, name)))
+    const otherCommits = !dirty && !unfinishedGit && await comparisonStorageGit(worktreePath,
+      [...gitIdentity, 'rev-list', '--max-count=1', '--all', '--reflog', '--not', snapshot.commit])
+    if (dirty || unfinishedGit || otherCommits) purgeBlockedReason = '工作树含有未保留的文件、Git 操作或提交，请恢复后处理。'
+  }
+  const preview = { snapshotId, routeKey, wrapperPath, worktreePath, cwd, bytes, files, dirty, fingerprint: hash.digest('hex'), purgeBlockedReason }
   const inspected = { preview, originalPath, store, configuredRoot, quarantineRoot, quarantineParent, parents, entries,
     manifest: manifest.entry, routeLayout: routeLayout?.entry }
   verifyInventory(inspected)
@@ -631,6 +658,7 @@ function persistPurgeJournal(target: QuarantinedRouteTarget, layout: RouteInspec
 export async function purgeManagedRoute(target: QuarantinedRouteTarget & WriteGuard): Promise<QuarantinedRoute> {
   const layout = await routeInspectionPaths(target)
   const inventory = await inspectPendingPurge(target, layout) ?? await inspect(target, layout)
+  if (inventory.preview.purgeBlockedReason) throw new Error(inventory.preview.purgeBlockedReason)
   await authorize(inventory, target)
   verifyInventory(inventory)
   const directoryPermissions = constants.W_OK | constants.X_OK

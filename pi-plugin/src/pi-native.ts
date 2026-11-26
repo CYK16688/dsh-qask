@@ -4,6 +4,7 @@ import { isDeepStrictEqual } from 'node:util'
 import type { CandidateIdentity, CandidateInput, CandidateArchiveInput, ComparisonNative, ComparisonNativeObservation, Delivery } from '../../workbench-core/src/host.js'
 import { ADOPTION_CONTEXT_RECORD, adoptionContextText } from '../../workbench-core/src/host.js'
 import type { ComparisonChild, ComparisonModel } from '../../workbench-core/src/comparison-types.js'
+import type { NativeSessionDeletionPort } from '../../workbench-core/src/session-deletion-port.js'
 import { validateBoundary } from '../../workbench-core/src/native-events.js'
 import type { PiRuntime, PiRuntimeAgent, WorkbenchEvent } from './pi-runtime.js'
 import type { createPiTeam } from './pi-team.js'
@@ -30,6 +31,15 @@ function identityOf(agent: PiRuntimeAgent): CandidateIdentity | undefined {
   const repoRoot = owner.repoRoot ?? owner.cwd
   if (repoRoot !== session.header.cwd || !contains(repoRoot, owner.cwd) ||
       (owner.version === 2 && (typeof owner.sourceCwd !== 'string' || !isAbsolute(owner.sourceCwd)))) return
+  if (owner.mergeContinuation !== undefined && (owner.mergeContinuation !== true || owner.version !== 2 ||
+      owner.nativeWorkbench !== true || owner.standalone !== true || owner.mode !== 'plan' ||
+      !Number.isSafeInteger(owner.atSeq) || owner.atSeq < 0 || owner.cwd !== repoRoot ||
+      owner.implementationContinuation !== undefined || owner.workspaceContinuation !== undefined || owner.restoredPlan !== undefined ||
+      owner.taskMode !== undefined || owner.chatOnly !== undefined)) return
+  if (owner.workspaceContinuation !== undefined && (owner.workspaceContinuation !== true || owner.version !== 2 ||
+      owner.nativeWorkbench !== true || owner.mode !== 'plan' || !Number.isSafeInteger(owner.atSeq) || owner.atSeq < 0 ||
+      owner.implementationContinuation !== undefined || owner.restoredPlan !== undefined ||
+      owner.taskMode !== (owner.chatOnly ? 'plan' : undefined))) return
   return { ...owner, repoRoot } as CandidateIdentity
 }
 
@@ -61,16 +71,18 @@ function settlements(events: WorkbenchEvent[], inherited: number): NonNullable<C
 }
 
 /** Pi sessions/queues/policies are projected to the shared workbench contract. */
-export function createPiNative(runtime: PiRuntime, team: ReturnType<typeof createPiTeam>, workspaceSandbox: boolean): ComparisonNative {
+export function createPiNative(runtime: PiRuntime, team: ReturnType<typeof createPiTeam>, workspaceSandbox: boolean,
+  deletion: NativeSessionDeletionPort,
+  nativePrompts: ReadonlyMap<symbol, {sessionId: string; cwd: string}>): ComparisonNative {
   const continuations = new Map<string, { selectedAt: number; implementationEnabled: boolean }>()
   const deliveries = new Map<string, Promise<unknown>>()
-  const creations = new Map<string, Promise<{ sessionId: string }>>()
+  const creations = new Map<string, {cwd: string; pending: Promise<{sessionId: string}>}>()
   let activated = false
   const get = (id: string) => {
     if (!runtime.get(id)) runtime.observe(id)
     return runtime.get(id)!
   }
-  const archived = (id: string) => runtime.listSessions().some(row => row.id === id && row.archived)
+  const archived = (id: string) => runtime.sessionArchived(id) === true
   function candidate(id: string, allowArchived = false) {
     const agent = get(id)
     const identity = identityOf(agent)
@@ -155,17 +167,64 @@ export function createPiNative(runtime: PiRuntime, team: ReturnType<typeof creat
     const cwd = await realpath(input.cwd)
     const repoRoot = await realpath(input.repoRoot ?? cwd)
     if (!contains(repoRoot, cwd) || !(await stat(cwd)).isDirectory()) throw new Error('窗口目录不可用')
-    const source = input.standalone && !input.implementationContinuation ? undefined : runtime.observe(sourceSessionId)
+    const mergeContinuation = input.mergeContinuation === true
+    const workspaceContinuation = input.workspaceContinuation === true
+    const directoryContinuation = mergeContinuation || workspaceContinuation
+    if (input.mergeContinuation !== undefined && (!mergeContinuation || input.nativeWorkbench !== true || input.standalone !== true ||
+        mode !== 'plan' || atSeq < 0 || cwd !== repoRoot || input.implementationContinuation !== undefined ||
+        input.workspaceContinuation !== undefined || input.restoredPlan !== undefined || input.taskMode !== undefined || input.chatOnly !== undefined)) {
+      throw new Error('合入接续需要独立工作台窗口的历史起点和目标目录。')
+    }
+    if (input.workspaceContinuation !== undefined && (!workspaceContinuation || !input.nativeWorkbench || mode !== 'plan' ||
+        atSeq < 0 || input.implementationContinuation || input.restoredPlan || input.taskMode !== (input.chatOnly ? 'plan' : undefined))) {
+      throw new Error('工作树切换需要已验证的工作台会话历史。')
+    }
+    const emptyStandalone = input.standalone && !input.implementationContinuation && !directoryContinuation
+    const source = emptyStandalone ? undefined : runtime.observe(sourceSessionId)
     if (input.implementationContinuation) {
       const owner = identityOf(get(sourceSessionId))
       if (!owner?.nativeWorkbench || owner.runId !== runId || !input.nativeWorkbench || mode !== 'trial' ||
           input.taskMode !== 'trial' || input.chatOnly || atSeq < 0) throw new Error('无法确认实施会话的原窗口归属。')
     }
-    if (input.standalone && !input.implementationContinuation ? atSeq !== -1 : !(input.nativeWorkbench && atSeq === -1)) {
+    if (emptyStandalone ? atSeq !== -1 : !(input.nativeWorkbench && atSeq === -1)) {
       if (!source) throw new Error('独立窗口不应继承来源事件')
       validateBoundary(source.events, atSeq)
     }
     const prefix = source?.events.slice(0, atSeq + 1) ?? []
+    const sourceAgent = directoryContinuation ? get(sourceSessionId) : undefined
+    const sourceOwner = sourceAgent && identityOf(sourceAgent)
+    if (directoryContinuation && (source?.header.id !== sourceSessionId || !sourceOwner?.nativeWorkbench ||
+        Boolean(sourceOwner.standalone) !== Boolean(input.standalone) || (sourceOwner.chatOnly && !input.chatOnly) ||
+        sourceOwner.runId !== runId || atSeq < source.inheritedEventCount + 1)) {
+      throw new Error('无法确认工作目录接续的原窗口归属。')
+    }
+    const verifyContinuation = (agent: PiRuntimeAgent) => {
+      if (!sourceAgent) return
+      const { session } = agent
+      const marker = session.eventAt(prefix.length)
+      const owner = identityOf(agent)
+      if (session.header.id !== sessionId || session.header.cwd !== repoRoot ||
+          runtime.observe(sessionId).projections.values.workingDirectory !== cwd ||
+          session.inheritedEventCount !== prefix.length || marker?.type !== 'session/end-seed' || marker.data.inherited !== true ||
+          !(workspaceContinuation ? owner?.workspaceContinuation : owner?.mergeContinuation) ||
+          !isDeepStrictEqual(prefix, session.snapshotEvents(0, prefix.length))) {
+        throw new Error('Pi 未确认接续会话的目标目录和继承历史。')
+      }
+      const actual = runtime.policy(session)
+      if (input.chatOnly) {
+        if (actual.workspaceRoot !== repoRoot || actual.mode !== 'read-only' || runtime.approval(session) !== 'never') {
+          throw new Error('Pi 未确认共享目录的只读权限。')
+        }
+        return
+      }
+      const sourcePermission = runtime.policy(sourceAgent.session)
+      if ((sourcePermission.mode === 'workspace-write' && !workspaceSandbox) ||
+          sourcePermission.workspaceRoot !== sourceAgent.session.header.cwd || actual.workspaceRoot !== repoRoot ||
+          actual.mode !== sourcePermission.mode || runtime.approval(session) !== runtime.approval(sourceAgent.session) ||
+          !isDeepStrictEqual(actual.additionalWritableRoots, sourcePermission.additionalWritableRoots)) {
+        throw new Error('Pi 无法保留来源窗口的原生权限。')
+      }
+    }
     const { title: _title, ...configuration } = input
     const identity: CandidateIdentity = { ...configuration, cwd, repoRoot, version: 2,
       instruction: input.instruction ?? '', testCommand: input.testCommand ?? '',
@@ -180,9 +239,12 @@ export function createPiNative(runtime: PiRuntime, team: ReturnType<typeof creat
     }
     if (existing) {
       const owner = identityOf(existing)
-      const same = owner && ['sessionId', 'sourceSessionId', 'atSeq', 'runId', 'cwd', 'repoRoot', 'mode', 'standalone', 'layoutManaged', 'nativeWorkbench', 'restoredPlan', 'taskMode', 'chatOnly', 'implementationContinuation']
+      const same = owner && ['sessionId', 'sourceSessionId', 'atSeq', 'runId', 'cwd', 'repoRoot', 'mode', 'standalone', 'layoutManaged', 'nativeWorkbench', 'restoredPlan', 'taskMode', 'chatOnly', 'implementationContinuation', 'mergeContinuation', 'workspaceContinuation']
         .every(key => owner[key] === identity[key]) && isDeepStrictEqual(owner.model, model)
-      if (!same || !isDeepStrictEqual(prefix, existing.session.snapshotEvents(0, atSeq + 1))) throw new Error('窗口 ID 已存在且不属于这次请求')
+      if (!same || (directoryContinuation && (owner.sourceCwd !== identity.sourceCwd || owner.sourceHeaderCwd !== identity.sourceHeaderCwd ||
+          owner.instruction !== identity.instruction || owner.testCommand !== identity.testCommand)) ||
+          !isDeepStrictEqual(prefix, existing.session.snapshotEvents(0, atSeq + 1))) throw new Error('窗口 ID 已存在且不属于这次请求')
+      if (directoryContinuation) verifyContinuation(existing)
       return { sessionId }
     }
     const seed = structuredClone(prefix)
@@ -200,7 +262,10 @@ export function createPiNative(runtime: PiRuntime, team: ReturnType<typeof creat
     }
     const created = await runtime.create({ sessionId, seed, inheritedEventCount: prefix.length,
       meta: { cwd: repoRoot, isSeeded: true }, agentOptions: model ? copyModel(model) : {},
-      setup: async (_ctx, agent) => { if (input.title.trim()) runtime.rename(agent.session, input.title) } })
+      setup: async (_ctx, agent) => {
+        if (directoryContinuation) verifyContinuation(agent)
+        if (input.title.trim()) runtime.rename(agent.session, input.title)
+      } })
     runtime.flush(created.agent.session)
     return { sessionId }
   }
@@ -221,7 +286,8 @@ export function createPiNative(runtime: PiRuntime, team: ReturnType<typeof creat
     return { sessionIds: members, repoRoot: identity.repoRoot }
   }
   const readSessionReferences = async (cwd: string) => runtime.listSessions().filter(row =>
-    contains(cwd, row.cwd) || contains(cwd, row.workingDirectory)).map(row => ({ sessionId: row.id, archived: row.archived }))
+    contains(cwd, row.cwd) || contains(cwd, row.workingDirectory)).map(row => ({ sessionId: row.id, archived: row.archived,
+      ...(row.workingDirectory && !contains(cwd, row.workingDirectory) ? {historical: true as const} : {}) }))
   const selectModel = async (id: string, selection: unknown, kind: 'taskModelManaged' | 'layoutManaged') => {
     const { agent, identity } = candidate(id)
     if (!identity[kind] || !isModel(selection)) throw new Error('此窗口不支持该模型选择')
@@ -257,7 +323,7 @@ export function createPiNative(runtime: PiRuntime, team: ReturnType<typeof creat
         if (name === 'start_comparison') {
           const latest = agent.session.snapshotEvents().findLast(event => event.type === 'user/message' && event.data.source?.kind === 'user')
           if (agent === owner.agent && continuation && latest && latest.time > continuation.selectedAt) return
-          return '请先采用此窗口，新的用户请求才能再次请外援'
+          return '请先采纳此窗口，新的用户请求才能再次请外援'
         }
         if (name === 'get_comparison' || name === 'read') return
         const permission = runtime.policy(agent.session)
@@ -265,7 +331,7 @@ export function createPiNative(runtime: PiRuntime, team: ReturnType<typeof creat
         if (permission.workspaceRoot !== owner.identity.repoRoot || runtime.approval(agent.session) !== 'ask') return '无法验证窗口写入范围'
         if (['write', 'edit', 'bash'].includes(name)) return
         if (continuation?.implementationEnabled || (continuation && owner.identity.mode === 'trial')) return
-        return '请先采用此窗口再使用团队工具'
+        return '请先采纳此窗口再使用团队工具'
       })
       scope.systemPrompt.context({ name: 'qask:comparison-restrictions', text: ({ agent }) => {
         const owner = ownerOf(agent)
@@ -285,14 +351,53 @@ export function createPiNative(runtime: PiRuntime, team: ReturnType<typeof creat
       if (allowed) continuations.set(id, { selectedAt, implementationEnabled }); else continuations.delete(id)
     },
     observe, readSessionReferences, validateBoundary,
+    async readActiveWorktreeReferences(cwd) {
+      const active = new Set(runtime.activeWorktreeSessions(cwd))
+      for (const {sessionId, cwd: sendingFrom} of nativePrompts.values()) {
+        if (contains(cwd, sendingFrom)) active.add(sessionId)
+      }
+      for (const [sessionId, creation] of creations) {
+        if (contains(cwd, creation.cwd)) active.add(sessionId)
+      }
+      for (const {sessionId, historical} of await readSessionReferences(cwd)) {
+        if (!historical && deliveries.has(sessionId)) active.add(sessionId)
+      }
+      return [...active]
+    },
     readEvents: async id => get(id).session.snapshotEvents(),
     readOwnEvents: async id => { const session = get(id).session; return session.snapshotEvents(session.inheritedEventCount) },
     readDurableEvents: async id => { const session = get(id).session; runtime.flush(session); return session.snapshotEvents() },
     async isCandidate(id) { try { return Boolean(identityOf(get(id))) } catch (error) { if (error?.code !== 'SESSION_QUERY_SESSION_NOT_FOUND') throw error; return false } },
+    async setWorkbenchMemberArchived({ sessionId, runId, archived: value }) {
+      if (!await this.isCandidate(sessionId)) return false
+      const { agent, identity } = candidate(sessionId, true)
+      if (identity.runId !== runId || archived(sessionId) === value) return false
+      idle(agent)
+      runtime.archive(sessionId, value)
+      return true
+    },
+    async previewAdoptionSessions(input) {
+      const { sessionIds } = await archiveTree(input, true)
+      const records = await Promise.all(sessionIds.map(async sessionId => {
+        const parentSessionId = sessionId === input.sessionId ? undefined : get(sessionId).session.header.parentSession
+        if (sessionId !== input.sessionId && (!parentSessionId || !sessionIds.includes(parentSessionId))) {
+          throw new Error('无法确认待删除子会话的归属')
+        }
+        const { title, revision, blockedReason } = await deletion.preview(sessionId, { parentSessionId })
+        if (blockedReason) throw new Error(blockedReason)
+        return { sessionId, title, revision }
+      }))
+      return records.reverse()
+    },
+    async removeAdoptionSession({ sessionId, revision }) {
+      const parentSessionId = runtime.listSessions().find(row => row.id === sessionId)?.parentSession
+      await deletion.remove(sessionId, { expectedRevision: revision, parentSessionId })
+    },
     createCandidate(input) {
-      const pending = (creations.get(input.sessionId)?.catch(() => undefined) ?? Promise.resolve()).then(() => createCandidate(input))
-      creations.set(input.sessionId, pending)
-      const release = () => { if (creations.get(input.sessionId) === pending) creations.delete(input.sessionId) }
+      const pending = (creations.get(input.sessionId)?.pending.catch(() => undefined) ?? Promise.resolve()).then(() => createCandidate(input))
+      const creation = {cwd: input.cwd, pending}
+      creations.set(input.sessionId, creation)
+      const release = () => { if (creations.get(input.sessionId) === creation) creations.delete(input.sessionId) }
       void pending.then(release, release)
       return pending
     },
@@ -388,32 +493,21 @@ export function createPiNative(runtime: PiRuntime, team: ReturnType<typeof creat
       // Pi cannot remove one already-admitted native steering message.
       return pending?.occurrenceId ? runtime.cancel(id, pending.occurrenceId) : false
     },
-    async setTaskMode(id, cwd, mode, verifiedRepoRoot) {
-      if (!['plan', 'trial'].includes(mode)) throw new Error('运行方式无效')
+    async assertRouteWritable(id, cwd, verifiedRepoRoot) {
       const { agent, identity } = candidate(id)
-      if (!identity.nativeWorkbench || (identity.chatOnly && mode === 'trial')) throw new Error('请为此只读窗口创建独立工作树后继续')
+      if (!identity.nativeWorkbench || identity.chatOnly) throw new Error('请为此只读窗口创建独立工作树后继续')
       idle(agent)
       const root = await realpath(cwd)
-      const repoRoot = verifiedRepoRoot ? await realpath(verifiedRepoRoot) : identity.repoRoot
+      const repoRoot = await realpath(verifiedRepoRoot)
       if ((await observe(id)).cwd !== root) throw new Error('工作目录已变化')
-      if (mode === 'trial') {
-        if (agent.session.header.cwd !== repoRoot) throw new Error('请切回此窗口原来的独立工作树再试做')
-        await writable(identity, root, repoRoot)
-      }
-      runtime.setWorkspacePermission(agent.session, mode === 'trial' ? 'workspace-write' : 'read-only')
-    },
-    async enableImplementation(id, cwd) {
-      const { agent, identity } = candidate(id)
-      idle(agent)
-      if (identity.nativeWorkbench) throw new Error('请通过窗口运行方式启用实施')
-      if (identity.cwd !== await realpath(cwd)) throw new Error('工作目录已变化')
-      if (!identity.restoredPlan && identity.mode === 'plan' && !agent.session.snapshotEvents(agent.session.inheritedEventCount).some(event => event.type === 'turn/end' && event.data.reason?.kind === 'completed')) throw new Error('请先完成方案轮次')
-      await writable(identity)
+      if (agent.session.header.cwd !== repoRoot) throw new Error('请切回此窗口原来的独立工作树再试做')
+      await writable(identity, root, repoRoot)
       runtime.setWorkspacePermission(agent.session, 'workspace-write')
     },
     async readCandidateArchiveTree(input, options) { const tree = await archiveTree(input, options?.allowMissing); return { sessionIds: tree.sessionIds } },
     async archiveCandidate(input) {
       const { sessionIds, repoRoot } = await archiveTree(input)
+      if (input.expectedSessionIds && !isDeepStrictEqual(sessionIds, input.expectedSessionIds)) throw new Error('候选会话或子任务已变化，请重新预览。')
       if ((await readSessionReferences(repoRoot)).some(ref => !sessionIds.includes(ref.sessionId))) throw new Error('其他会话仍引用此工作树')
       const changed: string[] = []
       try { for (const id of sessionIds.reverse()) if (!archived(id)) { runtime.archive(id, true); changed.push(id) } }

@@ -1,13 +1,17 @@
 import assert from 'node:assert/strict'
 import {createHash} from 'node:crypto'
-import { execFileSync } from 'node:child_process'
-import { mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, writeFile } from 'node:fs/promises'
+import { execFileSync, spawn } from 'node:child_process'
+import { once } from 'node:events'
+import { lstat, mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, utimes, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { basename, join } from 'node:path'
 import { test } from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
 import { ComparisonService } from '../lib/comparison.js'
+import { mergeTestExecution } from '../lib/merge-test-execution.js'
 import { ComparisonStore } from '../lib/comparison-store.js'
+import { comparisonAdoptionEligibility } from '../lib/comparison-types.js'
+import { captureComparisonSnapshot, comparisonStorageRoot, materializeComparisonSnapshot, readComparisonSnapshot } from '../lib/comparison-snapshot.js'
 
 const modelA = { provider: 'local-provider', model: 'model-a' }
 const modelB = { provider: 'local-provider', model: 'model-b' }
@@ -64,8 +68,7 @@ function fakeNative(cwd) {
   const deliveries = []
   const contextRecords = []
   const adoptionSessionRemovals = []
-  const implementations = []
-  const taskModeChanges = []
+  const writableChecks = []
   const failCreate = new Set()
   const beforeCreate = new Map()
   const admission = new Map()
@@ -75,20 +78,23 @@ function fakeNative(cwd) {
     if (!value) throw new Error('Unknown fixture session: ' + id)
     return value
   }
+  const activeTurn = (value) => {
+    const lastStart = value.events.findLast((event) => event.type === 'turn/start')
+    const lastEnd = value.events.findLast((event) => event.type === 'turn/end')
+    return lastStart && (!lastEnd || lastStart.seq > lastEnd.seq) ? lastStart.seq : null
+  }
 
   const native = {
     capabilities: () => capabilities,
     canCreateWorkbench: () => true,
     async observe(id) {
       const value = session(id)
-      const lastStart = value.events.findLast((event) => event.type === 'turn/start')
-      const lastEnd = value.events.findLast((event) => event.type === 'turn/end')
       return {
         sessionId: id, cwd: value.cwd, model: value.model ?? modelA,
-        origin:value.origin,status:value.status, children:structuredClone(value.children??[]),childrenKnown:value.childrenKnown??true,
+        permissionMode: value.permissionMode, origin:value.origin,status:value.status, children:structuredClone(value.children??[]),childrenKnown:value.childrenKnown??true,
         childSettlements:structuredClone(value.childSettlements??[]),
         events: structuredClone(value.events), queued: value.queue.length > 0,
-        activeTurnStartSeq: lastStart && (!lastEnd || lastStart.seq > lastEnd.seq) ? lastStart.seq : null,
+        activeTurnStartSeq: activeTurn(value),
         latestCompletedSeq: value.events.findLast((event) => event.type === 'turn/end' && event.data.reason.kind === 'completed')?.seq ?? null,
       }
     },
@@ -96,6 +102,7 @@ function fakeNative(cwd) {
     async readOwnEvents(id) { const value=session(id);return structuredClone(value.events.slice(value.inheritedEventCount??0)) },
     async readDurableEvents(id) { return structuredClone(session(id).events) },
     async getAgent(id) { return session(id) },
+    async sessionExists(id) { return sessions.has(id) },
     async readSelectedModel(id, nativeSource) { return session(id).model ?? (nativeSource ? modelA : undefined) },
     async readManagedModelSelection(id) { return {managed: true, model: session(id).model} },
     async selectTaskModel(id, selection) {
@@ -118,7 +125,8 @@ function fakeNative(cwd) {
       await beforeCreate.get(input.title)?.(input)
       if (failCreate.delete(input.title)) throw new Error('Fixture directory refused')
       if (!sessions.has(input.sessionId)) {
-        const events = input.standalone && !input.implementationContinuation ? [] : session(input.sourceSessionId).events.slice(0, input.atSeq + 1)
+        const events = input.standalone && !input.implementationContinuation && !input.mergeContinuation && !input.workspaceContinuation
+          ? [] : session(input.sourceSessionId).events.slice(0, input.atSeq + 1)
         const lastTurn = events.findLast((event) => event.type === 'turn/end')
         sessions.set(input.sessionId, { cwd: input.cwd, model: input.model, title: input.title, turn: lastTurn?.data.turn ?? 0,
           events: structuredClone(events), queue: [] })
@@ -158,10 +166,33 @@ function fakeNative(cwd) {
       append(value, 'agent/inbox/spliced', { target: 'next-turn', start: index, removedCount: 1, inserted: [], outcome: 'canceled' })
       return true
     },
-    async enableImplementation(id, path) { implementations.push({ id, path }) },
-    async setTaskMode(id, path, mode) { taskModeChanges.push({id, path, mode}) },
+    async assertRouteWritable(id, path, root) { writableChecks.push({id, path, root}) },
     async readSessionReferences(path) {
       return [...sessions].filter(([,s])=>s.cwd===path || s.cwd.startsWith(path+'/')).map(([sessionId,s])=>({sessionId,archived:Boolean(s.archived)}))
+    },
+    async readActiveWorktreeReferences(path) {
+      return [...sessions].filter(([, value]) => (value.cwd === path || value.cwd.startsWith(path + '/')) &&
+        (activeTurn(value) !== null || value.queue.length > 0)).map(([sessionId]) => sessionId)
+    },
+    async canDeleteWorktreeBranch(path) {
+      return ![...sessions.values()].some(value => value.cwd === path || value.cwd.startsWith(path + '/'))
+    },
+    async worktreeDirectoriesWithoutSessionReferences(paths) {
+      return paths.filter(path => ![...sessions.values()].some(value => value.cwd === path || value.cwd.startsWith(path + '/')))
+    },
+    sessionCwd(id) { return session(id).cwd },
+    idOf(agent) {
+      if (typeof agent === 'string') return agent
+      const header = agent?.session?.header?.id ?? agent?.header?.id ?? agent?.id
+      if (header) return header
+      for (const [id, value] of sessions) if (value === agent) return id
+      return undefined
+    },
+    async setWorkingDirectory(id, directory) {
+      const value = session(id)
+      value.cwd = directory
+      append(value, 'session/working-directory', { cwd: directory })
+      return directory
     },
     async readCandidateArchiveTree({sessionId}) { return {sessionIds:[sessionId,...(session(sessionId).children??[]).map(child=>child.sessionId)]} },
     async archiveCandidate(input) {
@@ -206,7 +237,7 @@ function fakeNative(cwd) {
     return end(value, reply, reason, (value.model ?? modelA).model)
   }
 
-  return { source, native, session, sessions, createAttempts, deliveries, contextRecords, adoptionSessionRemovals, failCreate, beforeCreate, admission, capabilities, implementations, taskModeChanges, complete }
+  return { source, native, session, sessions, createAttempts, deliveries, contextRecords, adoptionSessionRemovals, failCreate, beforeCreate, admission, capabilities, writableChecks, complete }
 }
 
 async function fixture(t) {
@@ -232,7 +263,16 @@ async function fixture(t) {
     async validateModel(model) { assert.ok([modelA.model, modelB.model].includes(model.model)) },
     async models() { return [modelA, modelB] },
   }
-  const service = new ComparisonService({}, options)
+  // The plugin's ComparisonService is the DSH adapter: it builds its own host from ctx services. Worktree switching goes
+  // through ctx.get('workingDirectory').set(agent, cwd); back it with the fake sessions.
+  const workingDirectory = {
+    get: (agent) => { const id = fake.native.idOf(agent); return id ? fake.native.sessionCwd(id) : undefined },
+    set: (agent, cwd) => fake.native.setWorkingDirectory(fake.native.idOf(agent), cwd),
+  }
+  const host = { get: (name) => name === 'workingDirectory' ? workingDirectory : undefined, workingDirectory }
+  const service = new ComparisonService(host, options)
+  // Cover the direct launch path by default. Confirmation has its own tests.
+  await service.saveSettings({ ...await service.settings(), agentAutoLayout: 'direct' })
   const input = { sourceSessionId: sourceId, question, mode: 'trial', slots, testCommand: 'npm test', startFrom: 'latest-completed' }
   return { root, cwd, fake, service, input, git, options }
 }
@@ -247,6 +287,22 @@ async function completePlan(service, fake, runId, route, requestId, reply) {
   const dispatch = sent.routes.find(candidate => candidate.id === route.id).dispatches.at(-1)
   fake.complete(route.sessionId, dispatch.requestId, reply)
   return (await service.get(runId)).routes.find(candidate => candidate.id === route.id).result
+}
+
+async function recordMergeTest(source, cwd, callId, {exitCode = 0, workdir = cwd, witness = true, during} = {}) {
+  begin(source, 'Verify the target', 'verify-' + callId)
+  const turn = source.turn
+  const args = {command: 'npm test', workdir}
+  append(source, 'tool/call', {turn, name: 'bash', callId, arguments: args})
+  const wrap = mergeTestExecution(async () => witness, async (_session, type, data) => append(source, type, data))
+  await wrap({name: 'bash', arguments: args, callId, agent: {session: {header: {id: sourceId}},
+    ctx: {get: () => ({get: () => cwd})}}}, async () => {
+    await during?.()
+    return {isError: false, value: {kind: 'foreground', cwd: workdir, exitCode}}
+  })
+  append(source, 'tool/result', {turn, meta: {exitCode, cwd: workdir},
+    message: {source: {kind: 'tool', callId}, toolCallId: callId, content: blocks('Test output')}}).surfaceOp = 'append'
+  end(source, 'Verification finished')
 }
 
 async function mergeFixture(t, requestId) {
@@ -267,14 +323,7 @@ async function mergeFixture(t, requestId) {
   await service.select(run.id, route.id, (await service.get(run.id)).routes[1].result.id)
   const preview = await service.previewMerge(run.id)
   assert.equal(preview.canApply, true, preview.reason)
-  const targetTest = callId => {
-    begin(fake.source, 'Verify the project', callId)
-    const turn = fake.source.turn
-    append(fake.source, 'tool/call', {turn, name: 'bash', callId, arguments: {command: 'npm test'}})
-    append(fake.source, 'tool/result', {turn, meta: {exitCode: 0, cwd},
-      message: {source: {kind: 'tool', callId}, toolCallId: callId, content: blocks('Tests passed')}}).surfaceOp = 'append'
-    end(fake.source, 'Tests passed')
-  }
+  const targetTest = callId => recordMergeTest(fake.source, cwd, callId)
   return {...fixtureState, run, route, preview, targetTest}
 }
 
@@ -326,8 +375,236 @@ test('saved workbench groups retain original members and layout while names can 
   const [saved] = await reopened.workbenches(cwd, childId)
   assert.equal(saved.title, '我的双窗口')
   assert.deepEqual(saved.members.map(member => member.sessionId), standalone.routes.map(route => route.sessionId))
-  assert.equal(saved.members[1].unavailable, true)
+  assert.equal(saved.members[1].archived, true)
+  assert.equal(saved.members[1].unavailable, undefined)
   await assert.rejects(service.renameWorkbench(standalone.id, '多行\n名称'), {code: 'bad-request'})
+})
+
+test('a host without native member archiving can still archive a running workbench and restore its group', async (t) => {
+  const {cwd, fake, service, options} = await fixture(t)
+  const opened = await service.openStandalone({nativeWorkbench: true, clientRequestId: 'archive-group', cwd, layout: 'dual'})
+  const run = await service.get(opened.id)
+  const activeSessionId = run.routes[0].sessionId
+  const running = fake.session(activeSessionId)
+  begin(running, 'Keep processing this question', 'archive-message')
+  running.events.at(-1).surfaceOp = 'append'
+  const started = await service.get(run.id)
+  assert.equal(started.routes[0].dispatches.at(-1).phase, 'running')
+  const [original] = await service.workbenches(cwd)
+  assert.equal(original.id, run.id)
+
+  const archived = await service.setWorkbenchArchived(run.id, true)
+  assert.equal(archived.id, run.id)
+  assert.ok(Number.isFinite(Date.parse(archived.archivedAt)))
+  assert.deepEqual(await service.setWorkbenchArchived(run.id, true), archived)
+  const restarted = new ComparisonService({}, {...options, store: new ComparisonStore(service.store.directory)})
+  assert.deepEqual(await restarted.workbenches(cwd), [])
+  assert.deepEqual(await restarted.workbenches(cwd, activeSessionId, true), [])
+  assert.deepEqual((await restarted.list('', 'standalone')).runs, [])
+  const [saved] = await restarted.workbenches(cwd, activeSessionId, false, 'archived')
+  assert.equal(saved.archivedAt, archived.archivedAt)
+  assert.equal(saved.title, original.title)
+  assert.equal(saved.layout, original.layout)
+  assert.deepEqual(saved.members, original.members)
+  assert.deepEqual(await restarted.workbenches(cwd, activeSessionId, false, 'all'), [saved])
+  assert.ok((await restarted.sessionRemovalImpact(activeSessionId)).workbenches.includes(saved.title))
+
+  end(running, 'I finished while the workbench was archived')
+  await restarted.tick()
+  const finished = (await restarted.store.read()).runs.find(saved => saved.id === run.id)
+  assert.deepEqual(finished.routes[0].result?.replies, ['I finished while the workbench was archived'])
+  assert.deepEqual(await restarted.setWorkbenchArchived(run.id, false), {id: run.id})
+  assert.deepEqual(await restarted.setWorkbenchArchived(run.id, false), {id: run.id})
+  assert.deepEqual(await restarted.workbenches(cwd, undefined, false, 'archived'), [])
+  const [restored] = await restarted.workbenches(cwd)
+  assert.equal(restored.id, original.id)
+  assert.equal(restored.archivedAt, undefined)
+  assert.deepEqual(restored.members, original.members)
+})
+
+function nativeGroupArchive(service, fake) {
+  const archived = new Set()
+  service.ctx.workspaceRegistry = {get archivedSessionIds() { return [...archived] }}
+  const changes = []
+  fake.native.setWorkbenchMemberArchived = async input => {
+    assert.ok(fake.sessions.has(input.sessionId), 'only existing native sessions can be archived')
+    if (archived.has(input.sessionId) === input.archived) return false
+    if (input.archived) archived.add(input.sessionId)
+    else archived.delete(input.sessionId)
+    changes.push(input)
+    return true
+  }
+  return {archived, changes}
+}
+
+test('workbench restore follows its archive receipt across individual session restores and rearchives', async (t) => {
+  const {fake, service, options} = await fixture(t)
+  const {archived, changes} = nativeGroupArchive(service, fake)
+  await service.saveSettings({...await service.settings(), taskWindowCount: 6})
+  const run = await settledStart(service, {nativeWorkbench: true, sourceSessionId: sourceId, question: '',
+    clientRequestId: 'archive-exclusive-members'})
+  const [mainline, exclusive, sharedLater, preArchived, shared, detached] = run.routes
+  assert.equal(mainline.sessionId, sourceId)
+  const oldAttempt = 'session-comparison-' + exclusive.id + '-2'
+  fake.sessions.set(oldAttempt, structuredClone(fake.session(exclusive.sessionId)))
+  await service.store.update(db => {
+    const saved = db.runs.find(item => item.id === run.id)
+    saved.conversationStarted = true
+    saved.routes.find(route => route.id === exclusive.id).priorAttempts = [{sessionId: oldAttempt, cwd: exclusive.cwd}]
+    saved.routes.find(route => route.id === detached.id).detachedAt = saved.updatedAt
+    db.runs.push({...saved, id: 'shared-window-owner', sourceSessionId: shared.sessionId, taskId: shared.sessionId,
+      mainline: undefined, routes: [], archivedAt: saved.createdAt})
+  })
+  archived.add(preArchived.sessionId)
+
+  const result = await service.setWorkbenchArchived(run.id, true)
+  assert.ok(result.archivedAt)
+  assert.deepEqual(archived, new Set([preArchived.sessionId, exclusive.sessionId, sharedLater.sessionId]))
+  assert.deepEqual(changes.map(change => change.sessionId).sort(), [exclusive.sessionId, sharedLater.sessionId].sort())
+  assert.ok(changes.every(change => change.archived && change.runId === run.id))
+  assert.deepEqual(await service.setWorkbenchArchived(run.id, true), result)
+
+  // DSH can restore and rearchive a single session without changing the workbench.
+  await service.noteIndividuallyRestoredMember(exclusive.sessionId)
+  archived.delete(exclusive.sessionId)
+  const archivedGroup = (await service.workbenches(undefined, undefined, false, 'archived')).find(group => group.id === run.id)
+  assert.equal(archivedGroup?.archivedAt, result.archivedAt)
+  assert.ok(archivedGroup.members.some(member => member.sessionId === exclusive.sessionId && !member.unavailable))
+  archived.add(exclusive.sessionId)
+
+  await service.store.update(db => {
+    const other = db.runs.find(item => item.id === 'shared-window-owner')
+    other.routes = [structuredClone(sharedLater)]
+  })
+  const restarted = new ComparisonService(service.ctx, {...options, store: new ComparisonStore(service.store.directory)})
+  await restarted.setWorkbenchArchived(run.id, false)
+  assert.deepEqual(archived, new Set([preArchived.sessionId, sharedLater.sessionId]))
+  assert.deepEqual(changes.filter(change => !change.archived).map(change => change.sessionId), [exclusive.sessionId])
+  assert.ok(!(await restarted.get(run.id)).archivedAt)
+  assert.deepEqual(await restarted.setWorkbenchArchived(run.id, false), {id: run.id})
+})
+
+test('an individual native restore keeps its separate sidebar entry after restart and group restore', async (t) => {
+  const {cwd, fake, service, options} = await fixture(t)
+  const {archived} = nativeGroupArchive(service, fake)
+  const opened = await service.openStandalone({nativeWorkbench: true, clientRequestId: 'separate-restore', cwd, layout: 'dual'})
+  const run = await service.get(opened.id)
+  const [individualId, groupedId] = run.routes.map(route => route.sessionId)
+  await service.store.update(db => { db.runs.find(item => item.id === run.id).conversationStarted = true })
+  const {archivedAt} = await service.setWorkbenchArchived(run.id, true)
+
+  await service.noteIndividuallyRestoredMember(individualId)
+  archived.delete(individualId)
+
+  const restarted = new ComparisonService(service.ctx, {...options, store: new ComparisonStore(service.store.directory)})
+  const saved = (await restarted.store.read()).runs.find(item => item.id === run.id)
+  assert.equal(saved.archivedAt, archivedAt)
+  assert.deepEqual(new Set(saved.workbenchArchivedSessionIds), new Set([individualId, groupedId]))
+  const [archivedGroup] = await restarted.workbenches(cwd, undefined, false, 'archived')
+  const [individual, grouped] = archivedGroup.members
+  assert.equal(individual.showSeparately, true)
+  assert.equal(individual.archived, undefined)
+  assert.equal(grouped.archived, true)
+  assert.equal(grouped.unavailable, undefined)
+
+  const setArchived = fake.native.setWorkbenchMemberArchived
+  fake.native.setWorkbenchMemberArchived = async input => {
+    if (!input.archived) await restarted.noteIndividuallyRestoredMember(input.sessionId)
+    return setArchived(input)
+  }
+  await restarted.setWorkbenchArchived(run.id, false)
+  assert.deepEqual(archived, new Set())
+  const [restored] = await restarted.workbenches(cwd)
+  assert.deepEqual(restored.members.filter(member => member.showSeparately).map(member => member.sessionId), [individualId])
+})
+
+test('restoring a workbench waits for the native archive registry and retains its receipts', async (t) => {
+  const {cwd, fake, service} = await fixture(t)
+  const {archived} = nativeGroupArchive(service, fake)
+  const opened = await service.openStandalone({nativeWorkbench: true, clientRequestId: 'archive-registry-offline', cwd, layout: 'dual'})
+  const run = await service.get(opened.id)
+  const originalIds = run.routes.map(route => route.sessionId)
+  const result = await service.setWorkbenchArchived(run.id, true)
+  const registry = service.ctx.workspaceRegistry
+  service.ctx.workspaceRegistry = undefined
+  await assert.rejects(service.setWorkbenchArchived(run.id, false), /无法读取原生会话归档状态/)
+  assert.equal((await service.get(run.id)).archivedAt, result.archivedAt)
+  assert.deepEqual(archived, new Set(originalIds))
+  service.ctx.workspaceRegistry = registry
+  await service.setWorkbenchArchived(run.id, false)
+  assert.equal(archived.size, 0)
+})
+
+test('restoring a legacy archived group without member receipts leaves native sessions untouched', async (t) => {
+  const {cwd, fake, service} = await fixture(t)
+  const {archived, changes} = nativeGroupArchive(service, fake)
+  const opened = await service.openStandalone({nativeWorkbench: true, clientRequestId: 'legacy-group-archive', cwd, layout: 'dual'})
+  const run = await service.get(opened.id)
+  const previouslyArchived = run.routes[0].sessionId
+  archived.add(previouslyArchived)
+  await service.store.update(db => { db.runs.find(item => item.id === run.id).archivedAt = '2026-11-01T00:00:00Z' })
+  await service.setWorkbenchArchived(run.id, false)
+  assert.deepEqual(changes, [])
+  assert.deepEqual(archived, new Set([previouslyArchived]))
+})
+
+test('a failed native member change rolls back its workbench operation and can be retried after restart', async (t) => {
+  const {cwd, fake, service, options} = await fixture(t)
+  const {archived} = nativeGroupArchive(service, fake)
+  const opened = await service.openStandalone({nativeWorkbench: true, clientRequestId: 'archive-retry', cwd, layout: 'triple'})
+  const run = await service.get(opened.id)
+  const ids = run.routes.map(route => route.sessionId)
+  archived.add(ids[2])
+  const setArchived = fake.native.setWorkbenchMemberArchived
+  let failAt = 2
+  fake.native.setWorkbenchMemberArchived = async input => {
+    if (--failAt === 0) throw new Error('native member refused change')
+    return setArchived(input)
+  }
+
+  await assert.rejects(service.setWorkbenchArchived(run.id, true))
+  assert.equal((await service.store.read()).runs.find(item => item.id === run.id).archivedAt, undefined)
+  assert.deepEqual(archived, new Set([ids[2]]))
+  const restarted = new ComparisonService(service.ctx, {...options, store: new ComparisonStore(service.store.directory)})
+  const result = await restarted.setWorkbenchArchived(run.id, true)
+  assert.deepEqual(archived, new Set(ids))
+  failAt = 2
+  await assert.rejects(restarted.setWorkbenchArchived(run.id, false))
+  assert.deepEqual(archived, new Set(ids))
+  assert.equal((await restarted.store.read()).runs.find(item => item.id === run.id).archivedAt, result.archivedAt)
+  await restarted.setWorkbenchArchived(run.id, false)
+  assert.deepEqual(archived, new Set([ids[2]]))
+})
+
+test('startup recovers an unacknowledged native archive after the original rollback failed', {timeout: 10000}, async (t) => {
+  const {cwd, fake, service, options} = await fixture(t)
+  const {archived} = nativeGroupArchive(service, fake)
+  const opened = await service.openStandalone({nativeWorkbench: true, clientRequestId: 'archive-lost-reply', cwd, layout: 'dual'})
+  const run = await service.get(opened.id)
+  const [alreadyArchived, interrupted] = run.routes.map(route => route.sessionId)
+  archived.add(alreadyArchived)
+  const setArchived = fake.native.setWorkbenchMemberArchived
+  fake.native.setWorkbenchMemberArchived = async input => {
+    if (input.archived) await setArchived(input)
+    throw new Error('native registry disconnected')
+  }
+
+  await assert.rejects(service.setWorkbenchArchived(run.id, true))
+  assert.deepEqual(archived, new Set([alreadyArchived, interrupted]))
+  assert.equal((await service.store.read()).runs.find(item => item.id === run.id).archivedAt, undefined)
+
+  const recovered = Promise.withResolvers()
+  fake.native.setWorkbenchMemberArchived = async input => {
+    const changed = await setArchived(input)
+    if (input.sessionId === interrupted && !input.archived && changed) recovered.resolve()
+    return changed
+  }
+  const restarted = new ComparisonService(service.ctx, {...options, store: new ComparisonStore(service.store.directory)})
+  const stop = restarted.activate()
+  try {
+    await recovered.promise
+    assert.deepEqual(archived, new Set([alreadyArchived]))
+  } finally { await stop() }
 })
 
 test('workbench groups project onto exact or nearest registered DSH workspace IDs', async (t) => {
@@ -359,6 +636,31 @@ test('workbench groups project onto exact or nearest registered DSH workspace ID
   assert.equal(groups.get('aliased-group'), 'inner-workspace')
   assert.equal(groups.get('sibling-group'), undefined)
   assert.equal((await service.renameWorkbench('nested-group', '新组合名')).workspaceId, 'inner-workspace')
+})
+
+test('project-scoped workbench history matches both sides of a directory alias', async (t) => {
+  const {root, cwd, service} = await fixture(t)
+  const alias = join(root, 'project-alias')
+  const missing = join(root, 'removed-project')
+  await symlink(cwd, alias, 'junction')
+  const opened = await service.openStandalone({nativeWorkbench: true, clientRequestId: 'archive-alias', cwd, layout: 'dual'})
+  const run = await service.get(opened.id)
+  await service.store.update(db => {
+    const saved = db.runs.find(item => item.id === run.id)
+    saved.conversationStarted = true
+    db.runs.push({...saved, id: 'archived-alias', sourceCwd: alias, archivedAt: saved.createdAt})
+    db.runs.push({...saved, id: 'archived-missing', sourceCwd: missing, archivedAt: saved.createdAt})
+  })
+
+  const restarted = new ComparisonService({}, {store: new ComparisonStore(service.store.directory)})
+  for (const project of [cwd, alias]) {
+    assert.deepEqual((await restarted.workbenches(project)).map(group => group.id), [run.id])
+    const archived = await restarted.workbenches(project, undefined, false, 'archived')
+    assert.deepEqual(archived.map(group => [group.id, group.sourceCwd]), [['archived-alias', alias]])
+    const all = await restarted.workbenches(project, undefined, false, 'all')
+    assert.deepEqual(new Set(all.map(group => group.id)), new Set([run.id, 'archived-alias']))
+  }
+  assert.deepEqual((await restarted.workbenches(missing, undefined, false, 'archived')).map(group => group.id), ['archived-missing'])
 })
 
 test('empty layouts and unconsumed messages do not publish groups, but the first native user message does', async (t) => {
@@ -459,7 +761,6 @@ test('opens ordinary native task windows from a blank source and compares broadc
   assert.equal(continuation.sessionId, complete.routes[2].sessionId)
   assert.equal(continuation.run.selection.routeId, complete.routes[2].id)
   assert.equal((await service.list(sourceId)).continuationSessionId, complete.routes[2].sessionId)
-  assert.deepEqual(fake.implementations, [])
 })
 
 test('native tool activation waits for its own durable turn and sends one grouped request to extra windows', async (t) => {
@@ -487,7 +788,9 @@ test('native tool activation waits for its own durable turn and sends one groupe
   assert.equal(ready.mainline.results.find(result => result.id === ready.broadcasts[0].mainlineResultId)?.endSeq, boundary.seq)
   assert.equal(fake.deliveries.length, 2)
   assert.ok(fake.deliveries.every(item => item.sessionId !== sourceId))
-  assert.ok(fake.deliveries.every(item => item.text.includes('请先给出方案')))
+  // No mode switch any more, so no "just give a plan first" hint is injected.
+  assert.ok(fake.deliveries.every(item => !item.text.includes('请先给出方案')))
+  assert.ok(fake.deliveries.every(item => item.text.includes(question)))
   await service.tick()
   assert.equal(fake.deliveries.length, 2)
 })
@@ -524,6 +827,17 @@ test('a source session reopens its pending workbench without publishing an empty
   assert.equal((await restarted.store.read()).runs.length, 1)
   assert.equal(fake.deliveries.length, 0)
 
+  await restarted.setWorkbenchArchived(pending.id, true)
+  assert.deepEqual(await restarted.workbenches(undefined, sourceId, true), [])
+  assert.equal((await restarted.notifications(sourceId)).run, undefined)
+  assert.equal((await restarted.notifications(sourceId)).cursor, pending.id)
+  const instead = await restarted.start({...reopen, clientRequestId: 'archived-resume'})
+  assert.notEqual(instead.id, pending.id)
+  await restarted.get(instead.id)
+  await restarted.cancel(instead.id)
+  await restarted.setWorkbenchArchived(pending.id, false)
+  assert.equal((await restarted.start({...reopen, clientRequestId: 'restored-resume'})).id, pending.id)
+
   const explicit = await restarted.start({...input, question: '', clientRequestId: 'explicit-new'})
   assert.notEqual(explicit.id, pending.id)
   await restarted.get(explicit.id)
@@ -552,10 +866,14 @@ test('native activation keeps missing-model targets and explicitly resumes the o
   end(fake.source, 'Opening external windows.')
   await service.tick()
   const ready = await service.get(pending.id)
-  // Regression (run.phase): a workbench still waiting for a window to pick a model must not
-  // be reported as 'running' — it is 'preparing' with a wait reason.
-  assert.equal(ready.phase, 'preparing', 'awaiting model selection must not mark the workbench running')
-  assert.match(ready.waitReason ?? '', /选择模型|准备/)
+  assert.equal(ready.phase, 'running', 'one window is already processing the initial question')
+  const first = ready.routes[1]
+  fake.complete(first.sessionId, first.dispatches.at(-1).requestId, 'Completed while the other window waits.')
+  const finished = (await service.get(pending.id)).routes[1]
+  assert.deepEqual(finished.result.replies, ['Completed while the other window waits.'])
+  const adoption = await service.previewTaskAdoption(pending.id, first.id, finished.result.id)
+  assert.equal(adoption.canApply, true, adoption.reason)
+  assert.equal((await service.confirmTaskAdoption(pending.id, first.id, finished.result.id, adoption.fingerprint)).confirmed, true)
   const batch = ready.broadcasts[0]
   assert.deepEqual(batch.routeIds, ready.routes.slice(1).map(route => route.id))
   assert.equal(fake.deliveries.length, 1)
@@ -563,7 +881,6 @@ test('native activation keeps missing-model targets and explicitly resumes the o
   assert.equal(dispatch.phase, 'not-sent')
   assert.match(dispatch.error, /选择模型/)
   assert.equal(dispatch.question, question)
-  await service.setTaskMode(pending.id, missing.id, 'trial')
   const updated = (await service.get(pending.id)).routes[2].dispatches.at(-1)
   assert.equal(updated.id, dispatch.id)
   assert.equal(updated.requestId, dispatch.requestId)
@@ -637,37 +954,58 @@ test('native activation retains a preparation-failed target in the original batc
   assert.equal(retried.routes[2].dispatches.length, 1)
 })
 
-test('native task mode changes stay local unless explicitly remembered and reject unsafe windows', async (t) => {
+test('the native Git task starts writable by default and honors explicit planning before the first message', async t => {
+  const {cwd, fake, service} = await fixture(t)
+  const input = {nativeWorkbench: true, requireGitChoice: true, sourceSessionId: sourceId, question: ''}
+  const writable = await settledStart(service, input)
+  assert.equal(writable.mode, 'trial')
+  assert.equal(fake.createAttempts[0].taskMode, 'trial')
+  assert.notEqual(fake.createAttempts[0].cwd, cwd)
+  const planned = await settledStart(service, {...input, mode: 'plan'})
+  assert.equal(planned.mode, 'plan')
+  assert.equal(fake.createAttempts.at(-1).taskMode, 'plan')
+  assert.equal(fake.deliveries.length, 0)
+  fake.session(planned.routes[1].sessionId).permissionMode = 'danger-full-access'
+  assert.equal((await service.get(planned.id)).routes[1].permissionMode, 'danger-full-access')
+})
+
+test('a task opened through the Git launch entry uses read-only permissions when continuing without Git', async t => {
+  const {cwd, fake, service} = await fixture(t)
+  await rm(join(cwd, '.git'), {recursive: true})
+  const input = {nativeWorkbench: true, requireGitChoice: true, sourceSessionId: sourceId, question: ''}
+  const waiting = await settledStart(service, input)
+  assert.equal(waiting.gitSetupRequired, true)
+  assert.equal(fake.createAttempts.length, 0)
+  const chat = await service.resumeGitLaunch(waiting.id, true)
+  assert.equal(chat.mode, 'plan')
+  assert.equal(chat.chatOnly, true)
+  assert.equal(fake.createAttempts[0].cwd, cwd)
+  assert.equal(fake.createAttempts[0].taskMode, 'plan')
+  assert.equal(fake.createAttempts[0].chatOnly, true)
+})
+
+test('the workbench no longer switches a window between read-only and writable modes', async (t) => {
   const {fake, service} = await fixture(t)
   const preset = {id: 'task-mode', name: '双外援', mode: 'plan', slots}
   await service.saveSettings({...await service.settings(), taskPresetId: preset.id, presets: [preset]})
   const opened = await settledStart(service, {nativeWorkbench: true, sourceSessionId: sourceId, question: ''})
   assert.equal(opened.mode, 'plan')
   assert.deepEqual(fake.createAttempts.map(input => input.taskMode), ['plan', 'plan'])
-  const [mainline, first, second] = opened.routes
-  const settingsBefore = await service.settings()
-  const switched = await service.setTaskMode(opened.id, first.id, 'trial')
-  assert.equal(switched.routes[1].taskMode, 'trial')
-  assert.equal(switched.routes[2].taskMode ?? switched.mode, 'plan')
-  assert.equal(switched.routes[0].taskMode, mainline.taskMode)
-  assert.equal(switched.mode, 'plan')
-  assert.deepEqual(await service.settings(), settingsBefore)
-  assert.deepEqual(fake.taskModeChanges, [{id: first.sessionId, path: first.cwd, mode: 'trial'}])
-  await service.setTaskMode(opened.id, first.id, 'trial', true)
-  assert.equal((await service.settings()).presets.find(item => item.id === preset.id).mode, 'trial')
-  assert.equal((await service.get(opened.id)).routes[2].taskMode ?? opened.mode, 'plan')
-  await assert.rejects(service.setTaskMode(opened.id, mainline.id, 'trial'), badState)
-  begin(fake.session(second.sessionId), 'Still working')
-  await assert.rejects(service.setTaskMode(opened.id, second.id, 'trial'), error => error.code === 'busy')
-  end(fake.session(second.sessionId), 'Finished')
-  service.ctx.get = name => name === 'workingDirectory' ? {
-    async set(agent, cwd) { agent.cwd = cwd; return cwd },
-  } : undefined
-  await assert.rejects(service.setWorktree(opened.id, first.id, {mode: 'current'}), badState)
-  await service.setTaskMode(opened.id, first.id, 'plan')
-  await service.setWorktree(opened.id, first.id, {mode: 'current'})
-  await assert.rejects(service.setTaskMode(opened.id, first.id, 'trial'), error => error.code === 'unavailable')
-  assert.equal(fake.taskModeChanges.length, 3, 'rejected changes never alter native permissions')
+  // The removed mode endpoint is no longer exposed by the service.
+  assert.equal(typeof service.setTaskMode, 'undefined')
+  // Merely being a writable (trial-mode) window no longer blocks a worktree switch — the window is idle.
+  const route = opened.routes[1]
+  await service.store.update(db => {
+    db.runs.find(run => run.id === opened.id).routes.find(item => item.id === route.id).taskMode = 'trial'
+  })
+  const switched = await service.setWorktree(opened.id, route.id, {mode: 'current'})
+  assert.equal(switched.routes.find(item => item.id === route.id).cwd, (await service.get(opened.id)).sourceCwd)
+  const current = switched.routes.find(item => item.id === route.id)
+  assert.equal(fake.createAttempts.at(-1).chatOnly, true)
+  begin(fake.session(current.sessionId), 'Working in the current directory')
+  await assert.rejects(service.setWorktree(opened.id, route.id, {mode: 'create', branch: 'codex/pinned'}), {code: 'busy'})
+  // And a worktree change never reaches the write-permission path at all.
+  assert.equal(fake.writableChecks.length, 0)
 })
 
 test('native task waits for a parent summary, compares both isolated results, and applies and recycles only after confirmation', async (t) => {
@@ -827,6 +1165,120 @@ test('native task worktrees requested by the preset also use the pinned commit u
   }
 })
 
+test('an empty project can initialize Git and open an independent native worktree', async (t) => {
+  const {root, fake, service, git} = await fixture(t)
+  const cwd = join(root, 'blank-project')
+  const configHome = join(root, 'config')
+  await mkdir(cwd)
+  await mkdir(join(configHome, 'git'), {recursive: true})
+  await writeFile(join(configHome, 'git', 'config'), '[user]\nname = Qask Test\nemail = qask@example.invalid\n')
+  const oldConfigHome = process.env.XDG_CONFIG_HOME
+  process.env.XDG_CONFIG_HOME = configHome
+  t.after(() => {
+    if (oldConfigHome === undefined) delete process.env.XDG_CONFIG_HOME
+    else process.env.XDG_CONFIG_HOME = oldConfigHome
+  })
+  const request = {nativeWorkbench: true, requireGitChoice: true, clientRequestId: 'standalone-blank-project', layout: 'dual', cwd}
+  await assert.rejects(service.openStandalone(request), {code: 'git-setup-required'})
+  const preview = await service.previewInitialGit(cwd)
+  assert.equal(preview.status, 'missing')
+  assert.deepEqual(preview.files, [])
+  assert.deepEqual(await readdir(cwd), [])
+  const newFile = join(cwd, 'README.md')
+  await writeFile(newFile, 'Added while the dialog is open\n')
+  await assert.rejects(service.commitInitialGit(cwd, preview.fingerprint, []), /重新预览/)
+  assert.deepEqual(await readdir(cwd), ['README.md'])
+  await rm(newFile)
+
+  const {head} = await service.commitInitialGit(cwd, preview.fingerprint, [])
+  assert.equal(git('-C', cwd, 'ls-tree', '-r', 'HEAD'), '')
+  const opened = await service.openStandalone(request)
+  const ready = await service.get(opened.id)
+  assert.equal(ready.baseCommit, head, ready.error)
+  assert.equal(new Set(ready.routes.map(route => route.cwd)).size, 2)
+  for (const route of ready.routes) {
+    assert.notEqual(route.cwd, cwd)
+    assert.equal(route.phase, 'idle', route.error)
+    assert.equal(git('-C', route.cwd, 'rev-parse', 'HEAD'), head)
+    assert.equal(git('-C', route.cwd, 'ls-tree', '-r', 'HEAD'), '')
+  }
+  assert.equal(fake.createAttempts.length, 2)
+  assert.deepEqual(fake.deliveries, [])
+})
+
+test('continues the adopted conversation in the actual merged worktree without sending a message', async (t) => {
+  const {root, cwd, fake, service, options, git} = await fixture(t)
+  git('restore', '--', 'README.md')
+  const base = git('rev-parse', 'HEAD')
+  const target = join(root, 'release')
+  git('worktree', 'add', '-q', '-b', 'release', target)
+  const opened = await service.openStandalone({nativeWorkbench: true, requireGitChoice: true,
+    clientRequestId: 'merge-continuation', layout: 'dual', cwd})
+  const route = (await service.get(opened.id)).routes[1]
+  fake.session(route.sessionId).model = modelA
+  await writeFile(join(route.cwd, 'README.md'), 'merged from the adopted window\n')
+  git('-C', route.cwd, '-c', 'user.name=Test', '-c', 'user.email=test@example.org', '-c', 'commit.gpgSign=false',
+    'commit', '-qam', 'Ready to merge')
+  const result = await completePlan(service, fake, opened.id, route, 'explain-before-merge', 'This reply stays in the conversation.')
+  const selected = await service.select(opened.id, route.id, result.id)
+  const abandonedWorktree = join(root, 'abandoned-switch')
+  await service.store.update(db => {
+    const candidate = db.runs.find(run => run.id === opened.id).routes[1]
+    candidate.workspaceAttempt = 4
+    candidate.workspaceTransition = {choice: {mode: 'create'}, sourceSessionId: route.sessionId, sourceCwd: route.cwd,
+      atSeq: result.endSeq, attempt: 4, allocated: {...candidate.allocatedWorktree, path: abandonedWorktree, branch: 'abandoned'}}
+  })
+  const preview = await service.previewMerge(opened.id, 'release')
+  assert.ok(preview.canApply, preview.reason)
+  await assert.rejects(service.continueAfterMerge(opened.id, 'unconfirmed'), {code: 'bad-state'})
+  const merged = await service.applyMerge(opened.id, preview.fingerprint, 'release', true)
+  assert.ok(merged.applied, merged.reason)
+  assert.equal(merged.merge.continueInTarget, true)
+  const mergeId = merged.merge.id
+  const savedEvents = await fake.native.readDurableEvents(route.sessionId)
+  const sent = fake.deliveries.length
+
+  const changed = join(target, 'added-after-merge')
+  await writeFile(changed, 'target changed')
+  await assert.rejects(service.continueAfterMerge(opened.id, mergeId), {code: 'source-changed'})
+  await rm(changed)
+  fake.failCreate.add(route.title)
+  await assert.rejects(service.continueAfterMerge(opened.id, mergeId), /Fixture directory refused/)
+  const pending = await service.get(opened.id)
+  assert.equal(pending.selection.sessionId, route.sessionId)
+  assert.equal(pending.merges.at(-1).status, 'applied')
+  assert.equal(git('-C', target, 'rev-parse', 'HEAD'), merged.target.head)
+
+  const restarted = new ComparisonService({}, options)
+  const [continued, repeated] = await Promise.all([
+    restarted.continueAfterMerge(opened.id, mergeId), restarted.continueAfterMerge(opened.id, mergeId),
+  ])
+  const resumed = continued.run.routes.find(item => item.id === route.id)
+  assert.equal(continued.routeId, route.id)
+  assert.equal(repeated.sessionId, continued.sessionId)
+  assert.equal(resumed.attempt, 5)
+  assert.equal(resumed.workspaceTransition, undefined)
+  assert.ok(continued.run.retainedWorktrees.some(worktree => worktree.path === abandonedWorktree && worktree.routeId === route.id))
+  assert.notEqual(resumed.sessionId, route.sessionId)
+  assert.equal(resumed.cwd, target)
+  assert.equal(resumed.branch, 'release')
+  assert.equal(continued.run.selection.sessionId, resumed.sessionId)
+  assert.equal(continued.run.selection.decisionId, selected.run.selection.decisionId)
+  assert.equal(continued.run.merges.at(-1).targetSessionId, resumed.sessionId)
+  assert.equal(resumed.priorAttempts.at(-1).sessionId, route.sessionId)
+  assert.equal(resumed.priorAttempts.at(-1).result.id, result.id)
+  assert.deepEqual(await fake.native.readDurableEvents(resumed.sessionId), savedEvents)
+  assert.equal(await readFile(join(route.cwd, 'README.md'), 'utf8'), 'merged from the adopted window\n')
+  assert.equal(git('rev-parse', 'HEAD'), base)
+  assert.equal(fake.deliveries.length, sent)
+  assert.deepEqual(fake.createAttempts.filter(input => input.mergeContinuation).map(input => input.sessionId),
+    [resumed.sessionId, resumed.sessionId], 'a retry after partial success reuses the prepared native ID')
+  git('-C', target, 'switch', '-qc', 'unrelated-release')
+  await assert.rejects(restarted.continueAfterMerge(opened.id, mergeId), {code: 'source-changed'})
+  git('-C', target, 'switch', '-q', 'release')
+  assert.equal((await restarted.applyMerge(opened.id, preview.fingerprint, 'release', true)).merge.id, mergeId)
+})
+
 test('native standalone defaults to the project in window 1 and independent worktrees from one commit', async (t) => {
   const {cwd, fake, service, git} = await fixture(t)
   const head = git('rev-parse', 'HEAD')
@@ -900,6 +1352,155 @@ test('adopting an independent native window preserves both variants and resumes 
   assert.deepEqual(fake.deliveries.slice(delivered).map(item => item.sessionId), [first.sessionId, second.sessionId])
 })
 
+test('DSH workbench adoption retires previous replies and accepts only the next completed native turn', async t => {
+  const {cwd, fake, git, service: shared, options} = await fixture(t)
+  const service = new ComparisonService(shared.ctx, {...options, directWorktreeCleanupOnly: true})
+  const opened = await service.get((await service.openStandalone({nativeWorkbench: true, requireGitChoice: true,
+    clientRequestId: 'result-adoption-turn-boundaries', cwd, layout: 'dual'})).id)
+  const [a, b] = opened.routes
+  fake.session(a.sessionId).model = modelA
+  fake.session(b.sessionId).model = modelB
+  const firstA = await completePlan(service, fake, opened.id, a, 'first-result-a', 'A first result')
+  const firstB = await completePlan(service, fake, opened.id, b, 'first-result-b', 'B first result')
+  const nativeB = fake.session(b.sessionId)
+  begin(nativeB, 'Question already sent before adoption', 'b-delayed-native')
+  nativeB.events.at(-1).surfaceOp = 'append'
+  const first = await service.select(opened.id, a.id, firstA.id, true, undefined, null)
+  const firstDecision = first.run.selection.decisionId
+  assert.equal(first.run.selection.replyBoundaries.find(item => item.sessionId === b.sessionId).seq, nativeB.events.at(-1).seq)
+  assert.equal((await service.select(opened.id, a.id, firstA.id, true, undefined, null)).run.selection.decisionId, firstDecision)
+  await assert.rejects(service.select(opened.id, b.id, firstB.id, true, undefined, firstDecision), {code: 'comparison-old-result'})
+
+  end(nativeB, 'An old question finishing after adoption')
+  const delayed = await service.get(opened.id)
+  assert.notEqual(delayed.routes[1].result.id, firstB.id)
+  assert.equal(comparisonAdoptionEligibility(delayed, delayed.routes[1]), 'old')
+  await assert.rejects(service.select(opened.id, b.id, delayed.routes[1].result.id, true, undefined, firstDecision), {code: 'comparison-old-result'})
+
+  begin(nativeB, 'A new question in the unused window', 'b-new-native')
+  nativeB.events.at(-1).surfaceOp = 'append'
+  const during = await service.get(opened.id)
+  assert.equal(comparisonAdoptionEligibility(during, during.routes[1]), 'old')
+  end(nativeB, 'A new answer from B')
+  const reloaded = new ComparisonService(shared.ctx, {...options, directWorktreeCleanupOnly: true})
+  const refreshed = await reloaded.get(opened.id)
+  const freshB = refreshed.routes[1].result
+  assert.equal(comparisonAdoptionEligibility(refreshed, refreshed.routes[1]), 'eligible')
+  await assert.rejects(reloaded.select(opened.id, b.id, freshB.id, true, undefined, null), {code: 'comparison-stale-selection'})
+  const second = await reloaded.select(opened.id, b.id, freshB.id, true, undefined, firstDecision)
+  const secondDecision = second.run.selection.decisionId
+  assert.notEqual(secondDecision, firstDecision)
+  assert.equal(comparisonAdoptionEligibility(second.run, second.run.routes[0]), 'old')
+  assert.equal(comparisonAdoptionEligibility(second.run, second.run.routes[1]), 'adopted')
+
+  const updateB = await completePlan(reloaded, fake, opened.id, b, 'second-result-b', 'B second adopted result')
+  const third = await reloaded.select(opened.id, b.id, updateB.id, true, undefined, secondDecision)
+  assert.equal(third.run.selection.resultId, updateB.id)
+  assert.deepEqual(third.run.selectionHistory.map(item => item.resultId), [firstA.id, freshB.id])
+  assert.deepEqual(third.run.routes.map(route => [route.sessionId, route.cwd, route.branch]),
+    opened.routes.map(route => [route.sessionId, route.cwd, route.branch]))
+  assert.equal(git('branch', '--show-current'), 'main')
+})
+
+test('legacy DSH adoption dates are compared with native user requests, not result capture time', async t => {
+  const {cwd, fake, service: shared, options} = await fixture(t)
+  const service = new ComparisonService(shared.ctx, {...options, directWorktreeCleanupOnly: true})
+  const opened = await service.get((await service.openStandalone({nativeWorkbench: true, requireGitChoice: true,
+    clientRequestId: 'legacy-result-adoption', cwd, layout: 'dual'})).id)
+  const [a, b] = opened.routes
+  fake.session(a.sessionId).model = modelA
+  const firstA = await completePlan(service, fake, opened.id, a, 'legacy-result-a', 'A restored result')
+  const first = await service.select(opened.id, a.id, firstA.id, true)
+  const selectedAt = Date.parse(first.run.selection.selectedAt)
+  await service.store.update(db => { delete db.runs.find(run => run.id === opened.id).selection.replyBoundaries })
+  const nativeB = fake.session(b.sessionId)
+  const reply = (requestId, time) => {
+    begin(nativeB, requestId, requestId)
+    Object.assign(nativeB.events.at(-1), {surfaceOp: 'append', time})
+    end(nativeB, 'Reply for ' + requestId)
+  }
+  reply('legacy-old-request', selectedAt - 100)
+  const old = await service.get(opened.id)
+  assert.equal(old.routes[1].result.adoptionRequest.time, selectedAt - 100)
+  assert.equal(comparisonAdoptionEligibility(old, old.routes[1]), 'old')
+  reply('legacy-new-request', selectedAt + 1)
+  const fresh = await service.get(opened.id)
+  await service.store.update(db => {
+    const route = db.runs.find(run => run.id === opened.id).routes[1]
+    delete route.result.adoptionRequest
+    delete route.dispatches.at(-1).result.adoptionRequest
+  })
+  const restarted = new ComparisonService(shared.ctx, {...options, directWorktreeCleanupOnly: true})
+  const hydrated = await restarted.get(opened.id)
+  assert.equal(hydrated.routes[1].result.adoptionRequest.time, selectedAt + 1)
+  const next = await restarted.select(opened.id, b.id, fresh.routes[1].result.id, true)
+  assert.equal(next.run.selection.routeId, b.id)
+})
+
+test('DSH adoption and mainline integration preserve both worktree histories across successive rounds', async t => {
+  const {cwd, fake, git, service: shared, options} = await fixture(t)
+  const service = new ComparisonService(shared.ctx, {...options, directWorktreeCleanupOnly: true})
+  git('restore', '--', 'README.md')
+  git('config', 'user.name', 'Test')
+  git('config', 'user.email', 'test@example.org')
+  const opened = await service.get((await service.openStandalone({nativeWorkbench: true, requireGitChoice: true,
+    clientRequestId: 'two-round-integration', cwd, layout: 'dual'})).id)
+  const [a, b] = opened.routes
+  fake.session(a.sessionId).model = modelA
+  fake.session(b.sessionId).model = modelB
+  const cleanupsNeverAuthorized = async () => {
+    for (const route of [a, b]) {
+      assert.ok((await lstat(route.cwd)).isDirectory())
+      assert.equal(git('-C', route.cwd, 'branch', '--show-current'), route.branch)
+    }
+  }
+  const commitWindow = async (route, file) => {
+    await writeFile(join(route.cwd, file), file + '\n')
+    git('-C', route.cwd, 'add', '--', file)
+    git('-C', route.cwd, '-c', 'commit.gpgSign=false', 'commit', '-qm', `Save ${file}`)
+    return git('-C', route.cwd, 'rev-parse', 'HEAD')
+  }
+  const adoptAndMerge = async (route, resultId, expectedDecisionId) => {
+    const selected = await service.select(opened.id, route.id, resultId, true, undefined, expectedDecisionId)
+    const preview = await service.previewIntegration(opened.id, [route.id], undefined, resultId, true)
+    assert.equal(preview.canApply, true, preview.reason)
+    const merge = await service.applyIntegration(opened.id, preview.fingerprint, [route.id], undefined, resultId, true)
+    assert.equal(merge.applied, true, merge.error)
+    assert.equal(merge.receipt.decisionId, selected.run.selection.decisionId)
+    const continued = await service.continueAfterIntegration(opened.id, merge.receipt.id)
+    assert.equal(continued.run.routes.find(item => item.id === route.id).cwd, cwd)
+    return {decisionId: selected.run.selection.decisionId, receiptId: merge.receipt.id}
+  }
+
+  const headA = await commitWindow(a, 'first-window.txt')
+  const resultA = await completePlan(service, fake, opened.id, a, 'first-integrated-result', 'Completed A changes')
+  const oldResultB = await completePlan(service, fake, opened.id, b, 'unused-old-result', 'Old B result')
+  const first = await adoptAndMerge(a, resultA.id, null)
+  await cleanupsNeverAuthorized()
+  assert.equal(git('rev-parse', 'HEAD'), headA)
+  await assert.rejects(service.select(opened.id, b.id, oldResultB.id, true, undefined, first.decisionId), {code: 'comparison-old-result'})
+
+  const headB = await commitWindow(b, 'second-window.txt')
+  const resultB = await completePlan(service, fake, opened.id, b, 'second-integrated-result', 'B new changes')
+  const second = await adoptAndMerge(b, resultB.id, first.decisionId)
+  assert.notEqual(second.decisionId, first.decisionId)
+  await cleanupsNeverAuthorized()
+  assert.equal(git('-C', b.cwd, 'rev-parse', 'HEAD'), headB)
+  git('merge-base', '--is-ancestor', headA, 'HEAD')
+  git('merge-base', '--is-ancestor', headB, 'HEAD')
+  assert.equal(await readFile(join(cwd, 'first-window.txt'), 'utf8'), 'first-window.txt\n')
+  assert.equal(await readFile(join(cwd, 'second-window.txt'), 'utf8'), 'second-window.txt\n')
+
+  const restarted = new ComparisonService(shared.ctx, {...options, directWorktreeCleanupOnly: true})
+  const after = await restarted.get(opened.id)
+  assert.deepEqual(after.integrations.map(record => [record.id, record.decisionId]),
+    [[first.receiptId, first.decisionId], [second.receiptId, second.decisionId]])
+  assert.equal(after.selection.decisionId, second.decisionId)
+  assert.equal(after.selection.routeId, b.id)
+  assert.equal(after.retainedWorktrees.filter(tree => tree.path === a.cwd || tree.path === b.cwd).length, 2)
+  await assert.rejects(restarted.continueAfterIntegration(opened.id, first.receiptId), {code: 'comparison-stale-selection'})
+})
+
 test('starts implementation in the adopted independent worktree and queues the chosen plan once', async (t) => {
   const {cwd, fake, service} = await fixture(t)
   const opened = await service.openStandalone({nativeWorkbench: true, requireGitChoice: true, layout: 'dual',
@@ -918,8 +1519,60 @@ test('starts implementation in the adopted independent worktree and queues the c
   assert.equal(started.run.routes[1].taskMode, 'trial')
   assert.equal(started.run.selection.resultId, result.id)
   assert.equal(fake.createAttempts.length, 2)
-  assert.deepEqual(fake.taskModeChanges, [{id: route.sessionId, path: route.cwd, mode: 'trial'}])
+  assert.deepEqual(fake.writableChecks, [{id: route.sessionId, path: route.cwd, root: route.repoRoot}])
   assert.equal(fake.deliveries.filter(delivery => delivery.text.includes('The chosen implementation plan')).length, 1)
+})
+
+test('a bound workbench lists all repository worktrees and can create one without moving any session', async (t) => {
+  const {root, cwd, fake, service, git} = await fixture(t)
+  const external = join(root, 'external-checkout')
+  git('worktree', 'add', '-q', '--detach', external, 'HEAD')
+  await writeFile(join(external, 'README.md'), 'external commit\n')
+  git('-C', external, '-c', 'user.name=Test', '-c', 'user.email=test@example.org',
+    '-c', 'commit.gpgSign=false', 'commit', '-qam', 'External worktree commit')
+  const externalHead = git('-C', external, 'rev-parse', 'HEAD')
+  await writeFile(join(external, 'local.txt'), 'external changes\n')
+  const settings = await service.settings()
+  await service.saveSettings({...settings, worktree: {...settings.worktree, branchPrefix: 'review/'}})
+  const opened = await service.openStandalone({nativeWorkbench: true, requireGitChoice: true, layout: 'dual',
+    clientRequestId: 'standalone-manage-worktrees', cwd})
+  const ready = await service.get(opened.id)
+  assert.equal(ready.gitLaunch, true)
+  const [first] = ready.routes
+  await writeFile(join(first.cwd, 'README.md'), 'window changes\n')
+  const status = await service.worktreeOptions(ready.id)
+  assert.equal(status.projectWorktree, cwd)
+  assert.equal(status.canCreate, true)
+  assert.deepEqual(new Set(status.worktrees.map(tree => tree.path)),
+    new Set([cwd, external, ...ready.routes.map(route => route.repoRoot)]))
+  assert.deepEqual(status.worktrees.find(tree => tree.path === external), {path: external, branch: ''})
+  assert.equal(status.worktrees.find(tree => tree.path === first.repoRoot)?.inUse, first.title)
+
+  const head = git('rev-parse', 'HEAD')
+  const index = await readFile(join(cwd, '.git', 'index'))
+  const created = await service.createProjectWorktree(ready.id, {mode: 'create',
+    baseRef: externalHead, branch: 'codex/manual-worktree', directoryName: 'manual-worktree'})
+  assert.equal(basename(created.path), 'manual-worktree')
+  assert.equal(created.branch, 'codex/manual-worktree')
+  assert.equal(git('-C', created.path, 'rev-parse', 'HEAD'), externalHead)
+  assert.equal(await readFile(join(created.path, 'README.md'), 'utf8'), 'external commit\n')
+  assert.deepEqual((await service.worktreeOptions(ready.id)).worktrees.find(tree => tree.path === created.path), created)
+  const automatic = await service.createProjectWorktree(ready.id, {mode: 'create'})
+  assert.match(automatic.branch, /^review\//)
+  assert.equal(git('-C', automatic.path, 'rev-parse', 'HEAD'), head)
+  assert.equal(await readFile(join(automatic.path, 'README.md'), 'utf8'), 'common original\n')
+  await assert.rejects(service.createProjectWorktree(ready.id, {mode: 'create', directoryName: 'manual-worktree'}), /目录已存在/)
+  await assert.rejects(service.createProjectWorktree(ready.id, {mode: 'create', branch: 'codex/manual-worktree'}))
+
+  const bindings = run => run.routes.map(({id, sessionId, cwd, repoRoot, branch}) => ({id, sessionId, cwd, repoRoot, branch}))
+  assert.deepEqual(bindings(await service.get(ready.id)), bindings(ready))
+  assert.equal(fake.createAttempts.length, ready.routes.length)
+  assert.equal(fake.deliveries.length, 0)
+  assert.equal(git('rev-parse', 'HEAD'), head)
+  assert.deepEqual(await readFile(join(cwd, '.git', 'index')), index)
+  assert.equal(await readFile(join(cwd, 'README.md'), 'utf8'), 'common uncommitted work\n')
+  assert.equal(await readFile(join(first.cwd, 'README.md'), 'utf8'), 'window changes\n')
+  assert.equal(await readFile(join(external, 'local.txt'), 'utf8'), 'external changes\n')
 })
 
 test('adopted chat can confirm its first Git commit and continue the same window on an isolated branch', async (t) => {
@@ -1163,15 +1816,8 @@ test('a newer adoption during an older implementation fork keeps the mainline co
 test('Git merge receipts survive restart and verification only accepts new target tests for the merged content', async (t) => {
   const {cwd, fake, service, options, git} = await fixture(t)
   await writeFile(join(cwd, 'README.md'), 'common original\n')
-  const targetTest = (callId, exitCode, directory = cwd) => {
-    begin(fake.source, 'Verify the target branch', 'verify-' + callId)
-    const turn = fake.source.turn
-    append(fake.source, 'tool/call', {turn, name: 'bash', callId, arguments: {command: 'npm test', cwd: directory}})
-    append(fake.source, 'tool/result', {turn, meta: {exitCode, cwd: directory},
-      message: {source: {kind: 'tool', callId}, toolCallId: callId, isError: exitCode !== 0, content: blocks('Test output')}}).surfaceOp = 'append'
-    end(fake.source, 'Verification finished')
-  }
-  targetTest('old-test-before-merge', 0)
+  const targetTest = (callId, exitCode, workdir = cwd) => recordMergeTest(fake.source, cwd, callId, {exitCode, workdir})
+  await targetTest('old-test-before-merge', 0)
   const opened = await settledStart(service, {nativeWorkbench: true, requireGitChoice: true, sourceSessionId: sourceId,
     question: '', clientRequestId: 'merge-verification', testCommand: 'npm test'})
   assert.equal(opened.phase, 'ready', opened.error ?? opened.waitReason)
@@ -1203,11 +1849,29 @@ test('Git merge receipts survive restart and verification only accepts new targe
   assert.equal(repeated.merge.id, applied.merge.id)
   assert.equal((await restarted.get(opened.id)).merges.length, 1)
 
-  targetTest('wrong-worktree-test', 0, route.cwd)
+  await targetTest('wrong-worktree-test', 0, route.cwd)
   assert.equal((await restarted.get(opened.id)).merges.at(-1).verification.status, 'pending')
-  targetTest('failed-target-test', 1)
+  git('switch', '-qc', 'another-test-version', 'HEAD^')
+  await targetTest('different-test-version', 0)
+  git('switch', '-q', 'main')
+  const mismatched = (await restarted.get(opened.id)).merges.at(-1)
+  assert.equal(mismatched.targetChanged, false)
+  assert.equal(mismatched.verification.status, 'pending')
+  assert.match(mismatched.verification.note, /命令成功，执行版本与目标不符/)
+  await recordMergeTest(fake.source, cwd, 'missing-witness', {witness: false})
+  const unknown = (await restarted.get(opened.id)).merges.at(-1).verification
+  assert.equal(unknown.status, 'pending')
+  assert.match(unknown.note, /命令成功，目标版本待核验/)
+  await recordMergeTest(fake.source, cwd, 'switch-and-return-during-execution', {during() {
+    git('switch', '-q', 'another-test-version')
+    git('switch', '-q', 'main')
+  }})
+  const interrupted = (await restarted.get(opened.id)).merges.at(-1).verification
+  assert.equal(interrupted.status, 'pending')
+  assert.equal(interrupted.evidence.provenance.checkout, undefined)
+  await targetTest('failed-target-test', 1)
   assert.equal((await restarted.get(opened.id)).merges.at(-1).verification.status, 'failed')
-  targetTest('passed-target-test', 0)
+  await targetTest('passed-target-test', 0)
   const verified = (await restarted.get(opened.id)).merges.at(-1)
   assert.equal(verified.verification.status, 'passed')
   assert.equal(verified.targetChanged, false)
@@ -1217,6 +1881,13 @@ test('Git merge receipts survive restart and verification only accepts new targe
   assert.equal(changed.targetChanged, true)
   assert.equal(changed.verification.status, 'passed', 'the historical result remains recorded with a changed-target marker')
   assert.equal(changed.id, applied.merge.id)
+  await restarted.store.update(db => {
+    const saved = db.runs.find(item => item.id === opened.id).merges.at(-1)
+    delete saved.verification.evidence.provenance.checkout
+  })
+  const legacy = (await restarted.get(opened.id)).merges.at(-1)
+  assert.equal(legacy.verification.status, 'pending', 'a saved pre-upgrade pass cannot verify an unknown checkout')
+  assert.equal(legacy.verification.evidence.provenance.exitCode, 0)
 })
 
 test('tests run while a merge is being prepared cannot verify the new target and repeated refreshes keep evidence stable', async (t) => {
@@ -1230,7 +1901,7 @@ test('tests run while a merge is being prepared cannot verify the new target and
     if (!injected && saved.merges?.some(record => record.status === 'applying')) {
       injected = true
       assert.equal(git('rev-parse', 'HEAD'), initialHead)
-      targetTest('tests-on-old-code-during-merge')
+      await targetTest('tests-on-old-code-during-merge')
     }
     return result
   }
@@ -1240,7 +1911,7 @@ test('tests run while a merge is being prepared cannot verify the new target and
   assert.equal(applied.merge.verification.status, 'pending')
   assert.ok(applied.merge.verification.sourceAtSeq >= fake.source.events.at(-1).seq)
   assert.equal((await service.get(run.id)).merges.at(-1).verification.status, 'pending')
-  targetTest('tests-after-merge')
+  await targetTest('tests-after-merge')
   const verified = (await service.get(run.id)).merges.at(-1)
   assert.equal(verified.verification.status, 'passed')
   assert.equal(verified.verification.evidence.provenance.callSeq,
@@ -1420,7 +2091,11 @@ for (const initialized of [false, true]) {
       assert.equal(route.workspace.mode, 'current')
       fake.session(route.sessionId).model = [modelA, modelB][index]
     }
-    assert.deepEqual(await service.worktreeOptions(standalone.id), {git: initialized, canCreate: false, worktrees: []})
+    const worktrees = await service.worktreeOptions(standalone.id)
+    assert.equal(worktrees.git, initialized)
+    assert.equal(worktrees.canCreate, false)
+    assert.deepEqual(worktrees.worktrees.map(tree => ({path: tree.path, branch: tree.branch})),
+      initialized ? [{path: cwd, branch: 'main'}] : [])
     const prompt = 'Read the project notes.\nList two options.'
     const sent = await service.followup(standalone.id, {clientRequestId: 'read-notes',
       routeIds: ready.routes.map(route => route.id), text: prompt})
@@ -1435,6 +2110,13 @@ for (const initialized of [false, true]) {
     }
     const candidate = complete.routes[1]
     await assert.rejects(service.previewApplication(standalone.id, candidate.id, candidate.result.id, true), {code: 'unavailable'})
+    const standaloneIds = complete.routes.map(route => route.id)
+    assert.equal((await service.previewWorkbenchResize(standalone.id, 'triple', standaloneIds)).git, undefined)
+    await service.resizeWorkbench(standalone.id, 'triple', standaloneIds, [])
+    const expanded = await service.get(standalone.id)
+    assert.deepEqual(expanded.routes.slice(0, 2).map(route => route.sessionId), complete.routes.map(route => route.sessionId))
+    assert.equal(expanded.routes.length, 3)
+    assert.equal(expanded.routes[2].cwd, cwd)
 
     const preset = {id: 'shared-task', name: '外援', mode: 'trial',
       slots: slots.map(slot => ({...slot, workspace: {mode: 'create'}}))}
@@ -1482,7 +2164,7 @@ for (const initialized of [false, true]) {
   })
 }
 
-test('opens native standalone layouts from settings and changes a window directory without replacing its chat', async (t) => {
+test('opens native standalone layouts and retains the conversation when changing sandbox roots', async (t) => {
   const {cwd, fake, service} = await fixture(t)
   service.ctx.get = (name) => name === 'workingDirectory' ? {
     async set(agent, path) {
@@ -1504,13 +2186,175 @@ test('opens native standalone layouts from settings and changes a window directo
   const delivered = fake.deliveries[0]
   fake.complete(route.sessionId, delivered.requestId, 'Conversation stays')
   const switched = await service.setWorktree(opened.id, route.id, {mode: 'create', branch: 'codex/native-worktree'})
-  assert.equal(switched.routes[0].sessionId, route.sessionId)
+  assert.notEqual(switched.routes[0].sessionId, route.sessionId)
   assert.equal(switched.routes[0].branch, 'codex/native-worktree')
   assert.notEqual(switched.routes[0].cwd, cwd)
-  assert.equal(switched.routes[0].result.replies[0], 'Conversation stays')
-  assert.equal(fake.createAttempts.length, 3)
+  assert.equal(switched.routes[0].priorAttempts.at(-1).result.replies[0], 'Conversation stays')
+  assert.ok(fake.session(switched.routes[0].sessionId).events.some(event =>
+    event.type === 'assistant/message' && event.data.message.content[0].text === 'Conversation stays'))
+  assert.equal(fake.createAttempts.length, 4)
+  assert.equal(fake.deliveries.length, 1)
   const task = await settledStart(service, {nativeWorkbench: true, sourceSessionId: sourceId, question: ''})
   assert.equal(task.routes.length, 6)
+})
+
+test('DSH adopts the current window after worktree switches without adopting an old result', async t => {
+  const {cwd, fake, git, service: shared, options} = await fixture(t)
+  const service = new ComparisonService(shared.ctx, {...options, directWorktreeCleanupOnly: true})
+  const run = await service.get((await service.openStandalone({nativeWorkbench: true, requireGitChoice: true,
+    clientRequestId: 'adopt-switched-window', cwd, layout: 'dual'})).id)
+  const [route] = run.routes
+  fake.session(route.sessionId).model = modelA
+  const previous = await completePlan(service, fake, run.id, route, 'before-switch', 'Keep this reply in the conversation')
+  const switchTo = async branch => (await service.setWorktree(run.id, route.id, {mode: 'create', branch}))
+    .routes.find(candidate => candidate.id === route.id)
+  const first = await switchTo('codex/adopt-first-checkout')
+  const current = await switchTo('codex/adopt-current-checkout')
+  assert.notEqual(first.sessionId, route.sessionId)
+  assert.notEqual(current.sessionId, first.sessionId)
+  assert.notEqual(current.cwd, first.cwd)
+  assert.equal(first.result, undefined)
+  assert.equal(current.result, undefined)
+  assert.ok(current.priorAttempts.some(attempt => attempt.result?.id === previous.id))
+  assert.ok((await fake.native.readDurableEvents(current.sessionId)).some(event =>
+    event.type === 'assistant/message' && event.data.message.content[0].text === previous.replies[0]))
+  assert.equal(git('-C', current.cwd, 'branch', '--show-current'), 'codex/adopt-current-checkout')
+
+  const pendingFile = join(current.cwd, 'in-progress.txt')
+  await writeFile(pendingFile, 'current worktree changes\n')
+  const gitState = () => [
+    git('worktree', 'list', '--porcelain'),
+    git('show-ref', '--heads'),
+    git('-C', current.cwd, 'status', '--porcelain', '--untracked-files=all'),
+  ]
+  const before = gitState()
+  const deliveries = fake.deliveries.length
+  await assert.rejects(service.select(run.id, route.id, previous.id, true), /结果/)
+  await assert.rejects(service.select(run.id, route.id), {code: 'bad-state'})
+  const adopted = await service.select(run.id, route.id, undefined, true)
+  assert.equal(adopted.sessionId, current.sessionId)
+  assert.equal(adopted.cwd, current.cwd)
+  assert.equal(adopted.run.selection.routeId, route.id)
+  assert.equal(adopted.run.selection.sessionId, current.sessionId)
+  assert.equal(adopted.run.selection.resultId, undefined)
+  assert.equal(adopted.run.selection.continuedFromCurrent, true)
+  assert.equal(adopted.run.routes.find(candidate => candidate.id === route.id).result, undefined)
+  assert.equal(fake.deliveries.length, deliveries)
+  assert.deepEqual(gitState(), before)
+  assert.equal(await readFile(pendingFile, 'utf8'), 'current worktree changes\n')
+
+  const fresh = await completePlan(service, fake, run.id, current, 'after-switch', 'A new reply in the current checkout')
+  assert.notEqual(fresh.id, previous.id)
+  const adoptedFresh = await service.select(run.id, route.id, fresh.id)
+  assert.equal(adoptedFresh.sessionId, current.sessionId)
+  assert.equal(adoptedFresh.cwd, current.cwd)
+  assert.equal(adoptedFresh.run.selection.resultId, fresh.id)
+  assert.equal(fake.deliveries.length, deliveries + 1)
+})
+
+test('switching a local branch preserves the current session and refuses dirty files', async (t) => {
+  const {cwd, fake, service, git} = await fixture(t)
+  git('branch', 'topic')
+  const opened = await service.openStandalone({nativeWorkbench: true, requireGitChoice: true,
+    cwd, layout: 'dual', clientRequestId: 'switch-local-branch'})
+  const run = await service.get(opened.id)
+  const route = run.routes[1]
+  assert.ok((await service.worktreeOptions(run.id)).branches.includes('topic'))
+  const pending = join(route.cwd, 'untracked.txt')
+  await writeFile(pending, 'preserve the working copy')
+  await assert.rejects(service.switchWorktreeBranch(run.id, route.id, 'topic'), /未提交/)
+  assert.equal(await readFile(pending, 'utf8'), 'preserve the working copy')
+  assert.equal(git('-C', route.cwd, 'branch', '--show-current'), route.branch)
+  await rm(pending)
+  const switched = (await service.switchWorktreeBranch(run.id, route.id, 'topic')).routes[1]
+  assert.equal(switched.sessionId, route.sessionId)
+  assert.equal(switched.branch, 'topic')
+  assert.equal(switched.allocatedWorktree.branch, 'topic')
+  assert.equal(git('branch', '--show-current'), 'main')
+  assert.equal(fake.deliveries.length, 0)
+  git('-C', route.cwd, 'switch', '-q', route.branch)
+  assert.equal((await service.gitStatus(run.id))[route.sessionId].includedInTarget, true)
+  assert.equal((await service.get(run.id)).routes[1].branch, route.branch)
+})
+
+test('reattaches a moved window to a registered checkout with its original conversation', async (t) => {
+  const {cwd, fake, service, git, root} = await fixture(t)
+  const borrowed = join(root, 'detached-window')
+  git('worktree', 'add', '-qb', 'reattach-worktree', borrowed)
+  const opened = await service.openStandalone({nativeWorkbench: true, requireGitChoice: true,
+    cwd, layout: 'dual', clientRequestId: 'reattach-after-directory-change'})
+  const run = await service.get(opened.id)
+  const route = run.routes[1]
+  fake.session(route.sessionId).model = modelA
+  await completePlan(service, fake, run.id, route, 'detached-question', 'Keep the reply')
+  await service.setWorkbenchWindowAttached(run.id, route.id, false)
+  await fake.native.setWorkingDirectory(route.sessionId, borrowed)
+  const attached = (await service.setWorkbenchWindowAttached(run.id, route.id, true)).routes[1]
+  assert.equal(attached.detachedAt, undefined)
+  assert.equal(attached.cwd, borrowed)
+  assert.equal(attached.branch, 'reattach-worktree')
+  assert.notEqual(attached.sessionId, route.sessionId)
+  assert.equal(attached.priorAttempts.at(-1).sessionId, route.sessionId)
+  assert.equal(attached.priorAttempts.at(-1).result.replies[0], 'Keep the reply')
+  assert.equal(fake.deliveries.length, 1)
+})
+
+test('a failed target session keeps the source usable and cancellation retains the created tree for cleanup', async (t) => {
+  const {cwd, fake, service} = await fixture(t)
+  const opened = await service.openStandalone({nativeWorkbench: true, requireGitChoice: true,
+    cwd, layout: 'dual', clientRequestId: 'cancel-directory-switch'})
+  const run = await service.get(opened.id)
+  const route = run.routes[1]
+  fake.session(route.sessionId).model = modelA
+  fake.failCreate.add(route.title)
+  await assert.rejects(service.setWorktree(run.id, route.id, {mode: 'create', branch: 'new-cancelled-workspace'}), /Fixture directory refused/)
+  const waiting = (await service.get(run.id)).routes[1]
+  assert.equal(waiting.sessionId, route.sessionId)
+  assert.equal(waiting.pendingWorkspace, undefined)
+  const allocation = waiting.workspaceTransition.allocated
+  assert.ok(allocation.linked.ready)
+  const result = await completePlan(service, fake, run.id, route, 'still-available', 'Continue in the source')
+  assert.equal(result.replies[0], 'Continue in the source')
+  const cancelled = await service.cancelWorktreeTransition(run.id, route.id)
+  assert.equal(cancelled.routes[1].workspaceTransition, undefined)
+  assert.ok(cancelled.retainedWorktrees.some(item => item.path === allocation.path))
+  assert.equal(cancelled.routes[1].cwd, route.cwd)
+})
+
+test('a native window resumes the same switch after restart without creating another worktree', async (t) => {
+  const {cwd, fake, service, options, git} = await fixture(t)
+  const opened = await service.openStandalone({nativeWorkbench: true, requireGitChoice: true,
+    cwd, layout: 'dual', clientRequestId: 'recover-directory-switch'})
+  const run = await service.get(opened.id)
+  const route = run.routes[1]
+  const choice = {mode: 'create', branch: 'resume-directory-switch'}
+  fake.session(route.sessionId).model = modelA
+  fake.failCreate.add(route.title)
+  await assert.rejects(service.setWorktree(run.id, route.id, choice), /Fixture directory refused/)
+  const {workspaceTransition: pending} = (await service.get(run.id)).routes[1]
+  const reopened = new ComparisonService({}, {...options, store: new ComparisonStore(service.store.directory)})
+  const moved = (await reopened.setWorktree(run.id, route.id, choice)).routes[1]
+  assert.equal(moved.repoRoot, pending.allocated.path)
+  assert.equal(moved.sessionId, fake.createAttempts.at(-2).sessionId)
+  assert.equal(moved.workspaceTransition, undefined)
+  assert.equal(git('worktree', 'list', '--porcelain').match(/branch refs\/heads\/resume-directory-switch/g).length, 1)
+  assert.equal(fake.deliveries.length, 0)
+})
+
+test('successive directory changes preserve the read-only boundary of a shared window', async (t) => {
+  const {cwd, fake, service, git, root} = await fixture(t)
+  const borrowed = join(root, 'read-only-destination')
+  git('worktree', 'add', '-qb', 'read-only-destination', borrowed)
+  const opened = await service.openStandalone({nativeWorkbench: true, requireGitChoice: true,
+    cwd, layout: 'dual', clientRequestId: 'continue-without-elevating'})
+  const route = (await service.get(opened.id)).routes[1]
+  await service.setWorktree(opened.id, route.id, {mode: 'current'})
+  await service.setWorktree(opened.id, route.id, {mode: 'existing', path: borrowed})
+  const moved = (await service.setWorktree(opened.id, route.id, {mode: 'create', branch: 'another-read-only-destination'})).routes[1]
+  assert.equal(moved.workspaceReadOnly, true)
+  assert.equal(moved.branch, 'another-read-only-destination')
+  assert.ok(fake.createAttempts.slice(-3).every(input => input.chatOnly === true && input.taskMode === 'plan'))
+  assert.equal(fake.deliveries.length, 0)
 })
 
 test('starts both routes from the native completed boundary and keeps results and selection separate from follow-ups', async (t) => {
@@ -2086,7 +2930,6 @@ test('retains every result of a superseded attempt and restores or applies it fr
   const prior = retried.priorAttempts[0]
   assert.equal(prior.sessionId, route.sessionId)
   assert.deepEqual(prior.dispatches.map((dispatch) => dispatch.result), [first, failed])
-  await assert.rejects(service.implement(run.id, route.id), badState)
   await assert.rejects(service.followup(run.id, { routeIds: [route.id], text: 'Do not send to the new attempt' }), badState)
 
   const deliveryCount = fake.deliveries.length
@@ -2229,13 +3072,7 @@ test('adopted native composer follow-ups freeze exact implementation evidence an
   fake.complete(sibling.sessionId, sibling.dispatches[0].requestId, 'Other route plan')
   const first = (await service.get(run.id)).routes[0].result
   await service.select(run.id, route.id, first.id)
-  const implementing = await service.implement(run.id, route.id)
-  const implementation = implementing.run.routes[0].dispatches.at(-1)
-  assert.equal(implementation.purpose, 'implementation')
-  await service.implement(run.id, route.id)
-  assert.equal(fake.deliveries.filter(delivery=>delivery.requestId===implementation.requestId).length,1)
-  fake.complete(route.sessionId, implementation.requestId, 'Implementation team finished')
-  await service.get(run.id)
+  const deliveries = fake.deliveries.length
   const native = fake.session(route.sessionId)
   append(native, 'user/message', { id: 'runtime-context', source: { kind: 'runtime-context', rpcId: 'irrelevant' },
     content: blocks('Host context') }).surfaceOp = 'append'
@@ -2243,8 +3080,8 @@ test('adopted native composer follow-ups freeze exact implementation evidence an
   await service.tick()
   const queued = (await service.store.read()).runs.find((value) => value.id === run.id).routes[0]
   assert.equal(queued.phase, 'queued')
-  assert.equal(queued.dispatches.length, 3)
-  const discovery = queued.dispatches[2]
+  assert.equal(queued.dispatches.length, 2)
+  const discovery = queued.dispatches[1]
   assert.equal(discovery.origin, 'native')
   assert.equal(discovery.requestId, 'native-rpc')
   assert.equal(discovery.nativeMessageId, 'composer-uuid')
@@ -2260,8 +3097,8 @@ test('adopted native composer follow-ups freeze exact implementation evidence an
   await restarted.tick()
   const state = await restarted.get(run.id)
   const updated = state.routes[0]
-  assert.equal(updated.dispatches.length, 3)
-  assert.equal(updated.dispatches[2].id, discovery.id)
+  assert.equal(updated.dispatches.length, 2)
+  assert.equal(updated.dispatches[1].id, discovery.id)
   assert.deepEqual(updated.dispatches[0].result, first)
   assert.equal(updated.result.endSeq, finished.seq)
   assert.equal(updated.result.sharedTurn, false)
@@ -2270,7 +3107,7 @@ test('adopted native composer follow-ups freeze exact implementation evidence an
   assert.deepEqual(updated.result.tests.map(({ command, output, status }) => ({ command, output, status })),
     [{ command: 'npm test', output: 'passed', status: 'passed' }])
   assert.match(updated.result.patch, /from the actual native follow-up/)
-  assert.equal(fake.deliveries.length, 3, 'native composer observation did not send a duplicate request')
+  assert.equal(fake.deliveries.length, deliveries, 'native composer observation did not send a duplicate request')
   assert.equal((await restarted.list(sourceId)).runs.length, 1)
   assert.equal(state.selection.resultId, first.id)
 
@@ -2384,6 +3221,222 @@ test('reserves all broadcast targets before upload and reconnects without resend
   assert.equal(fake.deliveries.length, before + 3)
 })
 
+test('broadcast admits independent windows in parallel and reconciles a cancelled in-flight target', {timeout: 10_000}, async (t) => {
+  const {cwd, fake, service} = await fixture(t)
+  const run = await service.get((await service.openStandalone({
+    nativeWorkbench: true, clientRequestId: 'parallel-broadcast', cwd, layout: 'dual',
+  })).id)
+  const [slow, healthy] = run.routes
+  for (const route of run.routes) fake.session(route.sessionId).model = modelA
+  const submission = {clientRequestId: 'parallel-send', routeIds: [slow.id, healthy.id], text: 'one answer each'}
+  const deliver = fake.native.deliver
+  const entered = Promise.withResolvers()
+  const healthyDelivered = Promise.withResolvers()
+  const release = Promise.withResolvers()
+  const attempts = []
+  fake.native.deliver = async input => {
+    attempts.push(input)
+    if (input.sessionId === slow.sessionId && attempts.filter(attempt => attempt.sessionId === slow.sessionId).length === 1) {
+      entered.resolve()
+      await release.promise
+      throw new Error('native admission disconnected')
+    }
+    const result = await deliver(input)
+    if (input.sessionId === healthy.sessionId) healthyDelivered.resolve()
+    return result
+  }
+
+  const first = service.followup(run.id, submission)
+  let duplicate
+  let dispatch
+  try {
+    await entered.promise
+    await healthyDelivered.promise
+    duplicate = service.followup(run.id, submission)
+    const visible = await service.get(run.id)
+    dispatch = visible.routes[0].dispatches.at(-1)
+    assert.equal(dispatch.phase, 'uncertain')
+    assert.equal(visible.routes[1].dispatches.at(-1).phase, 'queued')
+    const cancelling = await service.cancel(run.id, slow.id, dispatch.id)
+    const pending = cancelling.routes[0].dispatches.at(-1)
+    assert.equal(pending.phase, 'uncertain')
+    assert.equal(pending.admissionCancelRequested, true)
+  } finally {
+    release.resolve()
+    await Promise.all([first, duplicate])
+  }
+  const after = await service.followup(run.id, submission)
+  assert.equal(after.routes[0].dispatches.at(-1).phase, 'uncertain')
+  assert.equal(attempts.length, 2, 'replay cannot restart a target with an unconfirmed cancellation')
+  const retry = () => service.retryBroadcastTarget(run.id, submission.clientRequestId, slow.id, dispatch.id)
+  const [retried] = await Promise.all([retry(), retry()])
+  assert.equal(retried.routes[0].dispatches.at(-1).phase, 'queued')
+  assert.equal(retried.routes[0].dispatches.at(-1).admissionCancelRequested, undefined)
+  assert.deepEqual(attempts.filter(attempt => attempt.sessionId === slow.sessionId).map(attempt => attempt.requestId),
+    [dispatch.requestId, dispatch.requestId])
+})
+
+test('a broadcast waits for healthy targets to persist when another target rejects before admission', {timeout: 10_000}, async (t) => {
+  const {cwd, fake, service} = await fixture(t)
+  const run = await service.get((await service.openStandalone({
+    nativeWorkbench: true, clientRequestId: 'partial-rejection', cwd, layout: 'dual',
+  })).id)
+  const [invalid, healthy] = run.routes
+  for (const route of run.routes) fake.session(route.sessionId).model = modelA
+  const submission = {clientRequestId: 'invalid-receipt', routeIds: [invalid.id, healthy.id], text: 'later target can still send'}
+  await service.reserveFollowup(run.id, submission)
+  const deliver = fake.native.deliver
+  const entered = Promise.withResolvers()
+  const release = Promise.withResolvers()
+  fake.native.deliver = async input => {
+    entered.resolve()
+    await release.promise
+    return deliver(input)
+  }
+  let settled = false
+  const request = service.followup(run.id, {
+    ...submission, attachmentReceipts: {[invalid.id]: ['invalid']},
+  }).finally(() => {settled = true})
+  const rejected = assert.rejects(request, {code: 'bad-request'})
+  try {
+    await entered.promise
+    await service.get(run.id)
+    assert.equal(settled, false)
+    assert.equal(fake.deliveries.length, 0)
+  } finally {
+    release.resolve()
+    await rejected
+  }
+  const current = await service.get(run.id)
+  assert.equal(current.routes[0].dispatches.at(-1).phase, 'not-sent')
+  assert.equal(current.routes[1].dispatches.at(-1).phase, 'queued')
+  assert.deepEqual(fake.deliveries.map(input => input.sessionId), [healthy.sessionId])
+})
+
+test('cancels a waiting retry without claiming a native queue removal was confirmed', {timeout: 10_000}, async (t) => {
+  const {cwd, fake, service} = await fixture(t)
+  const run = await service.get((await service.openStandalone({
+    nativeWorkbench: true, clientRequestId: 'late-native-admission', cwd, layout: 'dual',
+  })).id)
+  const [route] = run.routes
+  fake.session(route.sessionId).model = modelA
+  const first = {clientRequestId: 'late-first', routeIds: [route.id], text: 'first'}
+  const next = {clientRequestId: 'lane-blocker', routeIds: [route.id], text: 'next'}
+  await service.reserveFollowup(run.id, first)
+  await service.reserveFollowup(run.id, next)
+  const deliver = fake.native.deliver
+  const cancelQueued = fake.native.cancelQueued.bind(fake.native)
+  const entered = Promise.withResolvers()
+  const release = Promise.withResolvers()
+  const attempts = []
+  let nativeBusy = false
+  let cancelsWhileBusy = 0
+  fake.native.deliver = async input => {
+    attempts.push(input)
+    if (input.text === first.text && attempts.length === 1) return {status: 'timeout'}
+    if (input.text === next.text) {
+      nativeBusy = true
+      entered.resolve()
+      await release.promise
+      nativeBusy = false
+    }
+    return deliver(input)
+  }
+  fake.native.cancelQueued = async (...args) => {
+    if (!nativeBusy) return cancelQueued(...args)
+    cancelsWhileBusy++
+    return false
+  }
+  const uncertain = await service.followup(run.id, first)
+  const original = uncertain.routes[0].dispatches.find(dispatch => dispatch.broadcastId === first.clientRequestId)
+  const inFlight = service.followup(run.id, next)
+  let waitingRetry
+  try {
+    await entered.promise
+    waitingRetry = service.retryBroadcastTarget(run.id, first.clientRequestId, route.id, original.id)
+    await service.get(run.id)
+    await deliver(attempts[0])
+    await service.get(run.id)
+    const cancelled = await service.cancel(run.id, route.id, original.id)
+    const target = cancelled.routes[0].dispatches.find(dispatch => dispatch.id === original.id)
+    assert.equal(target.phase, 'queued', 'the host has accepted the request but has not cancelled it')
+    assert.equal(target.admissionCancelRequested, true)
+    assert.match(target.error, /状态未确认/)
+    assert.equal(cancelsWhileBusy, 1)
+  } finally {
+    release.resolve()
+    await Promise.all([inFlight, waitingRetry])
+  }
+  assert.equal(attempts.filter(input => input.text === first.text).length, 1, 'the waiting retry never reached the host')
+  await service.retryBroadcastTarget(run.id, first.clientRequestId, route.id, original.id)
+  assert.equal(attempts.filter(input => input.text === first.text).length, 1, 'confirmed queue evidence blocks explicit retry')
+  const cancelled = await service.cancel(run.id, route.id, original.id)
+  assert.equal(cancelled.routes[0].dispatches.find(dispatch => dispatch.id === original.id).phase, 'cancelled')
+})
+
+test('broadcast preserves per-session order and skips cancelled and detached targets before contacting the host', {timeout: 10_000}, async (t) => {
+  const {cwd, fake, service} = await fixture(t)
+  const run = await service.get((await service.openStandalone({
+    nativeWorkbench: true, clientRequestId: 'ordered-window', cwd, layout: 'dual',
+  })).id)
+  const [route] = run.routes
+  fake.session(route.sessionId).model = modelA
+  const submission = text => ({clientRequestId: `ordered-${text}`, routeIds: [route.id], text})
+  const first = submission('first'), second = submission('second'), third = submission('third'), fourth = submission('fourth')
+  for (const command of [first, second, third, fourth]) {
+    await service.reserveFollowup(run.id, command)
+  }
+  const deliver = fake.native.deliver
+  const entered = Promise.withResolvers()
+  const release = Promise.withResolvers()
+  const fourthEntered = Promise.withResolvers()
+  const releaseFourth = Promise.withResolvers()
+  const attempts = []
+  fake.native.deliver = async input => {
+    attempts.push(input.text)
+    if (input.text === first.text) {
+      entered.resolve()
+      await release.promise
+    } else if (input.text === fourth.text) {
+      fourthEntered.resolve()
+      await releaseFourth.promise
+    }
+    return deliver(input)
+  }
+  const inFlight = [service.followup(run.id, first)]
+  const stop = service.activate()
+  let closing
+  try {
+    await entered.promise
+    inFlight.push(service.followup(run.id, second), service.followup(run.id, third), service.followup(run.id, fourth))
+    const visible = await service.get(run.id)
+    const cancelled = visible.routes[0].dispatches.find(dispatch => dispatch.broadcastId === second.clientRequestId)
+    assert.deepEqual(attempts, [first.text])
+    await service.cancel(run.id, route.id, cancelled.id)
+    await service.setWorkbenchWindowAttached(run.id, route.id, false)
+    release.resolve()
+    await Promise.all(inFlight)
+    assert.deepEqual(attempts, [first.text], 'neither cancelled nor detached targets may be sent')
+    await service.setWorkbenchWindowAttached(run.id, route.id, true)
+    inFlight.push(service.followup(run.id, fourth))
+    await fourthEntered.promise
+    let closed = false
+    closing = stop().then(() => {closed = true})
+    await Promise.resolve()
+    assert.equal(closed, false, 'shutdown drains an in-flight broadcast receipt')
+  } finally {
+    release.resolve()
+    releaseFourth.resolve()
+    await Promise.all(inFlight)
+    await (closing ?? stop())
+  }
+  assert.deepEqual(attempts, [first.text, fourth.text])
+  const after = (await service.store.read()).runs.find(saved => saved.id === run.id).routes[0].dispatches
+  assert.equal(after.find(dispatch => dispatch.broadcastId === second.clientRequestId).phase, 'cancelled')
+  assert.equal(after.find(dispatch => dispatch.broadcastId === third.clientRequestId).phase, 'not-sent')
+  assert.equal(after.find(dispatch => dispatch.broadcastId === fourth.clientRequestId).phase, 'queued')
+})
+
 test('resumes an uncertain target on its original request id when the original admission never completed', async (t) => {
   const { fake, service, input, options } = await fixture(t)
   const run = await settledStart(service, input)
@@ -2456,8 +3509,8 @@ test('keeps a locally cancelled reservation stopped until the original target is
   assert.equal(fake.deliveries.length, initialSends + 1)
 })
 
-test('a cancelled-before-admission dispatch keeps its flag through an uncertain reset and is never duplicated', async (t) => {
-  const { fake, service, input } = await fixture(t)
+test('retries a cancelled reservation through a timeout and restart on the original request id', async (t) => {
+  const { fake, service, input, options } = await fixture(t)
   const run = await settledStart(service, input)
   const route = run.routes[0]
   const submission = { clientRequestId: 'cancel-flag-survives', routeIds: [route.id], text: 'Reserved text' }
@@ -2471,18 +3524,28 @@ test('a cancelled-before-admission dispatch keeps its flag through an uncertain 
   assert.equal(cancelled.cancelledBeforeAdmission, true)
   assert.equal(fake.deliveries.length, initialSends)
 
-  // Explicit retry of the original target: because the flag survived, the SAME requestId is
-  // resent (never a fresh one), so no duplicate reservation is created.
-  const retried = await service.retryBroadcastTarget(run.id, submission.clientRequestId, route.id, dispatch.id)
-  const after = retried.routes[0].dispatches
-  assert.equal(after.length, reserved.routes[0].dispatches.length, 'retry must not append a duplicate dispatch')
-  assert.equal(after.at(-1).requestId, dispatch.requestId, 'flag must survive so the same request id is reused')
-  assert.equal(after.at(-1).phase, 'queued')
+  fake.admission.set(route.title, 'timeout')
+  const timedOut = await service.retryBroadcastTarget(run.id, submission.clientRequestId, route.id, dispatch.id)
+  assert.equal(timedOut.routes[0].dispatches.at(-1).phase, 'uncertain')
+  assert.equal(timedOut.routes[0].dispatches.at(-1).cancelledBeforeAdmission, undefined)
   assert.equal(fake.deliveries.length, initialSends + 1)
 
+  // A legacy installation can have persisted the cancellation flag after this timeout.
+  await service.store.update(db => {
+    db.runs.find(value => value.id === run.id).routes[0].dispatches.at(-1).cancelledBeforeAdmission = true
+  })
+  const restarted = new ComparisonService({}, options)
+  fake.admission.delete(route.title)
+  const retried = await restarted.retryBroadcastTarget(run.id, submission.clientRequestId, route.id, dispatch.id)
+  const after = retried.routes[0].dispatches
+  assert.equal(after.length, reserved.routes[0].dispatches.length, 'retry must not append a duplicate dispatch')
+  assert.equal(after.at(-1).requestId, dispatch.requestId)
+  assert.equal(after.at(-1).phase, 'queued')
+  assert.equal(fake.deliveries.length, initialSends + 2)
+
   // A second retry on an already-accepted window is a no-op (idempotent).
-  await service.retryBroadcastTarget(run.id, submission.clientRequestId, route.id, dispatch.id)
-  assert.equal(fake.deliveries.length, initialSends + 1, 'accepted windows are not resent')
+  await restarted.retryBroadcastTarget(run.id, submission.clientRequestId, route.id, dispatch.id)
+  assert.equal(fake.deliveries.length, initialSends + 2, 'accepted windows are not resent')
 })
 
 test('adds independent candidates while the original mainline and its official children keep running', async (t) => {
@@ -2516,7 +3579,6 @@ test('adds independent candidates while the original mainline and its official c
   assert.equal(chosen.run.selection.routeId,'mainline')
   assert.equal((await service.list(sourceId)).continuationSessionId,sourceId)
   assert.deepEqual(fake.source.events,original,'choosing mainline must not send, cancel, restart or change its permissions')
-  assert.deepEqual(fake.implementations,[])
 })
 
 test('a running child does not block new windows; the original result waits for verified child completion', async (t) => {
@@ -2749,10 +3811,16 @@ test('a workbench keeps its sessions, common Git start and history while adding 
   begin(fake.session(first.sessionId), 'Keep the original conversation', 'first-workbench-message')
   end(fake.session(first.sessionId), 'Original answer')
   await service.get(original.id)
+  const originalIds = original.routes.map(route => route.id)
+  const preview = await service.previewWorkbenchResize(original.id, 'triple', originalIds)
+  assert.equal(preview.git?.originalCommit, original.baseCommit)
+  assert.equal(preview.git?.latestCommit, original.baseCommit)
   const [added, repeated] = await Promise.all([
-    service.addWorkbenchWindow(original.id, 'same-click'), service.addWorkbenchWindow(original.id, 'same-click'),
+    service.resizeWorkbench(original.id, 'triple', originalIds, []),
+    service.resizeWorkbench(original.id, 'triple', originalIds, []),
   ])
-  assert.equal(added.id, repeated.id)
+  assert.equal(added.layout, 'triple')
+  assert.deepEqual(repeated.routes.map(route => route.id), added.routes.map(route => route.id))
   const expanded = await service.get(original.id)
   const third = expanded.routes[2]
   assert.deepEqual(expanded.routes.slice(0, 2).map(route => route.sessionId), [first.sessionId, second.sessionId])
@@ -2800,7 +3868,168 @@ test('a workbench keeps its sessions, common Git start and history while adding 
   assert.equal(group.layout, 'dual')
   assert.deepEqual(group.members.map(member => member.sessionId), [first.sessionId, third.sessionId])
   assert.equal(await readFile(join(second.cwd, 'README.md'), 'utf8'), 'common original\n')
+
+  const pair = [first.id, third.id]
+  const localNotes = join(first.cwd, 'notes-local.txt')
+  await writeFile(localNotes, 'keep the uncommitted changes\n')
+  assert.deepEqual(await again.previewWorkbenchResize(original.id, 'single', pair), {})
+  await assert.rejects(again.resizeWorkbench(original.id, 'single', pair, []), {code: 'bad-request'})
+  await assert.rejects(again.resizeWorkbench(original.id, 'single', [third.id, second.id], [second.id]), {code: 'bad-state'})
+  const single = await again.resizeWorkbench(original.id, 'single', pair, [first.id])
+  assert.equal(single.layout, 'single')
+  assert.deepEqual(single.routes.filter(route => !route.detachedAt).map(route => route.sessionId), [third.sessionId])
+  assert.deepEqual(await again.resizeWorkbench(original.id, 'single', pair, [first.id]), single)
+  const reopenedSingle = new ComparisonService({}, options)
+  const [singleGroup] = await reopenedSingle.workbenches(cwd)
+  assert.equal(singleGroup.layout, 'single')
+  assert.deepEqual(singleGroup.members.map(member => member.sessionId), [third.sessionId])
+  assert.equal(await readFile(localNotes, 'utf8'), 'keep the uncommitted changes\n')
+  assert.equal(git('-C', first.cwd, 'branch', '--show-current'), first.branch)
+  assert.ok(fake.session(first.sessionId).events.some(event => JSON.stringify(event).includes('Original answer')))
+  const addedBack = await reopenedSingle.setWorkbenchWindowAttached(original.id, first.id, true)
+  assert.equal(addedBack.layout, 'dual')
+  assert.deepEqual(addedBack.routes.filter(route => !route.detachedAt).map(route => route.sessionId), [first.sessionId, third.sessionId])
+  const removedByWindowControl = await reopenedSingle.setWorkbenchWindowAttached(original.id, first.id, false)
+  assert.equal(removedByWindowControl.layout, 'single')
+  await assert.rejects(reopenedSingle.setWorkbenchWindowAttached(original.id, third.id, false), {code: 'bad-state'})
   assert.equal(fake.deliveries.length, 0)
+})
+
+for (const choice of ['latest', 'original']) {
+  test(`expanding from the ${choice} Git commit adds four windows and preserves the originals`, async (t) => {
+    const {cwd, fake, service, options, git} = await fixture(t)
+    const opened = await service.openStandalone({nativeWorkbench: true, requireGitChoice: true, layout: 'dual',
+      clientRequestId: `expansion-base-${choice}`, cwd})
+    const original = await service.get(opened.id)
+    const ids = original.routes.map(route => route.id)
+    const existing = original.routes.map(({id, sessionId, cwd, branch, workspaceSnapshot}) =>
+      ({id, sessionId, cwd, branch, workspaceSnapshot}))
+    const commitSource = async (contents) => {
+      await writeFile(join(cwd, 'README.md'), contents)
+      git('add', 'README.md')
+      git('-c', 'user.name=Test', '-c', 'user.email=test@example.org', '-c', 'commit.gpgSign=false', 'commit', '-qm', 'Advance source')
+      return git('rev-parse', 'HEAD')
+    }
+    let committedContent = 'latest committed work\n'
+    let latest = await commitSource(committedContent)
+    let checkoutHead = latest
+    await writeFile(join(cwd, 'README.md'), 'new uncommitted work\n')
+    const creationCount = fake.createAttempts.length
+    const assertNoExpansion = async (worktreesBefore) => {
+      assert.equal(fake.createAttempts.length, creationCount)
+      assert.equal(git('worktree', 'list', '--porcelain'), worktreesBefore)
+      assert.deepEqual((await service.get(original.id)).routes.map(route => route.id), ids)
+    }
+    const worktreesBeforePreview = git('worktree', 'list', '--porcelain')
+    let preview = await service.previewWorkbenchResize(original.id, 'hexa', ids)
+    assert.deepEqual(preview.git, {originalCommit: original.baseCommit, latestCommit: latest, branch: 'main', dirty: true})
+    await assertNoExpansion(worktreesBeforePreview)
+    if (choice === 'latest') {
+      committedContent = 'another committed change after preview\n'
+      latest = await commitSource(committedContent)
+      await writeFile(join(cwd, 'README.md'), 'new uncommitted work\n')
+      const worktreesAfterCommit = git('worktree', 'list', '--porcelain')
+      await assert.rejects(service.resizeWorkbench(original.id, 'hexa', ids, [],
+        {choice, commit: preview.git.latestCommit}), {code: 'stale'})
+      await assertNoExpansion(worktreesAfterCommit)
+
+      git('switch', '-qc', 'unrelated')
+      checkoutHead = await commitSource('different branch checked out in the source directory\n')
+      assert.notEqual(checkoutHead, latest)
+      await writeFile(join(cwd, 'README.md'), 'new uncommitted work\n')
+      preview = await service.previewWorkbenchResize(original.id, 'hexa', ids)
+      assert.deepEqual(preview.git, {originalCommit: original.baseCommit, latestCommit: latest, branch: 'main', dirty: true})
+    }
+    const chosenCommit = choice === 'latest' ? preview.git.latestCommit : preview.git.originalCommit
+    await service.resizeWorkbench(original.id, 'hexa', ids, [], {choice, commit: chosenCommit})
+    const expanded = await service.get(original.id)
+    assert.equal(expanded.layout, 'hexa')
+    assert.equal(expanded.baseCommit, original.baseCommit)
+    assert.equal(expanded.snapshotId, original.snapshotId)
+    assert.deepEqual(expanded.routes.slice(0, 2).map(({id, sessionId, cwd, branch, workspaceSnapshot}) =>
+      ({id, sessionId, cwd, branch, workspaceSnapshot})), existing)
+    assert.equal(expanded.routes.length, 6)
+    assert.equal(fake.createAttempts.length, creationCount + 4)
+    for (const route of expanded.routes.slice(0, 2)) {
+      assert.equal(execFileSync('git', ['-C', route.cwd, 'rev-parse', 'HEAD'], {encoding: 'utf8'}).trim(), original.baseCommit)
+    }
+    const restarted = new ComparisonService({}, options)
+    const saved = await restarted.get(original.id)
+    for (const route of saved.routes.slice(2)) {
+      assert.equal((route.workspaceSnapshot ?? saved.snapshot).baseCommit, chosenCommit)
+      assert.equal(execFileSync('git', ['-C', route.cwd, 'rev-parse', 'HEAD'], {encoding: 'utf8'}).trim(), chosenCommit)
+      assert.equal(await readFile(join(route.cwd, 'README.md'), 'utf8'), choice === 'latest' ? committedContent : 'common original\n')
+    }
+    assert.equal(git('rev-parse', 'refs/heads/main'), latest)
+    assert.equal(git('rev-parse', 'HEAD'), checkoutHead)
+    assert.equal(await readFile(join(cwd, 'README.md'), 'utf8'), 'new uncommitted work\n')
+    assert.equal(fake.deliveries.length, 0)
+  })
+}
+
+test('repeated expansion reuses one committed inventory and saves only references on its windows', async (t) => {
+  const {root, cwd, service, git, options} = await fixture(t)
+  let run = await service.get((await service.openStandalone({nativeWorkbench: true, requireGitChoice: true,
+    layout: 'dual', clientRequestId: 'audit-shared-committed-inventory', cwd})).id)
+  const original = run.routes.map(route => route.id)
+  await writeFile(join(cwd, 'README.md'), 'one new committed version\n')
+  git('add', 'README.md')
+  git('-c', 'user.name=Test', '-c', 'user.email=test@example.org', '-c', 'commit.gpgSign=false', 'commit', '-qm', 'Advance once')
+  const commit = git('rev-parse', 'HEAD')
+  for (let cycle = 0; cycle < 3; cycle++) {
+    await service.resizeWorkbench(run.id, 'hexa', original, [], {choice: 'latest', commit})
+    run = await service.get(run.id)
+    const attached = run.routes.filter(route => !route.detachedAt).map(route => route.id)
+    run = await service.resizeWorkbench(run.id, 'dual', attached, attached.slice(2))
+  }
+  const data = join(root, 'dsh-home', 'plugin-data', 'dsh-multipane')
+  assert.equal((await readdir(join(data, 'comparison', 'snapshots'))).length, 2)
+  const disk = JSON.parse(await readFile(join(data, 'comparisons', 'state.json'), 'utf8')).runs.find(item => item.id === run.id)
+  const added = disk.routes.slice(2)
+  assert.equal(added.length, 12)
+  const reference = added[0].workspaceSnapshot.committedSnapshotRef
+  assert.match(reference, /^committed-[a-f0-9]{64}$/)
+  assert.ok(added.every(route => JSON.stringify(route.workspaceSnapshot) === JSON.stringify({committedSnapshotRef: reference})))
+  const reopened = await new ComparisonService({}, options).get(run.id)
+  assert.ok(reopened.routes.slice(2).every(route => route.workspaceSnapshot.id === reference && route.workspaceSnapshot.baseCommit === commit))
+})
+
+test('dismissing a workbench leaves the native queue of detached sessions alone', async (t) => {
+  const {cwd, fake, service} = await fixture(t)
+  const run = await service.get((await service.openStandalone({nativeWorkbench: true, layout: 'triple',
+    clientRequestId: 'dismiss-leaves-detached-queue', cwd})).id)
+  const targets = run.routes.slice(1)
+  for (const route of targets) fake.session(route.sessionId).model = modelA
+  const dispatched = await service.followup(run.id, {clientRequestId: 'queued-before-detach',
+    routeIds: targets.map(route => route.id), text: 'already queued'})
+  assert.ok(dispatched.routes.slice(1).every(route => route.dispatches.at(-1).phase === 'queued'))
+  await service.setWorkbenchWindowAttached(run.id, targets[0].id, false)
+  const after = await service.dismiss(run.id)
+  assert.equal(after.routes[1].dispatches.at(-1).phase, 'queued')
+  assert.equal(after.routes[2].dispatches.at(-1).phase, 'cancelled')
+})
+
+test('window display order persists across restart, resize, and adding back detached windows', async (t) => {
+  const {cwd, service, options, git} = await fixture(t)
+  const run = await service.openStandalone({nativeWorkbench: true, requireGitChoice: true, layout: 'triple',
+    clientRequestId: 'pane-order-test', cwd})
+  const original = await service.get(run.id)
+  const [a, b, c] = original.routes.map(route => route.id)
+  const worktrees = git('worktree', 'list', '--porcelain')
+  await assert.rejects(service.reorderWorkbenchWindows(run.id, [c, c, b], [a, b, c]), {code: 'bad-request'})
+  const sorted = await service.reorderWorkbenchWindows(run.id, [c, b, a], [a, b, c])
+  assert.deepEqual(sorted.windowOrder, [c, b, a])
+  assert.deepEqual(sorted.routes, original.routes)
+  await assert.rejects(service.reorderWorkbenchWindows(run.id, [a, c, b], [a, b, c]), {code: 'stale'})
+  const restarted = new ComparisonService({}, options)
+  assert.deepEqual((await restarted.get(run.id)).windowOrder, [c, b, a])
+  // Resize still validates canonical membership while the UI uses the display order.
+  await restarted.resizeWorkbench(run.id, 'dual', [a, b, c], [b])
+  await restarted.reorderWorkbenchWindows(run.id, [a, c], [c, a])
+  const reattached = await restarted.setWorkbenchWindowAttached(run.id, b, true)
+  assert.deepEqual(reattached.windowOrder, [a, b, c])
+  assert.deepEqual(reattached.routes.map(route => route.sessionId), original.routes.map(route => route.sessionId))
+  assert.equal(git('worktree', 'list', '--porcelain'), worktrees)
 })
 
 test('layout settings only edit the targeted slot and older native events cannot override a clear', async (t) => {
@@ -2929,10 +4158,11 @@ test('per-window choices use the project, borrow a linked worktree, or create a 
 
   await service.dismiss(run.id)
   const cleanup = await service.previewCleanup(run.id)
-  assert(cleanup.items.every(item => !item.canRemove), 'explicitly chosen directories are never reclaimed')
-  await assert.rejects(service.cleanup(run.id, cleanup.fingerprint), badState)
+  assert.deepEqual(cleanup.items.filter(item => item.canRemove).map(item => item.routeId), [createdRoute.id])
+  const recovered = await service.cleanup(run.id, cleanup.fingerprint)
+  assert.ok(recovered.routes.find(route => route.id === createdRoute.id).quarantinePath)
   assert.equal(await readFile(join(borrowed, 'user-note.txt'), 'utf8'), 'preexisting untracked note\n')
-  assert.equal(git('-C', createdRoute.cwd, 'branch', '--show-current'), 'codex/named-checkout')
+  assert.equal(git('rev-parse', createdRoute.branch), git('rev-parse', 'codex/borrowed'))
 })
 
 test('an idle window can bind a different worktree and retains its original session once messages exist', async (t) => {
@@ -2974,7 +4204,7 @@ test('a failed worktree switch preserves the idle window and reuses its allocate
   const opened = await service.openStandalone({ clientRequestId: 'failed-worktree-switch', cwd, mode: 'plan', slots: [slots[0]] })
   const before = (await service.get(opened.id)).routes[0]
   const choice = { mode: 'create', branch: 'codex/occupied', directoryName: 'recovered-checkout' }
-  await assert.rejects(service.setWorktree(opened.id, before.id, choice), /codex\/occupied/)
+  await assert.rejects(service.setWorktree(opened.id, before.id, choice), /工作树分支已存在/)
   const conflicted = (await service.get(opened.id)).routes[0]
   assert.equal(conflicted.sessionId, before.sessionId)
   assert.equal(conflicted.cwd, before.cwd)
@@ -3187,24 +4417,63 @@ test('workspace selection uses the current project and never silently creates a 
   assert.deepEqual(await authoritative.projects(),[{path:other,name:'测试项目'}])
   assert.equal((await authoritative.prepareStandalone(undefined,sourceId)).source.cwd,other)
   assert.equal((await authoritative.prepareStandalone(cwd,sourceId)).source.cwd,cwd)
-  const settings=await service.settings()
-  await service.saveSettings({...settings,workspaceSource:'fixed',fixedWorkspace:other})
-  assert.equal((await service.settings()).startMaximized,false)
-  assert.equal((await service.prepareStandalone(undefined,sourceId)).source.cwd,other)
+  const suggested = await authoritative.prepareStandalone(undefined, undefined, true, true)
+  assert.equal(suggested.source.cwd, other)
+  assert.equal(suggested.workspaceRequired, true)
+  await assert.rejects(authoritative.openStandalone({clientRequestId: 'implicit-project', nativeWorkbench: true, layout: 'dual'}), {code: 'workspace-required'})
+  await authoritative.store.update(db => { db.settings.standaloneCwd = cwd })
+  const recent = await authoritative.prepareStandalone(undefined, undefined, true, true)
+  assert.equal(recent.source.cwd, cwd)
+  assert.equal(recent.workspaceRequired, true)
+  assert.equal((await authoritative.prepareStandalone(cwd, undefined, true, true)).workspaceRequired, false)
   assert.equal((await service.prepareStandalone(undefined,undefined,true)).workspaceRequired,true)
   assert.equal((await authoritative.prepareStandalone(undefined,sourceId,true)).source.cwd,other)
   assert.equal((await authoritative.prepareStandalone(cwd,sourceId,true)).source.cwd,cwd)
   await assert.rejects(service.openStandalone({clientRequestId:'missing-layout-project',layout:'dual'}), e=>e.code==='workspace-required')
-  await service.saveSettings({...await service.settings(),workspaceSource:'ask'})
-  assert.equal((await service.prepareStandalone(undefined,sourceId)).workspaceRequired,true)
   await assert.rejects(service.prepareStandalone(join(root,'does-not-exist')),e=>e.code==='bad-request')
   assert.equal(fake.createAttempts.length,0,'directory inspection never creates sessions')
+})
+
+test('older launch settings are normalized without redirecting projects or losing saved preferences', async t => {
+  const {cwd, root, service, options} = await fixture(t)
+  const oldDirectory = join(root, 'old-project')
+  await mkdir(oldDirectory)
+  const statePath = join(service.store.directory, 'state.json')
+  const oldState = JSON.parse(await readFile(statePath, 'utf8'))
+  Object.assign(oldState.settings, {
+    workspaceSource: 'fixed', fixedWorkspace: oldDirectory, startMaximized: true, agentAutoLayout: 'triple',
+    standaloneCwd: oldDirectory, layoutModels: {dual: [modelA, null]}, taskWindowCount: 4,
+  })
+  const raw = JSON.stringify(oldState)
+  await writeFile(statePath, raw)
+
+  const restarted = new ComparisonService({}, options)
+  const settings = await restarted.settings()
+  assert.equal(settings.agentAutoLayout, 'direct')
+  const retired = ['workspaceSource', 'fixedWorkspace', 'startMaximized']
+  assert.ok(retired.every(key => !(key in settings)))
+  assert.equal(await readFile(statePath, 'utf8'), raw, 'reading settings does not rewrite an older state file')
+  const contextual = await restarted.prepareStandalone(undefined, sourceId)
+  assert.equal(contextual.source.cwd, cwd)
+  assert.equal(contextual.workspaceRequired, true)
+  const suggested = await restarted.prepareStandalone(undefined, undefined, true, true)
+  assert.equal(suggested.source.cwd, oldDirectory)
+  assert.equal(suggested.workspaceRequired, true, 'a recently used project is only a suggestion')
+
+  await restarted.saveSettings({...oldState.settings, fixedWorkspace: 'old relative path', startupBehavior: 'resume'})
+  const saved = JSON.parse(await readFile(statePath, 'utf8')).settings
+  assert.ok(retired.every(key => !(key in saved)))
+  assert.equal(saved.agentAutoLayout, 'direct')
+  assert.equal(saved.startupBehavior, 'resume')
+  assert.equal(saved.standaloneCwd, oldDirectory)
+  assert.deepEqual(saved.layoutModels, {dual: [modelA, null]})
+  assert.equal(saved.taskWindowCount, 4)
 })
 
 test('independent and task presets, empty test commands and frozen worktree preferences survive settings updates', async (t) => {
   const {cwd,service,input,fake}=await fixture(t)
   const config={automatic:'explicit',defaultPresetId:'solo',standalonePresetId:'solo',taskPresetId:'task',stopOthersOnSelect:false,
-    startupBehavior:'preset',workspaceSource:'context',defaultLayout:'triple',startMaximized:false,
+    startupBehavior:'preset',defaultLayout:'triple',
     worktree:{location:'adjacent',nameTemplate:'{project}-{window}-{date}',branchPrefix:'codex/review'},
     presets:[{id:'solo',name:'独立',mode:'plan',slots:[slots[0]],testCommand:'old-marker'},
       {id:'task',name:'任务内',mode:'plan',slots:[slots[1]],testCommand:'task-marker'}]}
@@ -3269,7 +4538,6 @@ test('continues a finished shared plan in an isolated working tree without resta
   fake.complete(route.sessionId,sent.routes[0].dispatches[0].requestId,'Completed independent plan')
   const [original] = (await service.get(run.id)).routes
   await service.select(run.id, original.id, original.result.id)
-  await assert.rejects(service.implement(run.id, original.id),e=>e.code==='unavailable')
   const planEvents = await fake.native.readEvents(route.sessionId)
   const restored = await service.restore(run.id, original.id, original.result.id, true)
   const [independent] = restored.routes
@@ -3281,17 +4549,13 @@ test('continues a finished shared plan in an isolated working tree without resta
   assert.deepEqual(independent.result.replies,original.result.replies)
   assert.deepEqual(fake.session(independent.sessionId).events,planEvents.slice(0, original.result.endSeq + 1))
   assert.equal(fake.createAttempts.at(-1).restoredPlan,true)
-  assert.equal(fake.deliveries.length,1,'no prompt is sent until the user authorizes implementation')
+  assert.equal(fake.deliveries.length,1,'restoring a plan does not send a prompt')
   assert.equal((await service.restore(run.id, original.id, original.result.id, true)).id,restored.id)
-  const implementation = await service.implement(restored.id,independent.id)
-  assert.equal(implementation.run.routes[0].implementationEnabled,true)
-  assert.equal(fake.deliveries.at(-1).sessionId,independent.sessionId)
-  assert.deepEqual(fake.implementations,[{id:independent.sessionId,path:independent.cwd}])
   assert.deepEqual(await readFile(join(cwd,'.git','index')),index)
   assert.deepEqual(await fake.native.readEvents(route.sessionId),planEvents)
 })
 
-test('non-Git project discussion reads the chosen directory and cannot escalate to shared writes', async (t) => {
+test('non-Git project discussion preserves the chosen directory during cleanup preview', async (t) => {
   const {root,service,fake}=await fixture(t)
   const cwd=join(root,'notes');await mkdir(cwd);await writeFile(join(cwd,'context.md'),'User project context')
   const opened=await service.openStandalone({clientRequestId:'non-git',cwd,mode:'plan',slots:[slots[0]],testCommand:'verify-marker'})
@@ -3304,8 +4568,6 @@ test('non-Git project discussion reads the chosen directory and cannot escalate 
   fake.complete(run.routes[0].sessionId,sent.routes[0].dispatches[0].requestId,'Discussion result')
   const result=await service.get(run.id)
   await service.select(run.id,result.routes[0].id,result.routes[0].result.id)
-  await assert.rejects(service.implement(run.id,run.routes[0].id),e=>e.code==='unavailable')
-  assert.equal(fake.implementations.length,0)
   const cleanup=await service.previewCleanup(run.id)
   assert(cleanup.items.every(item=>!item.canRemove))
   assert.equal(await readFile(join(cwd,'context.md'),'utf8'),'User project context')
@@ -3327,7 +4589,13 @@ test('discarding all windows persists the decision and permits safe recycling wi
   assert.equal(preview.items.filter(item=>item.canRemove).length,2)
   const cleaned=await service.cleanup(run.id,preview.fingerprint)
   assert(cleaned.routes.every(route=>route.cleanedAt))
-  assert.deepEqual((await service.list('', 'standalone')).runs, [])
+  const restarted = new ComparisonService({}, {native: fake.native})
+  assert.deepEqual((await restarted.list('', 'standalone')).runs.map(item => item.id), [run.id])
+  const recoveryGroup = (await restarted.workbenches()).find(group => group.id === run.id)
+  assert.equal(recoveryGroup.dismissedAt, discarded.dismissedAt)
+  assert.equal(recoveryGroup.canForget, false)
+  const recovery = await restarted.previewCleanup(run.id)
+  assert.equal(recovery.items.filter(item => item.canRestore).length, 2)
   assert.equal(fake.deliveries.length,0,'discard and cleanup never send an agent request')
 })
 
@@ -3335,8 +4603,8 @@ test('unavailable saved models do not block other preferences but cannot start a
   const {cwd,service,fake}=await fixture(t)
   const settings={automatic:'explicit',defaultPresetId:'offline',stopOthersOnSelect:false,
     presets:[{id:'offline',name:'暂不可用',mode:'plan',slots:[{...slots[0],model:{provider:'removed',model:'missing'}}]}]}
-  const saved=await service.saveSettings({...settings,workspaceSource:'fixed',fixedWorkspace:cwd})
-  assert.equal(saved.fixedWorkspace,cwd)
+  const saved=await service.saveSettings({...settings,taskWindowCount:3})
+  assert.equal(saved.taskWindowCount,3)
   await assert.rejects(service.openStandalone({clientRequestId:'offline-preset',cwd}))
   assert.equal(fake.createAttempts.length,0)
 })
@@ -3373,6 +4641,29 @@ async function taskAdoptionFixture(t, {noGit = false, code = false} = {}) {
   return {...state, run, route, result, reply}
 }
 
+test('DSH task handoff cannot reuse an unselected prior reply after another window was adopted', async t => {
+  const {fake, service: shared, options, run, route: a, result: resultA} = await taskAdoptionFixture(t)
+  const service = new ComparisonService(shared.ctx, {...options, directWorktreeCleanupOnly: true})
+  const b = run.routes[2]
+  fake.session(b.sessionId).model = modelB
+  const resultB = await completePlan(service, fake, run.id, b, 'task-selection-boundary', 'Choose B in this round')
+  const before = await service.previewTaskAdoption(run.id, a.id, resultA.id, false)
+  assert.equal(before.canApply, true, before.reason)
+  const selected = await service.select(run.id, b.id, resultB.id, true, undefined, null)
+  const blocked = await service.previewTaskAdoption(run.id, a.id, resultA.id, false)
+  assert.equal(blocked.canApply, false)
+  assert.match(blocked.reason, /本轮未采纳/)
+  await assert.rejects(service.confirmTaskAdoption(run.id, a.id, resultA.id, before.fingerprint), {code: 'stale-preview'})
+
+  const same = await service.previewTaskAdoption(run.id, b.id, resultB.id, false)
+  assert.equal(same.canApply, true, same.reason)
+  const handoff = await service.confirmTaskAdoption(run.id, b.id, resultB.id, same.fingerprint)
+  assert.equal(handoff.confirmed, true)
+  assert.equal(handoff.run.selection.routeId, 'mainline')
+  assert.notEqual(handoff.run.selection.decisionId, selected.run.selection.decisionId)
+  assert.ok(handoff.run.selection.replyBoundaries.find(item => item.sessionId === a.sessionId))
+})
+
 test('task adoption silently records a no-Git result exactly once without starting a turn or queueing a message', async t => {
   const {cwd, fake, service, options, run, route, result, reply} = await taskAdoptionFixture(t, {noGit: true})
   const calls = fake.deliveries.length
@@ -3383,7 +4674,7 @@ test('task adoption silently records a no-Git result exactly once without starti
   assert.equal(preview.targetSessionId, sourceId)
   assert.equal(preview.reply, reply)
   assert.equal((await service.get(run.id)).selection, undefined, 'preview must not change the continuation')
-  await assert.rejects(service.previewTaskAdoptionCleanup(run.id), badState)
+  await assert.rejects(service.previewTaskAdoptionRecovery(run.id), badState)
   const accepted = await service.confirmTaskAdoption(run.id, route.id, result.id, preview.fingerprint)
   assert.equal(accepted.confirmed, true)
   assert.equal(accepted.sessionId, sourceId)
@@ -3397,15 +4688,17 @@ test('task adoption silently records a no-Git result exactly once without starti
     'adoption does not create a user message, assistant reply, inbox entry or model turn')
   assert.deepEqual(fake.source.queue, [])
   assert.ok(handoff.text.includes(reply), 'the selected original reply survives handoff')
-  assert.ok(!handoff.text.includes('请按已采用的方案在当前工作树实施并验证'), 'adoption is not the old implementation prompt')
-  assert.equal(fake.implementations.length, 0)
   await assert.rejects(readdir(join(cwd, '.git')), {code: 'ENOENT'})
   const restarted = new ComparisonService({}, options)
-  const again = await restarted.confirmTaskAdoption(run.id, route.id, result.id, preview.fingerprint)
+  const retryPreview = await restarted.previewTaskAdoption(run.id, route.id, result.id)
+  assert.equal(retryPreview.fingerprint, preview.fingerprint)
+  assert.equal(retryPreview.cleanup, undefined)
+  const again = await restarted.confirmTaskAdoption(run.id, route.id, result.id, retryPreview.fingerprint)
   assert.equal(again.confirmed, true)
   assert.equal(fake.deliveries.length, calls)
   assert.equal(fake.contextRecords.length, 1, 'restart/retry does not duplicate an accepted context record')
   assert.equal(fake.source.events.filter(event => event.type === 'plugin:dsh-multipane/adoption-context').length, 1)
+  await assert.rejects(restarted.previewTaskAdoptionRecovery(run.id), badState)
   assert.equal((await restarted.list(sourceId)).continuationSessionId, sourceId)
 })
 
@@ -3425,7 +4718,6 @@ test('task adoption keeps every window after a context flush failure and retries
   assert.equal(uncertain.run.selection, undefined)
   assert(uncertain.run.routes.every(item => !item.cleanedAt && !item.purgedAt))
   assert.ok(uncertain.run.taskAdoption, 'a failed flush retains the request ID for reconciliation')
-  await assert.rejects(service.previewTaskAdoptionCleanup(run.id), badState)
   const restarted = new ComparisonService({}, options)
   const retried = await restarted.confirmTaskAdoption(run.id, route.id, result.id, preview.fingerprint)
   assert.equal(retried.confirmed, true)
@@ -3437,7 +4729,7 @@ test('task adoption keeps every window after a context flush failure and retries
   assert.deepEqual(fake.source.queue, [])
 })
 
-test('task adoption refuses to acknowledge a failed context flush after the mainline starts a newer turn', async t => {
+test('task adoption verifies durable context before resuming a failed handoff after a newer turn', async t => {
   const {fake, service, options, run, route, result} = await taskAdoptionFixture(t)
   const preview = await service.previewTaskAdoption(run.id, route.id, result.id)
   const record = fake.native.recordAdoptionContext
@@ -3454,7 +4746,65 @@ test('task adoption refuses to acknowledge a failed context flush after the main
   assert.equal(outcome.run.selection, undefined)
   assert.equal(fake.contextRecords.length, 1, 'a newer mainline turn needs review even if the old context event exists')
   assert(fake.deliveries.every(input => input.sessionId !== sourceId))
-  await assert.rejects(restarted.previewTaskAdoptionCleanup(run.id), badState)
+  const reviewed = await restarted.previewTaskAdoptionRecovery(run.id)
+  assert.equal(reviewed.context, 'saved')
+  assert.equal(reviewed.canContinue, true, reviewed.reason)
+  await assert.rejects(restarted.resolveTaskAdoptionRecovery(run.id, 'stale', 'continue'), error => error.code === 'stale-preview')
+  const resumed = await restarted.resolveTaskAdoptionRecovery(run.id, reviewed.fingerprint, 'continue')
+  assert.equal(resumed.confirmed, true)
+  assert.equal(resumed.run.selection.routeId, 'mainline')
+  assert.ok(resumed.run.taskAdoption.confirmedAt)
+  assert.equal(fake.contextRecords.length, 1)
+  assert(fake.deliveries.every(input => input.sessionId !== sourceId))
+})
+
+test('ending a pending task handoff preserves written files and invalidates the previous confirmation', async t => {
+  const {cwd, fake, service, run, route, result, options, git} = await taskAdoptionFixture(t, {code: true})
+  const preview = await service.previewTaskAdoption(run.id, route.id, result.id)
+  const record = fake.native.recordAdoptionContext
+  fake.native.recordAdoptionContext = async () => {throw new Error('Failed before saving context')}
+  const pending = await service.confirmTaskAdoption(run.id, route.id, result.id, preview.fingerprint)
+  assert.equal(pending.confirmed, false)
+  assert.ok(pending.run.taskAdoption.codeAppliedAt)
+  const restarted = new ComparisonService({}, options)
+  fake.native.recordAdoptionContext = record
+  const ready = await restarted.previewTaskAdoptionRecovery(run.id)
+  assert.equal(ready.code, 'applied')
+  assert.equal(ready.context, 'missing')
+  assert.equal(ready.canContinue, true, ready.reason)
+  const head = git('rev-parse', 'HEAD')
+  await writeFile(join(cwd, 'README.md'), 'new user work on top\n')
+  await assert.rejects(restarted.resolveTaskAdoptionRecovery(run.id, ready.fingerprint, 'end'), error => error.code === 'stale-preview')
+  const reviewed = await restarted.previewTaskAdoptionRecovery(run.id)
+  assert.equal(reviewed.canContinue, false)
+  assert.equal(reviewed.canEnd, true)
+  const ended = await restarted.resolveTaskAdoptionRecovery(run.id, reviewed.fingerprint, 'end')
+  assert.equal(ended.run.taskAdoption, undefined)
+  assert.equal(ended.run.selection, undefined)
+  assert.deepEqual(ended.run.routes.map(item => item.sessionId), run.routes.map(item => item.sessionId))
+  assert.equal(await readFile(join(cwd, 'README.md'), 'utf8'), 'new user work on top\n')
+  assert.equal(await readFile(join(route.cwd, 'README.md'), 'utf8'), 'candidate change\n')
+  assert.equal(git('rev-parse', 'HEAD'), head)
+  assert.deepEqual(fake.contextRecords, [])
+  await assert.rejects(restarted.confirmTaskAdoption(run.id, route.id, result.id, preview.fingerprint), error => error.code === 'stale-preview')
+})
+
+test('continuing an interrupted handoff writes only the previously missing context after explicit review', async t => {
+  const {fake, service, run, route, result} = await taskAdoptionFixture(t)
+  const preview = await service.previewTaskAdoption(run.id, route.id, result.id)
+  const record = fake.native.recordAdoptionContext
+  fake.native.recordAdoptionContext = async () => {throw new Error('Failed before saving context')}
+  await service.confirmTaskAdoption(run.id, route.id, result.id, preview.fingerprint)
+  fake.native.recordAdoptionContext = record
+  begin(fake.source, 'A newer user request', 'newer-request')
+  end(fake.source, 'Newer mainline work')
+  const reviewed = await service.previewTaskAdoptionRecovery(run.id)
+  assert.equal(reviewed.context, 'missing')
+  assert.equal(reviewed.canContinue, true, reviewed.reason)
+  const resumed = await service.resolveTaskAdoptionRecovery(run.id, reviewed.fingerprint, 'continue')
+  assert.equal(resumed.confirmed, true)
+  assert.equal(fake.contextRecords.length, 1)
+  assert(fake.deliveries.every(input => input.sessionId !== sourceId))
 })
 
 test('task adoption preserves Git HEAD and index, rejects stale code, and resumes handoff after code was applied', async t => {
@@ -3482,7 +4832,6 @@ test('task adoption preserves Git HEAD and index, rejects stale code, and resume
   assert.equal(await readFile(join(cwd, 'user-note.txt'), 'utf8'), 'unrelated staged work\n')
   assert.equal(git('rev-parse', 'HEAD'), head)
   assert.deepEqual(await readFile(join(cwd, '.git', 'index')), index)
-  await assert.rejects(service.previewTaskAdoptionCleanup(run.id), badState)
   fake.native.recordAdoptionContext = record
   const restarted = new ComparisonService({}, options)
   await writeFile(join(cwd, 'README.md'), 'mainline changed while handoff was pending\n')
@@ -3508,8 +4857,6 @@ test('task adoption preserves Git HEAD and index, rejects stale code, and resume
   assert.equal(await readFile(join(cwd, 'README.md'), 'utf8'), 'candidate change\n')
   assert.equal(git('diff', '--cached', '--name-only'), 'user-note.txt')
   assert.equal(git('show', ':user-note.txt'), 'unrelated staged work')
-  const cleanup = await restarted.previewTaskAdoptionCleanup(run.id)
-  assert(!cleanup.items.some(item => item.canRemove && ['mainline', route.id].includes(item.routeId)), 'mainline and selected source remain protected')
 })
 
 test('task adoption refuses unsupported silent context before applying code and never falls back to a prompt', async t => {
@@ -3590,34 +4937,6 @@ test('task adoption refuses changed mainline files and busy subagents before mut
   assert(fake.deliveries.every(input => input.sessionId !== sourceId))
 })
 
-test('task adoption cleanup only removes confirmed unchosen worktrees and keeps their chat evidence', async t => {
-  const {cwd, fake, service, run, route, result} = await taskAdoptionFixture(t)
-  const other = (await service.get(run.id)).routes[2]
-  fake.session(other.sessionId).model = modelA
-  const otherResult = await completePlan(service, fake, run.id, other, 'other-plan', '未选方案仍保留聊天')
-  await assert.rejects(service.confirmTaskAdoptionCleanup(run.id, 'not-confirmed'), badState)
-  const preview = await service.previewTaskAdoption(run.id, route.id, result.id)
-  const accepted = await service.confirmTaskAdoption(run.id, route.id, result.id, preview.fingerprint)
-  assert.equal(accepted.confirmed, true)
-  const cleanup = await service.previewTaskAdoptionCleanup(run.id)
-  assert.deepEqual(cleanup.items.filter(item => item.canRemove).map(item => item.routeId), [other.id])
-  assert.equal(cleanup.items.find(item => item.routeId === 'mainline').canRemove, false)
-  await writeFile(join(other.cwd, 'late-file.txt'), 'new file after preview\n')
-  await assert.rejects(service.confirmTaskAdoptionCleanup(run.id, cleanup.fingerprint), {code: 'stale-preview'})
-  assert.equal(await readFile(join(other.cwd, 'late-file.txt'), 'utf8'), 'new file after preview\n')
-  await rm(join(other.cwd, 'late-file.txt'))
-  const renewed = await service.previewTaskAdoptionCleanup(run.id)
-  const cleaned = await service.confirmTaskAdoptionCleanup(run.id, renewed.fingerprint)
-  assert.deepEqual(cleaned.removed, [other.id])
-  assert.equal(cleaned.run.selection.routeId, 'mainline')
-  assert.equal(cleaned.run.routes[2].result.id, otherResult.id)
-  assert.equal(fake.session(other.sessionId).events.findLast(event => event.type === 'assistant/message').data.message.content[0].text,
-    '未选方案仍保留聊天')
-  await assert.rejects(readdir(other.cwd), {code: 'ENOENT'})
-  assert.ok((await readdir(cwd)).includes('README.md'))
-  assert.ok((await readdir(route.cwd)).includes('README.md'))
-})
-
 test('preparing an adopted worktree for native continuation never sends an implementation prompt', async t => {
   const {cwd, fake, service} = await fixture(t)
   const opened = await service.openStandalone({nativeWorkbench: true, requireGitChoice: true, layout: 'dual',
@@ -3628,14 +4947,17 @@ test('preparing an adopted worktree for native continuation never sends an imple
   const adopted = await service.select(opened.id, route.id, result.id)
   const args = [opened.id, route.id, route.sessionId, adopted.run.selection.decisionId]
   const deliveries = fake.deliveries.length
+  const creations = fake.createAttempts.length
   const events = structuredClone(fake.session(route.sessionId).events)
   const first = await service.prepareImplementation(...args)
   const repeated = await service.prepareImplementation(...args)
   assert.equal(first.run.selection.sessionId, route.sessionId)
+  assert.equal(repeated.run.selection.resultId, result.id)
+  assert.equal(repeated.run.routes[1].sessionId, route.sessionId)
   assert.equal(repeated.run.routes[1].cwd, route.cwd)
+  assert.equal(fake.createAttempts.length, creations)
   assert.equal(fake.deliveries.length, deliveries)
   assert.deepEqual(fake.session(route.sessionId).events, events)
-  assert.equal(fake.implementations.length, 0)
   assert.equal(first.run.routes[1].taskMode, 'trial')
   assert.ok(!first.run.routes[1].dispatches.some(dispatch => dispatch.purpose === 'implementation'))
 })
@@ -3643,7 +4965,14 @@ test('preparing an adopted worktree for native continuation never sends an imple
 test('task adoption previews exact unselected chats and worktrees while defaulting to preserve them', async t => {
   const {fake, service, run, route, result} = await taskAdoptionFixture(t)
   const other = run.routes[2]
+  fake.session(other.sessionId).model = modelA
+  const otherResult = await completePlan(service, fake, run.id, other, 'other-plan', '未选方案仍保留聊天')
+  const deletionProbe = t.mock.method(fake.native, 'previewAdoptionSessions')
+  const handoff = await service.previewTaskAdoption(run.id, route.id, result.id, false)
+  assert.equal(handoff.cleanup, undefined)
+  assert.equal(deletionProbe.mock.callCount(), 0)
   const preview = await service.previewTaskAdoption(run.id, route.id, result.id)
+  assert.equal(preview.fingerprint, handoff.fingerprint)
   assert.ok(preview.cleanup?.fingerprint)
   const target = preview.cleanup.items.find(item => item.routeId === other.id)
   assert.equal(target.sessionId, other.sessionId)
@@ -3653,12 +4982,40 @@ test('task adoption previews exact unselected chats and worktrees while defaulti
   assert.deepEqual(target.sessionRevisions.map(item => item.sessionId), [other.sessionId])
   assert(preview.cleanup.items.every(item => !item.canRemove || !['mainline', route.id].includes(item.routeId)))
   const original = structuredClone(fake.session(other.sessionId).events)
-  const accepted = await service.confirmTaskAdoption(run.id, route.id, result.id, preview.fingerprint)
+  const accepted = await service.confirmTaskAdoption(run.id, route.id, result.id, handoff.fingerprint)
   assert.equal(accepted.confirmed, true)
   assert.deepEqual(fake.adoptionSessionRemovals, [])
+  assert.equal(accepted.run.routes.find(item => item.id === other.id).result.id, otherResult.id)
   assert.deepEqual(fake.session(other.sessionId).events, original)
   assert.ok((await readdir(other.cwd)).includes('README.md'))
   assert.equal(accepted.run.selection.routeId, 'mainline')
+})
+
+test('changing the adopted result authorizes only the new preview’s unselected windows', async t => {
+  const {fake, service, run, route, result} = await taskAdoptionFixture(t)
+  const other = run.routes[2]
+  fake.session(other.sessionId).model = modelB
+  const alternate = await completePlan(service, fake, run.id, other, 'alternate', 'Second result')
+  const first = await service.previewTaskAdoption(run.id, route.id, result.id)
+  await service.confirmTaskAdoption(run.id, route.id, result.id, first.fingerprint)
+  const next = await service.previewTaskAdoption(run.id, other.id, alternate.id)
+  assert.deepEqual(next.cleanup.items.map(item => [item.routeId, item.canRemove]), [[route.id, true]])
+  await assert.rejects(service.confirmTaskAdoption(run.id, other.id, alternate.id, next.fingerprint, first.cleanup.fingerprint), {code: 'stale-preview'})
+  assert.equal(fake.contextRecords.length, 1)
+  const prepare = fake.native.prepareAdoptionContext
+  fake.native.prepareAdoptionContext = async () => { throw new Error('主线暂不可用') }
+  const failed = await service.confirmTaskAdoption(run.id, other.id, alternate.id, next.fingerprint, next.cleanup.fingerprint)
+  assert.equal(failed.confirmed, false)
+  assert.equal(failed.run.taskAdoption.fingerprint, first.fingerprint, 'a failed replacement preserves the accepted receipt')
+  assert.deepEqual(fake.adoptionSessionRemovals, [])
+  fake.native.prepareAdoptionContext = prepare
+  const changed = await service.confirmTaskAdoption(run.id, other.id, alternate.id, next.fingerprint, next.cleanup.fingerprint)
+  assert.equal(changed.confirmed, true, changed.warning)
+  assert.deepEqual(changed.cleanup.removed, [route.id])
+  const repeat = await service.previewTaskAdoption(run.id, other.id, alternate.id)
+  await service.confirmTaskAdoption(run.id, other.id, alternate.id, repeat.fingerprint, repeat.cleanup.fingerprint)
+  assert.equal(fake.contextRecords.length, 2)
+  assert.deepEqual(fake.adoptionSessionRemovals, [route.sessionId])
 })
 
 test('task adoption deletes only approved unselected chats and worktrees after code and context are durable', async t => {
@@ -3876,4 +5233,3278 @@ test('workbench shutdown drains an in-flight refresh before returning and starts
   await service.tick()
   assert.equal(reads, completedReads)
   assert.deepEqual(await service.store.read(), after)
+})
+
+test('forgetRun preserves a dismissed run with live worktrees or dependent history', async (t) => {
+  const {service} = await fixture(t)
+  const started = await service.start({sourceSessionId: sourceId, question, mode: 'trial', slots,
+    testCommand: 'npm test', startFrom: 'latest-completed'})
+  const live = await service.get(started.id)
+  // A run that is still working cannot be forgotten.
+  assert.ok(['preparing', 'waiting_source', 'running'].includes(live.phase), live.phase)
+  await assert.rejects(() => service.forgetRun(live.id), (error) => badState(error))
+
+  await service.dismiss(live.id)
+  await assert.rejects(() => service.forgetRun(live.id), /工作台管理的目录/)
+  assert.ok((await service.store.read()).runs.some(item => item.id === live.id))
+
+  await service.store.update(db => {
+    for (const route of db.runs.find(run => run.id === live.id).routes) {
+      route.cleanedAt = new Date().toISOString()
+      route.quarantinePath = join(route.repoRoot, '.missing-recycle-path')
+    }
+  })
+  await assert.rejects(() => service.forgetRun(live.id), /清理工作树.*恢复.*永久删除/)
+
+  const draft = await service.start({sourceSessionId: sourceId, question: '', nativeWorkbench: true})
+  await service.cancel(draft.id)
+  await service.store.update(db => { db.runs.find(run => run.id === live.id).parentRunId = draft.id })
+  await assert.rejects(() => service.forgetRun(draft.id), /后续会话或恢复记录引用/)
+})
+
+test('forgetRun waits for native conversations to settle and keeps the sessions', async (t) => {
+  const {cwd, fake, service} = await fixture(t)
+  const started = await service.openStandalone({cwd, layout: 'dual', clientRequestId: 'forget-chat', nativeWorkbench: true,
+    requireGitChoice: true, chatOnly: true})
+  const live = await service.get(started.id)
+  const sessionId = live.routes[0].sessionId
+  begin(fake.session(sessionId), 'Use the native input')
+  await service.dismiss(live.id)
+  await assert.rejects(() => service.forgetRun(live.id), /会话或子任务正在运行/)
+  end(fake.session(sessionId), 'Done')
+  await service.forgetRun(live.id)
+  await assert.rejects(() => service.get(live.id), (error) => error.code === 'not-found')
+  assert.ok((await fake.native.readOwnEvents(sessionId)).some(event => event.type === 'turn/end'))
+  await assert.rejects(() => service.forgetRun('missing-run'), (error) => error.code === 'not-found')
+})
+
+test('forgetRun still sees a managed worktree after the native session changes directory', async (t) => {
+  const {cwd, fake, service} = await fixture(t)
+  const opened = await service.openStandalone({cwd, layout: 'dual', clientRequestId: 'forget-moved', nativeWorkbench: true,
+    requireGitChoice: true})
+  const run = await service.get(opened.id)
+  const route = run.routes[1]
+  const previous = route.repoRoot
+  const session = fake.session(route.sessionId)
+  session.cwd = cwd
+  append(session, 'working-directory/change', {cwd})
+  const moved = (await service.get(run.id)).routes[1]
+  assert.equal(moved.cwd, previous)
+  assert.deepEqual(moved.observedWorkspace, {cwd, repoRoot: cwd})
+  assert.equal(moved.allocatedWorktree.path, previous)
+  await service.dismiss(run.id)
+  await assert.rejects(() => service.forgetRun(run.id), /工作台管理的目录/)
+})
+
+test('dissolving a combination preserves sessions, local files, and Git branches and transfers its managed trees', async t => {
+  const {cwd, fake, git, options, service} = await fixture(t)
+  const {archived, changes} = nativeGroupArchive(service, fake)
+  const opened = await service.openStandalone({cwd, layout: 'triple', clientRequestId: 'dissolve-owned-worktrees',
+    nativeWorkbench: true, requireGitChoice: true})
+  const run = await service.get(opened.id)
+  const [dirty, legacy] = run.routes
+  await service.setWorkbenchWindowAttached(run.id, legacy.id, false)
+  const choice = (await service.previewProjectCleanup(cwd)).items.find(item => item.routeId === legacy.id)
+  assert.equal(choice.canRemove, true, choice.reason)
+  await service.cleanupProjectWorktrees(cwd, [choice])
+  assert.equal(fake.session(legacy.sessionId).archived, true)
+
+  const changedPath = join(dirty.cwd, 'local-only.txt')
+  await writeFile(changedPath, 'uncommitted content\n')
+  const conversation = fake.session(dirty.sessionId)
+  begin(conversation, 'Keep this finished conversation')
+  end(conversation, 'Finished')
+  await service.get(run.id)
+  await service.setWorkbenchArchived(run.id, true)
+  const groupArchive = [...archived]
+  const nativeChanges = changes.length
+  const worktreesBefore = git('worktree', 'list', '--porcelain')
+  const branchesBefore = git('for-each-ref', '--format=%(refname) %(objectname)', 'refs/heads')
+
+  assert.deepEqual(await service.dissolveWorkbench(run.id), {dissolved: true})
+  assert.equal(changes.length, nativeChanges)
+  assert.deepEqual([...archived], groupArchive)
+  assert.equal(fake.session(legacy.sessionId).archived, true)
+  assert.equal(git('worktree', 'list', '--porcelain'), worktreesBefore)
+  assert.equal(git('for-each-ref', '--format=%(refname) %(objectname)', 'refs/heads'), branchesBefore)
+  assert.equal(await readFile(changedPath, 'utf8'), 'uncommitted content\n')
+  assert.equal(await readFile(join(cwd, 'README.md'), 'utf8'), 'common uncommitted work\n')
+  assert.ok((await fake.native.readOwnEvents(dirty.sessionId)).some(event => event.type === 'turn/end'))
+  assert.deepEqual(await service.workbenches(cwd, undefined, false, 'all'), [])
+
+  const restarted = new ComparisonService(service.ctx, options)
+  await assert.rejects(restarted.get(run.id), {code: 'not-found'})
+  const preview = (await restarted.previewDirectProjectCleanup(cwd)).items
+  const retained = preview.find(item => item.routeId === dirty.id)
+  assert.equal(retained.path, dirty.cwd)
+  assert.equal(retained.dirty, true)
+  assert.equal(retained.canRemove, false)
+  const recycled = preview.find(item => item.routeId === legacy.id)
+  assert.equal(recycled.state, 'recycled')
+  assert.equal(recycled.canRestore, true, recycled.reason)
+  await assert.rejects(restarted.sessionRemovalImpact(legacy.sessionId), /项目的「清理工作树」/)
+  const {recoveryKey} = await restarted.previewNativeWorktreeRecovery(legacy.sessionId)
+  assert.ok(recoveryKey)
+  await restarted.restoreNativeWorktree(legacy.sessionId, recoveryKey)
+  assert.equal(fake.session(legacy.sessionId).archived, false)
+  assert.deepEqual([...archived], groupArchive, 'restoring the recycled directory leaves the other chats archived')
+  assert.equal(await readFile(join(legacy.cwd, 'README.md'), 'utf8'), 'common original\n')
+})
+
+test('dissolving a combination respects busy sessions and the current continuation', async t => {
+  const {cwd, fake, service} = await fixture(t)
+  const opened = await service.openStandalone({cwd, layout: 'dual', clientRequestId: 'dissolve-busy',
+    nativeWorkbench: true, requireGitChoice: true, chatOnly: true})
+  const run = await service.get(opened.id)
+  const route = run.routes[0]
+  const session = fake.session(route.sessionId)
+  session.model = modelA
+  begin(session, 'Running now')
+  await assert.rejects(service.dissolveWorkbench(run.id), /会话或子任务正在运行/)
+  end(session, 'Finished native turn')
+
+  const result = await completePlan(service, fake, run.id, route, 'dissolve-active-choice', 'Keep my choice')
+  await service.select(run.id, route.id, result.id)
+  await assert.rejects(service.dissolveWorkbench(run.id), /已采纳/)
+  assert.equal((await service.get(run.id)).selection.sessionId, route.sessionId)
+  await service.unselect(run.id)
+  assert.deepEqual(await service.dissolveWorkbench(run.id), {dissolved: true})
+  assert.equal((await fake.native.readOwnEvents(route.sessionId)).filter(event => event.type === 'turn/end').length, 2)
+})
+
+test('dissolving a combination keeps unverified old worktrees discoverable and ignores borrowed directories', async t => {
+  const {root, cwd, fake, git, service} = await fixture(t)
+  const run = await service.get((await service.openStandalone({cwd, layout: 'dual', clientRequestId: 'dissolve-unverified',
+    nativeWorkbench: true, requireGitChoice: true, chatOnly: true})).id)
+  const route = run.routes[0]
+  const unknown = join(root, 'old-unverified')
+  const borrowed = join(root, 'borrowed')
+  await mkdir(unknown)
+  await writeFile(join(unknown, 'keep.txt'), 'unknown ownership\n')
+  git('worktree', 'add', '-qb', 'borrowed', borrowed)
+  await service.store.update(state => {
+    const saved = state.runs.find(item => item.id === run.id).routes[0]
+    saved.previousManagedWorktrees = [unknown]
+    saved.priorAttempts = [{sessionId: route.sessionId, cwd: borrowed, workspace: {mode: 'existing', path: borrowed}}]
+  })
+  await assert.rejects(service.dissolveWorkbench(run.id), error => error.code === 'bad-state' && error.message.includes(unknown))
+  assert.equal(await readFile(join(unknown, 'keep.txt'), 'utf8'), 'unknown ownership\n')
+  assert.equal((await service.get(run.id)).routes[0].previousManagedWorktrees[0], unknown)
+  assert.ok((await service.previewDirectCleanup(run.id)).items.some(item => item.path === unknown))
+
+  await rm(unknown, {recursive: true})
+  assert.deepEqual(await service.dissolveWorkbench(run.id), {dissolved: true})
+  assert.ok(fake.sessions.has(route.sessionId))
+  assert.equal(await readFile(join(borrowed, 'README.md'), 'utf8'), 'common original\n')
+  assert.ok(!(await service.previewDirectProjectCleanup(cwd)).items.some(item => item.path === borrowed))
+})
+
+test('agent start with the default "ask" layout waits for confirmLayout before creating anything', async (t) => {
+  const { fake, service } = await fixture(t)
+  const preset = { id: 'external', name: '双外援', mode: 'plan', slots }
+  await service.saveSettings({ ...await service.settings(), taskPresetId: preset.id, presets: [preset], agentAutoLayout: 'ask' })
+  const source = fake.source
+  begin(source, '请外援')
+  toolCall(source, 'ask-open')
+  const trigger = { kind: 'tool', key: 'ask-ack', callId: 'ask-open' }
+  const input = { nativeWorkbench: true, sourceSessionId: sourceId, question }
+  const pending = await service.start(input, trigger)
+  // Parked before any heavy node: no context, no sessions, no worktree touched.
+  assert.equal(pending.phase, 'waiting_layout')
+  assert.equal(pending.waitingLayout, true)
+  assert.equal(fake.createAttempts.length, 0)
+  assert.equal(pending.sourceAtSeq, undefined)
+  toolResult(source, trigger.callId, JSON.stringify({ runId: pending.id }))
+  end(source, 'The workbench will open after you confirm.')
+  await service.tick()
+  // Still waiting for the user even after the source turn settles.
+  assert.equal((await service.get(pending.id)).phase, 'waiting_layout')
+  await assert.rejects(() => service.retry(pending.id, pending.routes[1].id), /先确认窗口布局/)
+  assert.equal(fake.createAttempts.length, 0)
+
+  const confirmed = await service.confirmLayout(pending.id, 'quad')
+  assert.notEqual(confirmed.phase, 'waiting_layout')
+  assert.equal(confirmed.layout, 'quad')
+  assert.equal(confirmed.routes.length, 4)
+  await service.tick()
+  const advanced = await service.get(pending.id)
+  assert.notEqual(advanced.sourceAtSeq, undefined)
+  // A second confirm is refused (no longer waiting).
+  await assert.rejects(() => service.confirmLayout(pending.id, 'dual'), (error) => error.code === 'bad-state')
+})
+
+test('the five-window layout keeps four assistants and cancellation cannot affect a confirmed request', async t => {
+  const {fake, service} = await fixture(t)
+  await service.saveSettings({...await service.settings(), taskWindowCount: 5, agentAutoLayout: 'ask'})
+  begin(fake.source, 'Five windows')
+  toolCall(fake.source, 'five')
+  const input = {nativeWorkbench: true, requireGitChoice: true, sourceSessionId: sourceId, question: '', mode: 'plan'}
+  const trigger = {kind: 'tool', key: 'five', callId: 'five'}
+  const pending = await service.start(input, trigger)
+  assert.equal(pending.pendingLayout, 'five')
+  assert.equal(pending.mode, 'plan')
+  await service.cancelLayout(pending.id)
+  assert.equal((await service.cancelLayout(pending.id)).phase, 'cancelled')
+  await assert.rejects(service.confirmLayout(pending.id, 'five'), badState)
+  assert.equal(fake.createAttempts.length, 0)
+  const next = await service.start(input, {...trigger, key: 'new-five'})
+  const confirmed = await service.confirmLayout(next.id, next.pendingLayout, 'trial')
+  assert.equal(confirmed.mode, 'trial')
+  await assert.rejects(service.cancelLayout(next.id), badState)
+  assert.equal(confirmed.layout, 'hexa')
+  assert.equal(confirmed.routes.length, 5)
+  assert.equal(confirmed.routes[0].sessionId, sourceId)
+  await service.saveSettings({...await service.settings(), taskWindowCount: 2, agentAutoLayout: 'direct'})
+  const remembered = await service.start(input, {...trigger, key: 'remembered-five'})
+  assert.equal(remembered.routes.length, 5)
+  assert.equal(remembered.layout, 'hexa')
+  await service.get(remembered.id)
+})
+
+test('legacy Agent layout keeps direct launch and an explicit tool count applies to this run only', async (t) => {
+  const {fake, service} = await fixture(t)
+  await service.saveSettings({...await service.settings(), taskWindowCount: 3, agentAutoLayout: 'hexa'})
+  assert.equal((await service.settings()).agentAutoLayout, 'direct')
+  begin(fake.source, '请外援')
+  toolCall(fake.source, 'fixed-layout')
+  const input = {nativeWorkbench: true, sourceSessionId: sourceId, question: ''}
+  const trigger = {kind: 'tool', key: 'fixed-layout', callId: 'fixed-layout'}
+  for (const windowCount of [1, 7, '6', 3.5]) {
+    await assert.rejects(service.start({...input, windowCount}, trigger), {code: 'bad-request'})
+  }
+  const pending = await service.start({...input, windowCount: 6}, trigger)
+  assert.equal(pending.phase, 'waiting_source')
+  assert.equal(pending.layout, 'hexa')
+  assert.equal(pending.routes.length, 6)
+  assert.equal(pending.routes[0].sessionId, sourceId)
+  toolResult(fake.source, 'fixed-layout', JSON.stringify({runId: pending.id}))
+  end(fake.source, 'Opening the workbench.')
+  await service.tick()
+  assert.deepEqual(fake.createAttempts.map(attempt => attempt.layoutManaged), Array(5).fill(undefined))
+  assert.equal((await service.start({...input, clientRequestId: 'manual-after-tool'})).routes.length, 3)
+})
+
+test('task window counts follow the default preset, confirmed user changes and explicit tool requests', async t => {
+  const {fake, service, options} = await fixture(t)
+  const preset = {id: 'default', name: '常用三窗', mode: 'plan', slots}
+  const pair = {id: 'pair', name: '双窗', mode: 'plan', slots: slots.slice(0, 1)}
+  await service.saveSettings({...await service.settings(), presets: [preset, pair], taskPresetId: preset.id, agentAutoLayout: 'ask'})
+  const input = {nativeWorkbench: true, sourceSessionId: sourceId, startFrom: 'latest-completed', question: ''}
+  const first = await settledStart(service, {...input, clientRequestId: 'first-use'})
+  assert.equal(first.routes.length, 3)
+  assert.equal(first.routes[0].sessionId, sourceId)
+  assert.equal(first.routes[1].title, slots[0].title)
+  await service.resizeWorkbench(first.id, 'quad', first.routes.map(route => route.id), [])
+  const expanded = await service.get(first.id)
+  const windowIds = expanded.routes.map(route => route.id)
+  await assert.rejects(service.resizeWorkbench(first.id, 'single', windowIds, windowIds.slice(0, -1)), {code: 'bad-state'})
+  const mainlineOnly = await service.resizeWorkbench(first.id, 'single', windowIds, windowIds.slice(1))
+  assert.equal(mainlineOnly.layout, 'single')
+  assert.deepEqual(mainlineOnly.routes.filter(route => !route.detachedAt).map(route => route.sessionId), [sourceId])
+  const restarted = new ComparisonService({}, options)
+  assert.equal((await restarted.start({...input, clientRequestId: 'reopen-remembered'})).routes.length, 4)
+
+  begin(fake.source, '这次开五个窗口')
+  toolCall(fake.source, 'model-count')
+  const trigger = {kind: 'tool', callId: 'model-count'}
+  const named = await restarted.start({...input, presetId: pair.id}, {...trigger, key: 'named-preset'})
+  assert.equal(named.pendingLayout, 'dual')
+  await restarted.cancelLayout(named.id)
+  const proposed = await restarted.start({...input, windowCount: 5, presetId: pair.id}, {...trigger, key: 'model-five'})
+  assert.equal(proposed.pendingLayout, 'five')
+  assert.equal(proposed.routes.length, 5)
+  await restarted.cancelLayout(proposed.id)
+  const remembered = await restarted.start(input, {...trigger, key: 'after-cancel'})
+  assert.equal(remembered.pendingLayout, 'quad')
+  const confirmed = await restarted.confirmLayout(remembered.id, 'hexa')
+  assert.equal(confirmed.routes.length, 6)
+  await restarted.saveSettings({...await restarted.settings(), agentAutoLayout: 'direct'})
+  const direct = await restarted.start({...input, windowCount: 2}, {...trigger, key: 'direct-two'})
+  assert.equal(direct.phase, 'waiting_source')
+  assert.equal(direct.routes.length, 2)
+  assert.equal((await restarted.start({...input, clientRequestId: 'after-direct'})).routes.length, 6)
+})
+
+test('one completed window can merge independently, then all remaining branches can merge together', async t => {
+  const {cwd, service, fake, git} = await fixture(t)
+  git('config', 'user.name', 'Test')
+  git('config', 'user.email', 'test@example.org')
+  await writeFile(join(cwd, 'README.md'), 'common original\n')
+  await service.saveSettings({...await service.settings(), taskWindowCount: 4})
+  const run = await settledStart(service, {nativeWorkbench: true, requireGitChoice: true, sourceSessionId: sourceId,
+    question: '', clientRequestId: 'separate-then-all'})
+  const [a, b, c] = run.routes.slice(1)
+  async function commit(route, name) {
+    await writeFile(join(route.cwd, name), name)
+    git('-C', route.cwd, 'add', '--', name)
+    git('-C', route.cwd, '-c', 'commit.gpgSign=false', 'commit', '-qm', name)
+  }
+  async function merge(ids) {
+    const preview = await service.previewIntegration(run.id, ids)
+    assert.equal(preview.canApply, true, JSON.stringify(preview))
+    const applied = await service.applyIntegration(run.id, preview.fingerprint, ids)
+    assert.equal(applied.applied, true, applied.error)
+    assert.deepEqual(applied.receipt.sources.map(source => source.routeId), ids)
+  }
+  await commit(a, 'first.txt')
+  await commit(b, 'second.txt')
+  await commit(c, 'third.txt')
+  begin(fake.session(b.sessionId), 'Still working in another worktree')
+  await merge([a.id])
+  assert.equal(git('ls-files', 'second.txt', 'third.txt'), '')
+  end(fake.session(b.sessionId), 'Finished')
+  const status = await service.gitStatus(run.id)
+  assert.equal(status[a.sessionId].includedInTarget, true)
+  assert.equal(status[b.sessionId].includedInTarget, false)
+  assert.equal(status[c.sessionId].includedInTarget, false)
+  await merge([b.id, c.id])
+  assert.equal(git('ls-files', 'first.txt', 'second.txt', 'third.txt'), 'first.txt\nsecond.txt\nthird.txt')
+  await commit(a, 'followup.txt')
+  assert.equal((await service.gitStatus(run.id))[a.sessionId].includedInTarget, false)
+  await merge([a.id])
+  assert.equal(git('ls-files', 'followup.txt'), 'followup.txt')
+  assert.equal((await service.get(run.id)).selection, undefined)
+})
+
+test('DSH cleans only the unchanged worktrees from the confirmed integration', async t => {
+  const {cwd, service: shared, options, fake, git} = await fixture(t)
+  const service = new ComparisonService(shared.ctx, {...options, directWorktreeCleanupOnly: true})
+  git('restore', '--', 'README.md')
+  git('config', 'user.name', 'Test')
+  git('config', 'user.email', 'test@example.org')
+  await service.saveSettings({...await service.settings(), taskWindowCount: 5})
+  const run = await settledStart(service, {nativeWorkbench: true, requireGitChoice: true, sourceSessionId: sourceId,
+    question: '', clientRequestId: 'cleanup-confirmed-integration'})
+  const [removed, included, advanced, untouched] = run.routes.slice(1)
+  async function commit(route, filename) {
+    await writeFile(join(route.cwd, filename), filename + '\n')
+    git('-C', route.cwd, 'add', '--', filename)
+    git('-C', route.cwd, '-c', 'commit.gpgSign=false', 'commit', '-qm', filename)
+    return git('-C', route.cwd, 'rev-parse', 'HEAD')
+  }
+  await commit(removed, 'first.txt')
+  await commit(included, 'already-in-first.txt')
+  git('-C', removed.cwd, '-c', 'commit.gpgSign=false', 'merge', '-q', '--no-ff', '-m', 'Include another window', included.branch)
+  const originalCommit = git('-C', removed.cwd, 'rev-parse', 'HEAD')
+  await commit(advanced, 'second.txt')
+  await commit(untouched, 'unselected.txt')
+  const routeIds = [removed.id, included.id, advanced.id]
+  const preview = await service.previewIntegration(run.id, routeIds)
+  assert.equal(preview.canApply, true, preview.reason ?? preview.steps[0]?.reason)
+  assert.deepEqual(preview.steps.map(step => step.status), ['clean', 'included', 'clean'])
+  const applied = await service.applyIntegration(run.id, preview.fingerprint, routeIds)
+  assert.equal(applied.applied, true, applied.error)
+  assert.equal(await readFile(join(removed.cwd, 'first.txt'), 'utf8'), 'first.txt\n')
+  const advancedCommit = await commit(advanced, 'new.txt')
+  await assert.rejects(shared.cleanupAfterIntegration(run.id, applied.receipt.id), {code: 'bad-state'})
+
+  const cleaned = await service.cleanupAfterIntegration(run.id, applied.receipt.id)
+  assert.deepEqual(cleaned.removed, [removed.id])
+  assert.deepEqual(cleaned.kept.map(item => item.routeId), [included.id, advanced.id])
+  assert.match(cleaned.kept[0].reason, /已由其他所选窗口带入/)
+  assert.match(cleaned.kept[1].reason, /分支已有变化/)
+  assert.deepEqual(await service.cleanupAfterIntegration(run.id, applied.receipt.id), cleaned)
+  await assert.rejects(readFile(join(removed.cwd, 'first.txt')), {code: 'ENOENT'})
+  assert.equal(git('rev-parse', 'refs/heads/' + removed.branch), originalCommit)
+  assert.equal(git('rev-parse', 'refs/heads/' + advanced.branch), advancedCommit)
+  assert.equal(await readFile(join(cwd, 'first.txt'), 'utf8'), 'first.txt\n')
+  assert.equal(await readFile(join(cwd, 'second.txt'), 'utf8'), 'second.txt\n')
+  assert.equal(await readFile(join(included.cwd, 'already-in-first.txt'), 'utf8'), 'already-in-first.txt\n')
+  assert.equal(await readFile(join(advanced.cwd, 'new.txt'), 'utf8'), 'new.txt\n')
+  assert.equal(await readFile(join(untouched.cwd, 'unselected.txt'), 'utf8'), 'unselected.txt\n')
+  assert.ok(!fake.session(removed.sessionId).archived)
+  assert.ok(!fake.session(advanced.sessionId).archived)
+  assert.ok(!fake.session(untouched.sessionId).archived)
+  assert.ok((await service.get(run.id)).routes.find(route => route.id === removed.id).releasedWorktree)
+  await assert.rejects(lstat(removed.cwd), {code: 'ENOENT'})
+  await service.resumeReleasedWorktree(run.id, removed.id)
+  assert.equal(await readFile(join(removed.cwd, 'first.txt'), 'utf8'), 'first.txt\n')
+})
+
+test('window integration requires an explicit selection and an idle original target at apply time', async (t) => {
+  const {cwd, fake, service, git, options} = await fixture(t)
+  git('config', 'user.name', 'Test')
+  git('config', 'user.email', 'test@example.org')
+  await writeFile(join(cwd, 'README.md'), 'common original\n')
+  await service.saveSettings({...await service.settings(), taskWindowCount: 3})
+  const targetTest = (callId, workdir = cwd) => recordMergeTest(fake.source, cwd, callId, {workdir})
+  await targetTest('before-merge')
+  const run = await settledStart(service, {nativeWorkbench: true, requireGitChoice: true, sourceSessionId: sourceId,
+    question: '', clientRequestId: 'window-integration', testCommand: 'npm test'})
+  const [route, second] = run.routes.slice(1)
+  const targetHead = git('rev-parse', 'HEAD')
+  assert.equal((await service.previewIntegration(run.id, [])).canApply, false)
+  assert.equal((await service.previewIntegration(run.id, [route.id, 'unknown'])).canApply, false)
+
+  await writeFile(join(route.cwd, 'README.md'), 'candidate change\n')
+  git('-C', route.cwd, 'add', 'README.md')
+  git('-C', route.cwd, '-c', 'commit.gpgSign=false', 'commit', '-qm', 'Candidate implementation')
+  await writeFile(join(second.cwd, 'notes.txt'), 'Second window\n')
+  git('-C', second.cwd, 'add', 'notes.txt')
+  git('-C', second.cwd, '-c', 'commit.gpgSign=false', 'commit', '-qm', 'Independent documentation')
+  const ids = [route.id, second.id]
+  const preview = await service.previewIntegration(run.id, ids)
+  assert.equal(preview.canApply, true, preview.reason)
+  assert.equal(preview.target.branch, 'main')
+
+  begin(fake.source, 'Keep working in the target directory')
+  await assert.rejects(() => service.applyIntegration(run.id, preview.fingerprint, ids), /正在运行|仍有任务在运行/)
+  end(fake.source, 'Done')
+  git('switch', '-qc', 'release')
+  await assert.rejects(() => service.applyIntegration(run.id, preview.fingerprint, ids), /切回目标分支/)
+  assert.equal(git('rev-parse', 'HEAD'), targetHead)
+  git('switch', '-q', 'main')
+
+  const update = service.store.update.bind(service.store)
+  let interrupt = 'intent'
+  service.store.update = change => update(db => {
+    const output = change(db)
+    const saved = db.runs.find(item => item.id === run.id)
+    if (interrupt === 'intent' && saved.integrationIntents?.length) throw new Error('intent write failed')
+    if (interrupt === 'receipt' && saved.integrations?.length) throw new Error('lost after Git fast-forward')
+    return output
+  })
+  const refused = await service.applyIntegration(run.id, preview.fingerprint, ids)
+  assert.equal(refused.applied, false)
+  assert.equal(git('rev-parse', 'HEAD'), targetHead)
+  interrupt = 'receipt'
+  await assert.rejects(() => service.applyIntegration(run.id, preview.fingerprint, ids), /lost after Git/)
+  const pending = (await service.store.read()).runs.find(item => item.id === run.id)
+  assert.equal(pending.integrations, undefined)
+  assert.equal(pending.integrationIntents[0].target.head, git('rev-parse', 'HEAD'))
+  service.store.update = update
+  assert.equal(await readFile(join(cwd, 'README.md'), 'utf8'), 'candidate change\n')
+  assert.equal(await readFile(join(cwd, 'notes.txt'), 'utf8'), 'Second window\n')
+  assert.equal(git('status', '--porcelain'), '')
+
+  const restarted = new ComparisonService({}, options)
+  const receipt = async () => (await restarted.get(run.id)).integrations[0]
+  const restored = await receipt()
+  const replay = await restarted.applyIntegration(run.id, preview.fingerprint, ids)
+  assert.equal(replay.applied, true)
+  assert.equal(replay.receipt.id, restored.id)
+  assert.deepEqual(replay.steps.map(step => step.ref), ids)
+  const state = await restarted.get(run.id)
+  assert.equal(state.integrations.length, 1)
+  assert.equal(state.integrationIntents, undefined)
+  await assert.rejects(() => restarted.applyIntegration(run.id, preview.fingerprint, [...ids].reverse()), /所选窗口/)
+  assert.equal(restored.target.branch, 'main')
+  assert.equal(restored.target.head, git('rev-parse', 'HEAD'))
+  assert.equal(restored.targetSessionId, sourceId)
+  assert.deepEqual(restored.sources.map(source => source.routeId), ids)
+  assert.equal(restored.verification.status, 'pending', 'a test run before the integration does not verify the new commit')
+  assert.equal(restored.verification.version.head, restored.target.head)
+  await targetTest('wrong-worktree', route.cwd)
+  assert.equal((await receipt()).verification.status, 'pending')
+  git('switch', '-qc', 'same-commit-other-branch')
+  await targetTest('wrong-branch')
+  const changed = await receipt()
+  assert.equal(changed.targetChanged, true)
+  assert.equal(changed.verification.status, 'pending')
+  git('switch', '-q', 'main')
+  assert.equal((await receipt()).verification.status, 'pending', 'returning to the recorded branch cannot credit a test run on another branch')
+  await targetTest('verified-target')
+  const passed = await receipt()
+  assert.equal(passed.verification.status, 'passed')
+  assert.equal(passed.verification.evidence.provenance.sessionId, sourceId)
+
+  await service.store.update(db => {
+    const saved = db.runs.find(item => item.id === run.id).integrations[0]
+    delete saved.verification
+    delete saved.targetSessionId
+    saved.warning = '合入期间有未跟踪文件。'
+  })
+  const legacy = await receipt()
+  assert.equal(legacy.id, restored.id)
+  assert.equal(legacy.warning, '合入期间有未跟踪文件。')
+  assert.equal(legacy.targetSessionId, sourceId)
+  assert.equal(legacy.verification.status, 'pending', 'a legacy receipt needs a new verified test')
+  await targetTest('verified-after-legacy-reopen')
+  assert.equal((await receipt()).verification.status, 'passed')
+
+  git('reset', '--hard', targetHead)
+  const staleReplay = await restarted.applyIntegration(run.id, preview.fingerprint, ids)
+  assert.equal(staleReplay.applied, false)
+  assert.equal(git('rev-parse', 'HEAD'), targetHead, 'a lost-response retry must not undo an intentional rollback')
+  const fresh = await restarted.previewIntegration(run.id, ids)
+  assert.equal(fresh.canApply, true)
+  assert.notEqual(fresh.fingerprint, preview.fingerprint)
+  const reapplied = await restarted.applyIntegration(run.id, fresh.fingerprint, ids)
+  assert.equal(reapplied.applied, true)
+  assert.notEqual(reapplied.receipt.id, restored.id)
+})
+
+
+test('a fixed-directory workbench still lets a window switch its own worktree and branch', async (t) => {
+  const {cwd, service, fake, git} = await fixture(t)
+  git('config', 'user.name', 'Test')
+  git('config', 'user.email', 'test@example.org')
+  git('restore', '--', 'README.md')
+  const run = await settledStart(service, {nativeWorkbench: true, requireGitChoice: true, sourceSessionId: sourceId,
+    question: '', clientRequestId: 'gitlaunch-switch'})
+  assert.equal(run.gitLaunch, true, 'the project opened through Git setup')
+  const route = run.routes[1]
+  assert.equal(route.phase, 'idle')
+  const borrowed = join(cwd, '..', 'switched-worktree')
+  git('worktree', 'add', '-qb', 'codex/switched', borrowed)
+  const changed = (await service.setWorktree(run.id, route.id, {mode: 'existing', path: borrowed})).routes.find(item => item.id === route.id)
+  assert.equal(changed.cwd, borrowed, changed.error)
+  assert.equal(changed.branch, 'codex/switched')
+  assert.equal(changed.phase, 'idle')
+  // The workspace's merge target (the project root) is untouched by a window's own switch.
+  assert.equal((await service.get(run.id)).mergeTarget.cwd, await realpath(cwd))
+})
+
+test('a DSH window switches to an idle worktree from another workbench with its own conversation', async (t) => {
+  const {cwd, fake, service: shared, options} = await fixture(t)
+  const service = new ComparisonService(shared.ctx, {...options, directWorktreeCleanupOnly: true})
+  const open = async clientRequestId => {
+    const started = await service.openStandalone({nativeWorkbench: true, requireGitChoice: true, cwd, layout: 'dual', clientRequestId})
+    return service.get(started.id)
+  }
+  const current = await open('switch-current')
+  const other = await open('switch-other')
+  const source = current.routes[0]
+  const target = other.routes[0]
+  const sourceSession = fake.session(source.sessionId)
+  const targetSession = fake.session(target.sessionId)
+  sourceSession.model = modelA
+  begin(sourceSession, 'Keep the current conversation')
+  end(sourceSession, 'Current window reply')
+  const sourceEvents = structuredClone(sourceSession.events)
+
+  begin(targetSession, 'Work in the destination checkout')
+  const choice = {mode: 'existing', path: target.repoRoot}
+  const switchWorktree = () => service.setWorktree(current.id, source.id, choice)
+  const existingSessions = fake.createAttempts.length
+  await assert.rejects(switchWorktree(), {code: 'in-use'})
+  const blocked = (await service.get(current.id)).routes[0]
+  assert.equal(blocked.sessionId, source.sessionId)
+  assert.equal(blocked.cwd, source.cwd)
+  assert.equal(fake.createAttempts.length, existingSessions)
+
+  end(targetSession, 'Other window reply')
+  const targetEvents = structuredClone(targetSession.events)
+  const switched = (await switchWorktree()).routes[0]
+  assert.equal(switched.cwd, target.cwd)
+  assert.equal(switched.branch, target.branch)
+  assert.equal(switched.allocatedWorktree, undefined)
+  assert.notEqual(switched.sessionId, source.sessionId)
+  assert.deepEqual(fake.session(switched.sessionId).events, sourceEvents)
+  assert.equal(sourceSession.cwd, source.cwd)
+  assert.equal(targetSession.cwd, target.cwd)
+  assert.deepEqual(targetSession.events, targetEvents)
+  const owner = (await service.get(other.id)).routes[0]
+  assert.equal(owner.sessionId, target.sessionId)
+  assert.deepEqual(owner.allocatedWorktree, target.allocatedWorktree)
+  assert.equal((await service.gitStatus(current.id))[switched.sessionId].shared, true)
+  assert.equal((await service.gitStatus(other.id))[target.sessionId].shared, true)
+
+  const result = await completePlan(service, fake, current.id, switched, 'after-shared-switch', 'Continued in the selected worktree')
+  assert.deepEqual(result.replies, ['Continued in the selected worktree'])
+  assert.equal(result.snapshot, undefined)
+  assert.match(result.roundDiff.note, /共用工作目录/)
+})
+
+test('ordinary integration never authorizes a conversation continuation', async (t) => {
+  const {service, fake, git} = await fixture(t)
+  git('config', 'user.name', 'Test')
+  git('config', 'user.email', 'test@example.org')
+  git('restore', '--', 'README.md')
+  await service.saveSettings({...await service.settings(), taskWindowCount: 3})
+  const run = await settledStart(service, {nativeWorkbench: true, requireGitChoice: true, sourceSessionId: sourceId,
+    question: '', clientRequestId: 'diverged-continue'})
+  const [adopted, other] = run.routes.slice(1)
+  fake.session(adopted.sessionId).model = modelA
+  const result = await completePlan(service, fake, run.id, adopted, 'diverged-reply', 'This reply should follow the code.')
+  const selected = await service.select(run.id, adopted.id, result.id)
+  // Both window branches add different files from the same base, so they diverge from the target yet merge cleanly.
+  for (const [route, name] of [[adopted, 'adopted.txt'], [other, 'other.txt']]) {
+    await writeFile(join(route.cwd, name), 'change in ' + route.title + '\n')
+    git('-C', route.cwd, 'add', '--', name)
+    git('-C', route.cwd, '-c', 'commit.gpgSign=false', 'commit', '-qm', 'change ' + route.title)
+  }
+  const preview = await service.previewIntegration(run.id, [adopted.id, other.id])
+  const applied = await service.applyIntegration(run.id, preview.fingerprint, [adopted.id, other.id])
+  assert.equal(applied.applied, true, applied.error)
+  assert.equal(applied.receipt.continuationSource, undefined)
+  await assert.rejects(service.continueAfterIntegration(run.id, applied.receipt.id), {code: 'bad-state'})
+  assert.deepEqual((await service.get(run.id)).selection, selected.run.selection)
+  assert.equal(fake.createAttempts.some(input => input.mergeContinuation), false)
+})
+
+test('standalone single-window merge preserves the active conversation until the user explicitly continues', async t => {
+  const {root, cwd, service, fake, git, options} = await fixture(t)
+  git('restore', '--', 'README.md')
+  git('config', 'user.name', 'Test')
+  git('config', 'user.email', 'test@example.org')
+  const alternate = join(root, 'release')
+  git('worktree', 'add', '-qb', 'release', alternate)
+  const run = await service.openStandalone({nativeWorkbench: true, requireGitChoice: true, layout: 'dual',
+    cwd, clientRequestId: 'preview-without-selection'})
+  const route = (await service.get(run.id)).routes[1]
+  const ids = [route.id]
+  const merge = {targetBranch: 'release', targetCwd: alternate}
+  fake.session(route.sessionId).model = modelA
+  await writeFile(join(route.cwd, 'change.txt'), 'source change\n')
+  const dirty = await service.previewIntegration(run.id, ids, merge)
+  assert.equal(dirty.canApply, false)
+  assert.deepEqual(dirty.uncommitted, {cwd: route.cwd, files: ['change.txt'], truncated: false, sessionId: route.sessionId})
+  assert(dirty.targets.some(target => target.cwd === alternate && target.branch === 'release'))
+  assert(!dirty.targets.some(target => target.branch === route.branch))
+  git('-C', route.cwd, 'add', '--', 'change.txt')
+  git('-C', route.cwd, 'commit', '-qm', 'New result')
+  const sourceHead = git('-C', route.cwd, 'rev-parse', 'HEAD')
+  const result = await completePlan(service, fake, run.id, route, 'single-reply', 'Context to continue at the release checkout.')
+  const initial = await service.get(run.id)
+  const older = await service.previewIntegration(run.id, ids, merge, 'stale-result')
+  assert.equal(older.canApply, false)
+  assert.match(older.reason, /所选结果已变化/)
+  const preview = await service.previewIntegration(run.id, ids, merge, result.id)
+  assert.equal(preview.canApply, true, preview.reason ?? preview.steps[0]?.reason)
+  assert.equal(preview.fastForward, true)
+  assert.deepEqual(preview.steps[0].files, ['change.txt'])
+  assert.deepEqual(preview.steps[0].commits, [{id: sourceHead, subject: 'New result'}])
+  assert.deepEqual((await service.get(run.id)).selection, initial.selection)
+  await assert.rejects(service.applyIntegration(run.id, preview.fingerprint, ids, merge), {code: 'stale-preview'})
+  const applied = await service.applyIntegration(run.id, preview.fingerprint, ids, merge, result.id)
+  assert.equal(applied.applied, true, applied.error)
+  assert.equal(git('-C', alternate, 'rev-parse', 'HEAD'), sourceHead)
+  assert.equal(git('rev-parse', 'HEAD'), preview.target.head)
+  assert.equal(applied.receipt.continuationSource.sessionId, route.sessionId)
+  assert.equal(applied.receipt.continuationSource.resultId, result.id)
+  assert.deepEqual((await service.get(run.id)).selection, initial.selection)
+  assert.equal(fake.createAttempts.some(input => input.mergeContinuation), false)
+  const restarted = new ComparisonService({}, options)
+  assert.equal((await restarted.previewMergeContinuation(run.id, applied.receipt.id)).head, sourceHead)
+  const continued = await restarted.continueAfterIntegration(run.id, applied.receipt.id)
+  assert.equal(continued.routeId, route.id)
+  assert.equal(continued.run.selection.sessionId, continued.sessionId)
+  assert.equal(fake.session(continued.sessionId).cwd, alternate)
+  assert.equal((await restarted.continueAfterIntegration(run.id, applied.receipt.id)).sessionId, continued.sessionId)
+  assert.equal((await restarted.applyIntegration(run.id, preview.fingerprint, ids, merge, result.id)).receipt.id, applied.receipt.id)
+})
+
+test('continues an adopted standalone window whose commits are already included, preserving Git until optional cleanup', async t => {
+  const {cwd, service: shared, fake, git, options} = await fixture(t)
+  const service = new ComparisonService(shared.ctx, {...options, directWorktreeCleanupOnly: true})
+  git('restore', '--', 'README.md')
+  const opened = await service.openStandalone({nativeWorkbench: true, requireGitChoice: true, layout: 'dual', cwd,
+    clientRequestId: 'continue-included-window'})
+  const [source, other] = (await service.get(opened.id)).routes
+  const head = git('rev-parse', 'HEAD')
+  const targetReflog = git('reflog', 'show', '--format=%H', 'refs/heads/main')
+  assert.equal(git('-C', source.cwd, 'rev-parse', 'HEAD'), head)
+  fake.session(source.sessionId).model = modelA
+  const result = await completePlan(service, fake, opened.id, source, 'reply-without-code', 'Keep this conversation without writing code.')
+  const originalHistory = structuredClone(fake.session(source.sessionId).events)
+  const ids = [source.id]
+  assert.equal((await service.previewIntegration(opened.id, ids, undefined, undefined, true)).canApply, false)
+  const selected = await service.select(opened.id, source.id, result.id)
+  const ordinary = await service.previewIntegration(opened.id, ids)
+  assert.equal(ordinary.canApply, false)
+  assert.match(ordinary.steps[0].reason, /已包含/)
+  const wrongTarget = await service.previewIntegration(opened.id, ids, {targetCwd: cwd, targetBranch: 'main'}, undefined, true)
+  assert.equal(wrongTarget.canApply, false)
+  assert.equal((await service.previewIntegration(opened.id, [source.id, other.id], undefined, undefined, true)).canApply, false)
+
+  const preview = await service.previewIntegration(opened.id, ids, undefined, undefined, true)
+  assert.equal(preview.canApply, true, preview.reason ?? preview.steps[0]?.reason)
+  assert.deepEqual(preview.steps.map(({ref, status, files}) => ({ref, status, files})), [
+    {ref: source.id, status: 'included', files: []},
+  ])
+  assert.equal(preview.target.head, head)
+  await assert.rejects(service.applyIntegration(opened.id, preview.fingerprint, ids), {code: 'stale-preview'})
+
+  const pendingFile = join(source.cwd, 'uncommitted.txt')
+  await writeFile(pendingFile, 'keep this file\n')
+  const dirty = await service.previewIntegration(opened.id, ids, undefined, undefined, true)
+  assert.equal(dirty.canApply, false)
+  assert.deepEqual(dirty.uncommitted?.files, ['uncommitted.txt'])
+  const blocked = await service.applyIntegration(opened.id, preview.fingerprint, ids, undefined, undefined, true)
+  assert.equal(blocked.applied, false)
+  assert.equal(await readFile(pendingFile, 'utf8'), 'keep this file\n')
+  assert.equal((await service.get(opened.id)).integrations, undefined)
+  await rm(pendingFile)
+
+  const alternative = (await service.previewIntegrationAlternatives(opened.id, source.id, head)).items.find(item => item.routeId === other.id)
+  assert.equal(alternative.canRemove, true, alternative.reason)
+  const items = [{routeId: other.id, fingerprint: alternative.fingerprint}]
+  const applied = await service.applyIntegration(opened.id, preview.fingerprint, ids, undefined, undefined, true)
+  assert.equal(applied.applied, true, applied.error)
+  assert.deepEqual(applied.steps, [{ref: source.id, status: 'included'}])
+  const receipt = applied.receipt
+  assert.equal(receipt.before, head)
+  assert.equal(receipt.after, head)
+  assert.equal(receipt.continueInTarget, true)
+  assert.equal(receipt.sources[0].included, true)
+  assert.equal(receipt.decisionId, selected.run.selection.decisionId)
+  assert.equal((await service.get(opened.id)).integrationIntents, undefined)
+  await assert.rejects(service.cleanupIntegrationAlternatives(opened.id, receipt.id, items), {code: 'bad-state'})
+  assert.match((await service.cleanupAfterIntegration(opened.id, receipt.id)).kept[0].reason, /先完成对话接续/)
+
+  const restarted = new ComparisonService(shared.ctx, {...options, directWorktreeCleanupOnly: true})
+  const continued = await restarted.continueAfterIntegration(opened.id, receipt.id)
+  assert.equal(continued.routeId, source.id)
+  assert.equal(continued.run.selection.decisionId, selected.run.selection.decisionId)
+  assert.equal(fake.session(continued.sessionId).cwd, cwd)
+  assert.deepEqual(fake.session(continued.sessionId).events, originalHistory)
+  const retried = await restarted.applyIntegration(opened.id, preview.fingerprint, ids, undefined, undefined, true)
+  assert.equal(retried.receipt.id, receipt.id)
+  assert.deepEqual(retried.steps, applied.steps)
+  assert.ok((await lstat(source.cwd)).isDirectory(), 'the selected window is not cleaned up without an explicit request')
+  assert.ok((await lstat(other.cwd)).isDirectory(), 'the alternative is not cleaned up without an explicit request')
+  const resultCleanup = await restarted.cleanupIntegrationAlternatives(opened.id, receipt.id, items)
+  assert.equal(resultCleanup.results[0].directoryRemoved, true, resultCleanup.results[0].reason)
+  assert.equal(git('rev-parse', 'refs/heads/' + other.branch), head)
+  assert.deepEqual(await restarted.cleanupAfterIntegration(opened.id, receipt.id), {removed: [source.id], kept: []})
+  assert.equal(git('rev-parse', 'refs/heads/' + source.branch), head)
+  assert.equal(git('rev-parse', 'HEAD'), head)
+  assert.equal(git('reflog', 'show', '--format=%H', 'refs/heads/main'), targetReflog)
+})
+
+test('standalone merge and continuation can safely delete only the former worktree after the handoff', async t => {
+  const {cwd, service: shared, fake, git, options} = await fixture(t)
+  const service = new ComparisonService(shared.ctx, {...options, directWorktreeCleanupOnly: true})
+  git('restore', '--', 'README.md')
+  git('config', 'user.name', 'Test')
+  git('config', 'user.email', 'test@example.org')
+  const opened = await service.openStandalone({nativeWorkbench: true, requireGitChoice: true, layout: 'dual', cwd,
+    clientRequestId: 'continue-then-clean-merged'})
+  const [source, sibling] = (await service.get(opened.id)).routes
+  fake.session(source.sessionId).model = modelA
+  await writeFile(join(source.cwd, 'merge-once.txt'), 'preserved after cleanup\n')
+  git('-C', source.cwd, 'add', '--', 'merge-once.txt')
+  git('-C', source.cwd, 'commit', '-qm', 'Merge and continue')
+  const sourceHead = git('-C', source.cwd, 'rev-parse', 'HEAD')
+  const result = await completePlan(service, fake, opened.id, source, 'stay-or-clean-reply', 'Keep this original conversation.')
+  const history = structuredClone(fake.session(source.sessionId).events)
+  const preview = await service.previewIntegration(opened.id, [source.id], undefined, result.id)
+  assert.equal(preview.canApply, true, preview.reason)
+  const applied = await service.applyIntegration(opened.id, preview.fingerprint, [source.id], undefined, result.id)
+  assert.equal(applied.applied, true, applied.error)
+  const receipt = applied.receipt.id
+  const early = await service.cleanupAfterIntegration(opened.id, receipt)
+  assert.deepEqual(early.removed, [])
+  assert.match(early.kept[0].reason, /先完成对话接续/)
+  assert.ok((await lstat(source.cwd)).isDirectory())
+
+  const continued = await service.continueAfterIntegration(opened.id, receipt)
+  assert.equal(fake.session(continued.sessionId).cwd, cwd)
+  assert.ok((await lstat(source.cwd)).isDirectory(), 'continuation alone keeps its former checkout')
+  const lateFile = join(source.cwd, 'do-not-remove.txt')
+  await writeFile(lateFile, 'new local work\n')
+  const blocked = await service.cleanupAfterIntegration(opened.id, receipt)
+  assert.deepEqual(blocked.removed, [])
+  assert.match(blocked.kept[0].reason, /未跟踪|未提交/)
+  assert.equal(await readFile(lateFile, 'utf8'), 'new local work\n')
+  await rm(lateFile)
+
+  const cleaned = await service.cleanupAfterIntegration(opened.id, receipt)
+  assert.deepEqual(cleaned, {removed: [source.id], kept: []})
+  await assert.rejects(lstat(source.cwd), {code: 'ENOENT'})
+  assert.equal(git('rev-parse', 'refs/heads/' + source.branch), sourceHead)
+  assert.equal(await readFile(join(cwd, 'merge-once.txt'), 'utf8'), 'preserved after cleanup\n')
+  assert.ok((await lstat(sibling.cwd)).isDirectory())
+  assert.deepEqual(fake.session(source.sessionId).events, history)
+  assert.ok(!fake.session(source.sessionId).archived)
+  const final = await service.get(opened.id)
+  const active = final.routes.find(route => route.id === source.id)
+  assert.equal(active.sessionId, continued.sessionId)
+  assert.equal(active.cwd, cwd)
+  assert.equal(active.priorAttempts.at(-1).sessionId, source.sessionId)
+  assert.equal(active.priorAttempts.at(-1).purgedAt, undefined)
+  assert.equal(final.retainedWorktrees.find(tree => tree.path === source.cwd).directoryReleased, true)
+  assert.deepEqual(await service.cleanupAfterIntegration(opened.id, receipt), cleaned)
+  assert.equal((await service.continueAfterIntegration(opened.id, receipt)).sessionId, continued.sessionId)
+})
+
+test('a diverged merge binds continuation to the alternate target, active adoption and original history across retries', async (t) => {
+  const {root, service, fake, git, cwd, options} = await fixture(t)
+  git('config', 'user.name', 'Test')
+  git('config', 'user.email', 'test@example.org')
+  git('restore', '--', 'README.md')
+  const main = git('rev-parse', 'HEAD')
+  const targetCwd = join(root, 'release-worktree')
+  git('worktree', 'add', '-qb', 'release', targetCwd)
+  const commit = (directory, title) => git('-C', directory, '-c', 'commit.gpgSign=false', 'commit', '-qam', title)
+  await writeFile(join(targetCwd, 'README.md'), 'release work\n')
+  commit(targetCwd, 'Target changes')
+  const targetHead = git('-C', targetCwd, 'rev-parse', 'HEAD')
+
+  const opened = await service.openStandalone({nativeWorkbench: true, requireGitChoice: true,
+    clientRequestId: 'diverged-alternate-continue', layout: 'dual', cwd})
+  const adopted = (await service.get(opened.id)).routes[1]
+  fake.session(adopted.sessionId).model = modelA
+  await writeFile(join(adopted.cwd, 'README.md'), 'adopted work\n')
+  commit(adopted.cwd, 'Candidate changes')
+  const result = await completePlan(service, fake, opened.id, adopted, 'diverged-reply', 'This reply should follow the code.')
+  const selected = await service.select(opened.id, adopted.id, result.id)
+  const merge = {targetBranch: 'release', targetCwd, decisionId: selected.run.selection.decisionId}
+  const ids = [adopted.id]
+  const before = await service.previewMerge(opened.id, 'release')
+  assert.equal(before.status, 'diverged')
+  const conflict = await service.previewIntegration(opened.id, ids, merge)
+  assert.equal(conflict.steps[0].status, 'conflict', conflict.reason)
+  assert.deepEqual(conflict.target, {cwd: targetCwd, branch: 'release', head: targetHead})
+
+  // Resolve the conflict on the source branch and reopen the same target for confirmation.
+  git('-C', adopted.cwd, '-c', 'commit.gpgSign=false', 'merge', '--no-edit', '-s', 'ours', targetHead)
+  const integrationService = new ComparisonService({}, options)
+  const preview = await integrationService.previewIntegration(opened.id, ids, merge)
+  assert.equal(preview.canApply, true, preview.reason ?? preview.steps[0]?.reason)
+  assert.deepEqual(preview.target, conflict.target)
+  await assert.rejects(integrationService.applyIntegration(opened.id, preview.fingerprint, ids), {code: 'stale-preview'})
+  assert.equal(git('-C', targetCwd, 'rev-parse', 'HEAD'), targetHead)
+  const update = integrationService.store.update.bind(integrationService.store)
+  integrationService.store.update = change => update(db => {
+    const output = change(db)
+    if (db.runs.find(run => run.id === opened.id).integrations?.length) throw new Error('merge receipt write disconnected')
+    return output
+  })
+  await assert.rejects(integrationService.applyIntegration(opened.id, preview.fingerprint, ids, merge), /merge receipt write disconnected/)
+  const journal = (await integrationService.store.read()).runs.find(run => run.id === opened.id).integrationIntents[0]
+  assert.equal(git('-C', targetCwd, 'rev-parse', 'HEAD'), journal.target.head)
+  const restarted = new ComparisonService({}, options)
+  const applied = await restarted.applyIntegration(opened.id, preview.fingerprint, ids, merge)
+  assert.equal(applied.applied, true, applied.error)
+  const {id: integrationId, continuationSource, target} = applied.receipt
+  assert.equal(integrationId, journal.id)
+  assert.equal(continuationSource.sessionId, adopted.sessionId)
+  assert.equal(continuationSource.cwd, adopted.cwd)
+  assert.equal(target.branch, 'release')
+  assert.equal(target.cwd, targetCwd)
+  assert.equal(git('rev-parse', 'HEAD'), main)
+  await assert.rejects(restarted.continueAfterIntegration(opened.id, 'missing'), {code: 'bad-state'})
+
+  git('-C', targetCwd, 'switch', '-qc', 'wrong-branch-same-head')
+  await assert.rejects(restarted.continueAfterIntegration(opened.id, integrationId), {code: 'source-changed'})
+  git('-C', targetCwd, 'switch', '-q', 'release')
+  git('-C', targetCwd, 'reset', '--hard', targetHead)
+  await assert.rejects(restarted.continueAfterIntegration(opened.id, integrationId), {code: 'source-changed'})
+  git('-C', targetCwd, 'reset', '--hard', target.head)
+  git('-C', targetCwd, '-c', 'commit.gpgSign=false', 'commit', '-qm', 'Later target head', '--allow-empty')
+  await assert.rejects(restarted.continueAfterIntegration(opened.id, integrationId), {code: 'source-changed'})
+  git('-C', targetCwd, 'reset', '--hard', target.head)
+
+  const original = fake.session(adopted.sessionId)
+  git('-C', adopted.cwd, 'switch', '-qc', 'wrong-source-branch')
+  await assert.rejects(restarted.continueAfterIntegration(opened.id, integrationId), {code: 'source-changed'})
+  git('-C', adopted.cwd, 'switch', '-q', adopted.branch)
+  original.queue.push({id: 'queued-source-work'})
+  await assert.rejects(restarted.continueAfterIntegration(opened.id, integrationId), {code: 'busy'})
+  original.queue.length = 0
+  const savedEvents = await fake.native.readDurableEvents(adopted.sessionId)
+  const deliveries = fake.deliveries.length
+  const activeTask = selected.run.taskId
+  const checkpoint = {runId: opened.id, routeId: adopted.id, sessionId: adopted.sessionId}
+  fake.beforeCreate.set(adopted.title, async input => {
+    assert.equal(input.mergeContinuation, true)
+    await restarted.store.update(db => { delete db.continuations[activeTask] })
+  })
+  await assert.rejects(restarted.continueAfterIntegration(opened.id, integrationId), {code: 'comparison-stale-selection'})
+  const pending = await restarted.get(opened.id)
+  assert.equal(pending.selection.sessionId, adopted.sessionId)
+  assert.equal(pending.integrations[0].continuation.completedAt, undefined)
+  assert.deepEqual(await fake.native.readDurableEvents(adopted.sessionId), savedEvents)
+  await assert.rejects(restarted.continueAfterIntegration(opened.id, integrationId), {code: 'comparison-stale-selection'})
+
+  await restarted.store.update(db => {
+    db.continuations[activeTask] = checkpoint
+    db.runs.find(run => run.id === opened.id).selection.decisionId = 'different-adoption'
+  })
+  await assert.rejects(restarted.continueAfterIntegration(opened.id, integrationId), {code: 'comparison-stale-selection'})
+  await restarted.store.update(db => { db.runs.find(run => run.id === opened.id).selection.decisionId = merge.decisionId })
+  const resumedService = new ComparisonService({}, options)
+  const advance = title => {
+    git('-C', targetCwd, '-c', 'commit.gpgSign=false', 'commit', '-qm', title, '--allow-empty')
+    return git('-C', targetCwd, 'rev-parse', 'HEAD')
+  }
+  const firstHead = advance('Target advanced before confirmation')
+  const firstReview = await resumedService.previewMergeContinuation(opened.id, integrationId)
+  assert.deepEqual(firstReview, {...target, head: firstHead})
+  await assert.rejects(resumedService.continueAfterIntegration(opened.id, integrationId), {code: 'source-changed'})
+  const secondHead = advance('Target advanced after preview')
+  await assert.rejects(resumedService.continueAfterIntegration(opened.id, integrationId, firstReview.head), {code: 'source-changed'})
+  assert.equal(fake.createAttempts.filter(input => input.mergeContinuation).length, 1)
+
+  fake.beforeCreate.set(adopted.title, () => advance('Target advanced during candidate creation'))
+  await assert.rejects(resumedService.continueAfterIntegration(opened.id, integrationId, secondHead), {code: 'source-changed'})
+  fake.beforeCreate.delete(adopted.title)
+  const interrupted = (await resumedService.get(opened.id)).integrations[0]
+  assert.equal(interrupted.continuation.targetHead, secondHead)
+  assert.equal(interrupted.continuation.completedAt, undefined)
+  assert.equal((await resumedService.get(opened.id)).selection.sessionId, adopted.sessionId)
+  const lastHead = git('-C', targetCwd, 'rev-parse', 'HEAD')
+  git('-C', targetCwd, 'reset', '--hard', firstHead)
+  await assert.rejects(resumedService.previewMergeContinuation(opened.id, integrationId), {code: 'source-changed'})
+  await assert.rejects(resumedService.continueAfterIntegration(opened.id, integrationId, firstHead), {code: 'source-changed'})
+  git('-C', targetCwd, 'reset', '--hard', lastHead)
+  const current = await resumedService.previewMergeContinuation(opened.id, integrationId)
+  const continued = await resumedService.continueAfterIntegration(opened.id, integrationId, current.head)
+  const resumed = continued.run.routes.find(item => item.id === adopted.id)
+  assert.notEqual(resumed.sessionId, adopted.sessionId)
+  assert.equal(resumed.cwd, applied.receipt.target.cwd)
+  assert.equal(continued.run.selection.sessionId, resumed.sessionId)
+  assert.equal(continued.run.selection.decisionId, selected.run.selection.decisionId)
+  const continuedReceipt = continued.run.integrations.find(item => item.id === integrationId)
+  assert.equal(continuedReceipt.continuation.completedAt.length > 0, true)
+  assert.equal(continuedReceipt.continuation.sessionId, resumed.sessionId)
+  assert.equal(continuedReceipt.continuation.targetHead, lastHead)
+  assert.equal(resumed.workspaceSnapshot.baseCommit, lastHead)
+  assert.deepEqual(continuedReceipt.target, target)
+  assert.deepEqual(continuedReceipt.verification, interrupted.verification)
+  assert.equal(continuedReceipt.targetSessionId, interrupted.targetSessionId)
+  assert.equal(resumed.priorAttempts.at(-1).sessionId, adopted.sessionId)
+  assert.deepEqual(await fake.native.readDurableEvents(resumed.sessionId), savedEvents)
+  assert.equal(fake.deliveries.length, deliveries)
+  const attempts = fake.createAttempts.filter(input => input.mergeContinuation).map(input => input.sessionId)
+  assert.equal(new Set(attempts).size, 3, 'different confirmed commits reserve different candidate IDs')
+  assert.equal(attempts.at(-1), resumed.sessionId)
+  const later = advance('Work after continuation')
+  const repeated = await resumedService.continueAfterIntegration(opened.id, integrationId)
+  assert.equal(repeated.sessionId, continued.sessionId, 'repeating the continuation reuses the resumed session')
+  assert.deepEqual(repeated.run.integrations[0], continuedReceipt)
+  assert.equal(git('-C', targetCwd, 'rev-parse', 'HEAD'), later)
+  assert.equal(fake.createAttempts.filter(input => input.mergeContinuation).length, 3)
+  assert.equal((await resumedService.applyIntegration(opened.id, preview.fingerprint, ids, merge)).receipt.id, integrationId)
+})
+
+test('a lost merge receipt recovers by ancestry and needs confirmation to continue at an advanced HEAD', async (t) => {
+  const {root, cwd, service, fake, git, options} = await fixture(t)
+  git('restore', '--', 'README.md')
+  const base = git('rev-parse', 'HEAD')
+  const target = join(root, 'release')
+  git('worktree', 'add', '-q', '-b', 'release', target)
+  const opened = await service.openStandalone({nativeWorkbench: true, requireGitChoice: true,
+    clientRequestId: 'receipt-advanced', layout: 'dual', cwd})
+  const route = (await service.get(opened.id)).routes[1]
+  fake.session(route.sessionId).model = modelA
+  await writeFile(join(route.cwd, 'README.md'), 'merged change\n')
+  git('-C', route.cwd, '-c', 'user.name=Test', '-c', 'user.email=test@example.org', '-c', 'commit.gpgSign=false',
+    'commit', '-qam', 'ready')
+  const result = await completePlan(service, fake, opened.id, route, 'receipt-reply', 'reply keeps history')
+  await service.select(opened.id, route.id, result.id)
+  const preview = await service.previewMerge(opened.id, 'release')
+  const merged = await service.applyMerge(opened.id, preview.fingerprint, 'release', true)
+  assert.ok(merged.applied, merged.reason)
+  const mergeId = merged.merge.id
+  await service.store.update(db => {
+    const receipt = db.runs.find(run => run.id === opened.id).merges[0]
+    receipt.status = 'applying'
+    delete receipt.appliedAt
+  })
+  // Advance the target branch with a new commit so the checkout no longer equals the merged version.
+  await writeFile(join(target, 'after.txt'), 'later work\n')
+  git('-C', target, 'add', '--', 'after.txt')
+  git('-C', target, '-c', 'user.name=Test', '-c', 'user.email=test@example.org', '-c', 'commit.gpgSign=false',
+    'commit', '-qm', 'advance after merge')
+  const head = git('-C', target, 'rev-parse', 'HEAD')
+  const restarted = new ComparisonService({}, options)
+  assert.deepEqual(await restarted.previewMergeContinuation(opened.id, mergeId), {cwd: target, branch: 'release', head})
+  const record = (await restarted.get(opened.id)).merges.at(-1)
+  assert.equal(record.status, 'applied', 'a landed merge stays applied even after the target moves on')
+  assert.equal(record.targetChanged, true)
+  await assert.rejects(restarted.continueAfterMerge(opened.id, mergeId), {code: 'source-changed'})
+  const unsafe = async () => {
+    await assert.rejects(restarted.previewMergeContinuation(opened.id, mergeId), {code: 'source-changed'})
+    await assert.rejects(restarted.continueAfterMerge(opened.id, mergeId, head), {code: 'source-changed'})
+  }
+  await writeFile(join(target, 'uncommitted.txt'), 'dirty target')
+  await unsafe()
+  await rm(join(target, 'uncommitted.txt'))
+  git('-C', target, 'switch', '-qc', 'different-release')
+  await unsafe()
+  git('-C', target, 'switch', '-q', 'release')
+  git('-C', target, 'reset', '--hard', base)
+  await unsafe()
+  git('-C', target, '-c', 'user.name=Test', '-c', 'user.email=test@example.org', '-c', 'commit.gpgSign=false',
+    'commit', '-qm', 'Rewritten branch without the merge', '--allow-empty')
+  await assert.rejects(restarted.previewMergeContinuation(opened.id, mergeId), {code: 'source-changed'})
+  const rewritten = git('-C', target, 'rev-parse', 'HEAD')
+  await assert.rejects(restarted.continueAfterMerge(opened.id, mergeId, rewritten), {code: 'source-changed'})
+  git('-C', target, 'reset', '--hard', head)
+  const events = await fake.native.readDurableEvents(route.sessionId)
+  const sent = fake.deliveries.length
+  const continued = await restarted.continueAfterMerge(opened.id, mergeId, head)
+  assert.deepEqual(await fake.native.readDurableEvents(continued.sessionId), events)
+  assert.equal(fake.deliveries.length, sent)
+  const receipt = continued.run.merges.at(-1)
+  assert.deepEqual(receipt.target, record.target)
+  assert.deepEqual(receipt.verification, record.verification)
+  assert.equal(receipt.continuation.targetHead, head)
+})
+
+test('detached worktree cleanup respects the exact preview, restores only its archive, and separates branch deletion', async (t) => {
+  const {cwd, fake, service, options, git} = await fixture(t)
+  const opened = await service.openStandalone({nativeWorkbench: true, requireGitChoice: true, layout: 'quad',
+    clientRequestId: 'detached-recovery', cwd})
+  const run = await service.get(opened.id)
+  const [keep, first, second, spare] = run.routes
+  const firstSession = fake.session(first.sessionId)
+  firstSession.children = [{sessionId: 'already-archived-child', status: 'completed', active: false}]
+  fake.sessions.set('already-archived-child', {...structuredClone(firstSession), children: [], archived: true})
+  const preview = async (next, routes = [first]) => (await next.previewDetachedCleanup(run.id, routes.map(route => route.id))).items
+  const [firstProof, secondProof] = await preview(service, [first, second])
+  assert.equal(firstProof.canRemove, true)
+  assert.equal(secondProof.canRemove, true)
+  assert.ok(firstProof.fingerprint)
+  assert.equal(firstSession.archived, undefined, 'preview does not modify the session')
+  await assert.rejects(service.cleanupDetached(run.id, [first.id], [firstProof]), {code: 'bad-state'})
+  await service.resizeWorkbench(run.id, 'dual', run.routes.map(route => route.id), [first.id, second.id])
+  assert.ok(!(await service.previewCleanup(run.id)).items.some(item => item.routeId === first.id), 'aggregate cleanup never selects live detached worktrees')
+  await assert.rejects(service.cleanupDetached(run.id, [first.id], [secondProof]), {code: 'bad-request'})
+  await writeFile(join(first.cwd, 'local.txt'), 'retain this edit')
+  await assert.rejects(service.cleanupDetached(run.id, [first.id], [firstProof]), {code: 'stale-preview'})
+  assert.equal(await readFile(join(first.cwd, 'local.txt'), 'utf8'), 'retain this edit')
+  await rm(join(first.cwd, 'local.txt'))
+  const approved = await preview(service)
+  assert.equal(approved[0].fingerprint, firstProof.fingerprint, 'detaching does not invalidate an otherwise identical approval')
+  const applied = await service.cleanupDetached(run.id, [first.id], approved)
+  const recycled = applied.routes.find(route => route.id === first.id)
+  await assert.rejects(readFile(join(first.cwd, 'README.md'), 'utf8'), {code: 'ENOENT'})
+  assert.equal(recycled.detachedAt, applied.routes.find(route => route.id === second.id).detachedAt)
+  assert.equal(await readFile(join(second.cwd, 'README.md'), 'utf8'), 'common original\n')
+  assert.equal(firstSession.archived, true)
+  assert.deepEqual(recycled.cleanupArchivedSessionIds, [first.sessionId])
+  assert.ok(fake.session('already-archived-child').archived)
+  const reopened = new ComparisonService({}, options)
+  const replay = await reopened.cleanupDetached(run.id, [first.id], approved)
+  assert.equal(replay.routes.find(route => route.id === first.id).quarantinePath, recycled.quarantinePath)
+  const [restorable] = await preview(reopened)
+  assert.equal(restorable.canRestore, true)
+  assert.equal(restorable.canPurge, true)
+  assert.equal(restorable.canDeleteBranch, true)
+  await assert.rejects(reopened.purgeCleaned(run.id, first.id, restorable.fingerprint, undefined, undefined, true),
+    {code: 'bad-state', message: '旧版工作树目录已保留。'})
+  assert.equal(await readFile(join(recycled.quarantinePath, basename(first.repoRoot), 'README.md'), 'utf8'), 'common original\n')
+  assert.deepEqual(await reopened.previewNativeWorktreeRecovery(second.sessionId), {})
+  assert.deepEqual(await reopened.previewNativeWorktreeRecovery('already-archived-child'), {})
+  await reopened.guardNativeWorktreeUnarchive(second.sessionId)
+  await assert.rejects(reopened.guardNativeWorktreeUnarchive(first.sessionId), {code: 'worktree-recycled'})
+  const {recoveryKey} = await reopened.previewNativeWorktreeRecovery(first.sessionId)
+  await assert.rejects(reopened.restoreNativeWorktree(second.sessionId, recoveryKey), {code: 'stale-preview'})
+  const nativeUnarchive = fake.native.unarchiveCandidate
+  fake.native.unarchiveCandidate = async (input) => {
+    assert.equal(await readFile(join(first.cwd, 'README.md'), 'utf8'), 'common original\n', 'directory is restored before releasing the archive')
+    for (const id of input.sessionIds) await reopened.guardNativeWorktreeUnarchive(id)
+    return nativeUnarchive(input)
+  }
+  assert.deepEqual(await reopened.restoreNativeWorktree(first.sessionId, recoveryKey), {restored: true})
+  fake.native.unarchiveCandidate = nativeUnarchive
+  const restored = await reopened.get(run.id)
+  assert.ok(restored.routes.find(route => route.id === first.id).detachedAt, 'restoration leaves membership for the user to decide')
+  assert.equal(firstSession.archived, false)
+  assert.equal(fake.session('already-archived-child').archived, true)
+  assert.equal(await readFile(join(first.cwd, 'README.md'), 'utf8'), 'common original\n')
+
+  await reopened.cleanupDetached(run.id, [first.id, second.id], await preview(reopened, [first, second]))
+  const [beforeSymbolic] = await preview(reopened)
+  const mainCommit = git('rev-parse', 'refs/heads/main')
+  const candidateRef = `refs/heads/${first.branch}`
+  git('symbolic-ref', candidateRef, 'refs/heads/main')
+  assert.notEqual((await preview(reopened))[0].canDeleteBranch, true)
+  await assert.rejects(reopened.purgeCleaned(run.id, first.id, beforeSymbolic.fingerprint, undefined, beforeSymbolic.branchFingerprint))
+  assert.equal(git('rev-parse', 'refs/heads/main'), mainCommit)
+  assert.equal(await readFile(join(beforeSymbolic.quarantinePath, basename(first.cwd), 'README.md'), 'utf8'), 'common original\n')
+  git('symbolic-ref', '--delete', candidateRef)
+  git('update-ref', candidateRef, mainCommit)
+  const [purgeFirst, purgeSecond] = await preview(reopened, [first, second])
+  await reopened.purgeCleaned(run.id, second.id, purgeSecond.fingerprint)
+  assert.ok(git('branch', '--list', second.branch), 'default purge leaves the branch')
+  git('-c', 'user.name=Test', '-c', 'user.email=test@example.org', '-c', 'commit.gpgSign=false', 'commit', '-qm', 'advance main', '--allow-empty')
+  await assert.rejects(reopened.purgeCleaned(run.id, first.id, purgeFirst.fingerprint, undefined, purgeFirst.branchFingerprint), {code: 'stale-preview'})
+  const [checked] = await preview(reopened)
+  assert.equal(checked.canPurge, true)
+  assert.equal(checked.canDeleteBranch, true)
+  const purged = await reopened.purgeCleaned(run.id, first.id, checked.fingerprint, undefined, checked.branchFingerprint)
+  assert.ok(purged.routes.find(route => route.id === first.id).purgedAt)
+  assert.match(purged.routes.find(route => route.id === first.id).cleanupBranchNotice, /目录和分支.*已永久删除/)
+  assert.equal(git('branch', '--list', first.branch), '')
+  git('update-ref', candidateRef, mainCommit)
+  assert.ok(!(await reopened.previewProjectCleanup(cwd)).items.some(item => item.routeId === first.id),
+    'a branch recreated after deletion does not inherit the old worktree ownership')
+  assert.equal(await readFile(join(keep.cwd, 'README.md'), 'utf8'), 'common original\n')
+  assert.equal(await readFile(join(spare.cwd, 'README.md'), 'utf8'), 'common original\n')
+})
+
+test('confirmed direct cleanup removes only the selected detached Git worktree and keeps its branch and chat', async t => {
+  const {cwd, fake, service, options, git} = await fixture(t)
+  const opened = await service.openStandalone({nativeWorkbench: true, requireGitChoice: true, layout: 'quad',
+    clientRequestId: 'detached-direct-delete', cwd})
+  const run = await service.get(opened.id)
+  const [keep, selected, spare] = run.routes
+  const session = fake.session(selected.sessionId)
+  begin(session, 'Keep the completed chat history', 'detached-direct-message')
+  end(session, 'Completed without changing files')
+  session.children = [{sessionId: 'previously-archived-child', status: 'completed', active: false}]
+  fake.sessions.set('previously-archived-child', {...structuredClone(session), children: [], archived: true})
+  const history = await fake.native.readDurableEvents(selected.sessionId)
+  const head = git('rev-parse', 'HEAD')
+  const scope = [selected.id]
+  const directProof = async () => (await service.previewDirectCleanup(run.id, scope)).items[0]
+  const beforeDetach = await directProof()
+  assert.equal(beforeDetach.canRemove, true, beforeDetach.reason)
+  assert.equal(session.archived, undefined, 'preview leaves the chat alone')
+  await assert.rejects(service.deleteDirectCleanup(run.id, [beforeDetach], scope), {code: 'bad-state'})
+  await service.resizeWorkbench(run.id, 'dual', run.routes.map(route => route.id), [selected.id, spare.id])
+
+  await writeFile(join(selected.cwd, 'local-output.txt'), 'local work made after preview\n')
+  await assert.rejects(service.deleteDirectCleanup(run.id, [beforeDetach], scope), {code: 'stale-preview'})
+  assert.equal(await readFile(join(selected.cwd, 'local-output.txt'), 'utf8'), 'local work made after preview\n')
+  assert.equal(session.archived, undefined)
+  await rm(join(selected.cwd, 'local-output.txt'))
+  const approved = await directProof()
+  assert.equal(approved.canRemove, true, approved.reason)
+  await service.deleteDirectCleanup(run.id, [approved], scope)
+
+  const reopened = new ComparisonService({}, options)
+  const removed = (await reopened.get(run.id)).routes.find(route => route.id === selected.id)
+  const repeated = (await reopened.deleteDirectCleanup(run.id, [approved], scope)).routes.find(route => route.id === selected.id)
+  assert.ok(removed.detachedAt)
+  assert.ok(removed.purgedAt)
+  assert.equal(repeated.purgedAt, removed.purgedAt, 'retrying a confirmed removal preserves its original receipt')
+  assert.equal(removed.quarantinePath, undefined)
+  assert.deepEqual(removed.cleanupArchivedSessionIds, [selected.sessionId])
+  assert.equal(session.archived, true)
+  assert.equal(fake.session('previously-archived-child').archived, true)
+  assert.deepEqual(await fake.native.readDurableEvents(selected.sessionId), history)
+  assert.equal(git('worktree', 'list', '--porcelain').split('\n').includes(`worktree ${selected.cwd}`), false)
+  await assert.rejects(readFile(join(selected.cwd, 'README.md')), {code: 'ENOENT'})
+  assert.equal(git('rev-parse', `refs/heads/${selected.branch}`), head)
+  assert.equal(git('rev-parse', 'refs/heads/main'), head)
+  assert.equal(await readFile(join(cwd, 'README.md'), 'utf8'), 'common uncommitted work\n')
+  for (const route of [keep, spare]) {
+    assert.equal(await readFile(join(route.cwd, 'README.md'), 'utf8'), 'common original\n')
+    assert.equal(fake.session(route.sessionId).archived, undefined)
+  }
+})
+
+test('restoring a recycled window repairs an already unarchived idle native session', async (t) => {
+  const {cwd, fake, service} = await fixture(t)
+  const opened = await service.openStandalone({nativeWorkbench: true, requireGitChoice: true,
+    clientRequestId: 'partially-unarchived-recovery', cwd})
+  const run = await service.get(opened.id)
+  const [, route] = run.routes
+  await service.setWorkbenchWindowAttached(run.id, route.id, false)
+  const {items} = await service.previewDetachedCleanup(run.id, [route.id])
+  await service.cleanupDetached(run.id, [route.id], items)
+  // Simulate a prior Host version that already unarchived this session while its directory was recycled.
+  const native = fake.session(route.sessionId)
+  native.archived = false
+  const [repair] = (await service.previewDetachedCleanup(run.id, [route.id])).items
+  assert.equal(repair.canRestore, true)
+  assert.equal(repair.canPurge, false)
+  native.queue.push({})
+  await assert.rejects(service.restoreCleaned(run.id, route.id, repair.fingerprint), {code: 'busy'})
+  await assert.rejects(readFile(join(route.cwd, 'README.md'), 'utf8'), {code: 'ENOENT'})
+  native.queue.pop()
+  await service.restoreCleaned(run.id, route.id, repair.fingerprint)
+  assert.equal(await readFile(join(route.cwd, 'README.md'), 'utf8'), 'common original\n')
+  assert.equal(native.archived, false)
+})
+
+test('direct worktree preview allows a clean unmerged branch while the old recycle preview still requires merge', async (t) => {
+  const {cwd, fake, service, git} = await fixture(t)
+  const run = await service.get((await service.openStandalone({nativeWorkbench: true, requireGitChoice: true, layout: 'quad',
+    clientRequestId: 'detached-protected', cwd})).id)
+  const [running, dirty, unmerged, shared] = run.routes
+  begin(fake.session(running.sessionId), 'Continue in background', 'running-before-detach')
+  await writeFile(join(dirty.cwd, 'work.txt'), 'unsaved candidate changes')
+  await writeFile(join(unmerged.cwd, 'candidate.txt'), 'committed candidate changes')
+  git('-C', unmerged.cwd, 'add', '--', 'candidate.txt')
+  git('-C', unmerged.cwd, '-c', 'user.name=Test', '-c', 'user.email=test@example.org', '-c', 'commit.gpgSign=false',
+    'commit', '-qm', 'keep unique commit')
+  fake.sessions.set('another-worktree-user', structuredClone(fake.session(shared.sessionId)))
+  const {items} = await service.previewDetachedCleanup(run.id, run.routes.map(route => route.id))
+  assert.deepEqual(items.map(item => item.canRemove), [false, false, false, false])
+  assert.match(items[0].reason, /仍在运行/)
+  assert.match(items[1].reason, /未提交改动/)
+  assert.match(items[2].reason, /未合入主线/)
+  assert.match(items[3].reason, /其他会话仍引用/)
+  const direct = await service.previewDirectCleanup(run.id, run.routes.map(route => route.id))
+  assert.deepEqual(direct.items.map(item => item.canRemove), [false, false, true, false])
+  assert.ok(run.routes.every(route => !fake.session(route.sessionId).archived))
+  git('merge', '--ff-only', unmerged.branch)
+  const merged = (await service.previewDetachedCleanup(run.id, [unmerged.id])).items[0]
+  assert.equal(merged.canRemove, true, 'dirty-free merged changes need no older result snapshot')
+  await service.setWorkbenchWindowAttached(run.id, unmerged.id, false)
+  await service.cleanupDetached(run.id, [unmerged.id], [merged])
+  assert.equal(await readFile(join(cwd, 'candidate.txt'), 'utf8'), 'committed candidate changes')
+})
+
+test('direct cleanup protects ignored local files, borrowed Git worktrees, and the source directory', async t => {
+  const {root, cwd, fake, service, git} = await fixture(t)
+  await writeFile(join(cwd, '.gitignore'), 'private-result.txt\n')
+  git('add', '.gitignore')
+  git('-c', 'user.name=Test', '-c', 'user.email=test@example.org', '-c', 'commit.gpgSign=false',
+    'commit', '-qm', 'Ignore local output')
+  const run = await service.get((await service.openStandalone({nativeWorkbench: true, requireGitChoice: true,
+    layout: 'quad', clientRequestId: 'direct-delete-protected-directories', cwd})).id)
+  const [ignored, borrowed, original] = run.routes
+  const ignoredPath = join(ignored.cwd, 'private-result.txt')
+  await writeFile(ignoredPath, 'private output\n')
+  assert.equal(git('-C', ignored.cwd, 'status', '--porcelain'), '', 'Git default status hides ignored files')
+  const borrowedPath = join(root, 'borrowed-worktree')
+  git('worktree', 'add', '-qb', 'borrowed-worktree', borrowedPath)
+  await service.setWorktree(run.id, borrowed.id, {mode: 'existing', path: borrowedPath})
+  await service.setWorktree(run.id, original.id, {mode: 'current'})
+
+  const scope = [ignored.id, borrowed.id, original.id]
+  const {items} = await service.previewDirectCleanup(run.id, scope)
+  assert.deepEqual(items.map(item => [item.routeId, item.canRemove]), scope.map(id => [id, false]))
+  assert.equal(await readFile(ignoredPath, 'utf8'), 'private output\n')
+  assert.equal(await readFile(join(borrowedPath, 'README.md'), 'utf8'), 'common original\n')
+  assert.equal(await readFile(join(cwd, 'README.md'), 'utf8'), 'common uncommitted work\n')
+  assert.equal(fake.source.archived, undefined)
+})
+
+test('cleanup preview lists a worktree a window left behind after switching', async (t) => {
+  const {cwd, service, fake, git} = await fixture(t)
+  git('config', 'user.name', 'Test')
+  git('config', 'user.email', 'test@example.org')
+  git('restore', '--', 'README.md')
+  const opened = await service.openStandalone({nativeWorkbench: true, requireGitChoice: true,
+    clientRequestId: 'cleanup-previous', layout: 'dual', cwd})
+  const route = (await service.get(opened.id)).routes[1]
+  const original = route.cwd
+  // Switch the window to a different worktree; the original tree stays on disk as a previous managed worktree.
+  const second = join(cwd, '..', 'second-tree')
+  git('worktree', 'add', '-qb', 'codex/second', second)
+  await service.setWorktree(opened.id, route.id, {mode: 'existing', path: second})
+  // Adopting something makes the preview list removable/labelled rows; previous trees must appear too.
+  const preview = await service.previewCleanup(opened.id)
+  const paths = preview.items.map(item => item.path)
+  assert.ok(paths.some(path => path === original || path.startsWith(original)),
+    'the abandoned worktree is listed for reclamation: ' + JSON.stringify(paths))
+})
+
+test('deleting a combination transfers remaining project directories and completes cleanup with the branch retained', async t => {
+  const {root, cwd, service, fake, git, options} = await fixture(t)
+  const opened = await service.openStandalone({nativeWorkbench: true, requireGitChoice: true,
+    clientRequestId: 'manage-deleted-group', layout: 'quad', cwd})
+  const run = await service.get(opened.id)
+  const [first, recycled, changed, last] = run.routes
+  await service.resizeWorkbench(run.id, 'dual', run.routes.map(route => route.id), [recycled.id, changed.id])
+  const original = (await service.previewProjectCleanup(root)).items
+  assert.deepEqual(original.map(item => item.routeId).sort(), [recycled.id, changed.id].sort())
+  const firstChoice = original.find(item => item.routeId === recycled.id)
+  const secondChoice = original.find(item => item.routeId === changed.id)
+  assert.ok(firstChoice.canRemove, firstChoice.reason)
+  await writeFile(join(changed.cwd, 'keep-for-review.txt'), 'local changes\n')
+  await assert.rejects(service.cleanupProjectWorktrees(cwd, [firstChoice, secondChoice]), {code: 'stale-preview'})
+  assert.ok((await readFile(join(recycled.cwd, 'README.md'))).length, 'an unapproved change prevents starting the batch')
+  const recycledProject = await service.cleanupProjectWorktrees(cwd, [firstChoice])
+  assert.equal(recycledProject.items.find(item => item.routeId === recycled.id).state, 'recycled')
+  assert.equal(fake.session(recycled.sessionId).archived, true)
+  const scope = await service.inspectWorkbenchDeletion(run.id)
+  assert.deepEqual(scope.sessionIds, [first.sessionId, last.sessionId].sort())
+  assert.ok(scope.preservedSessionIds.includes(recycled.sessionId))
+  assert.ok(scope.managedBranches.includes(recycled.branch))
+  const deletion = await service.deleteWorkbenchConversation(run.id, {
+    prepare: async proposed => proposed.sessionIds.map(sessionId => ({sessionId, revision: 'fixture'})),
+    finish: async jobs => {
+      for (const job of jobs) fake.sessions.delete(job.sessionId)
+      return true
+    },
+  })
+  assert.equal(deletion.status, 'removed')
+  const restarted = new ComparisonService({}, options)
+  await assert.rejects(restarted.get(run.id), {code: 'not-found'})
+  const saved = await restarted.previewProjectCleanup(root)
+  assert.ok(saved.items.some(item => item.routeId === first.id), 'a tree left by a deleted attached chat is still listed')
+  const prior = saved.items.find(item => item.routeId === recycled.id)
+  const local = saved.items.find(item => item.routeId === changed.id)
+  assert.equal(prior.state, 'recycled')
+  assert.equal(prior.canRestore, true, prior.reason)
+  assert.equal(local.canRemove, false)
+  await assert.rejects(readFile(join(recycled.cwd, 'README.md')), {code: 'ENOENT'})
+  assert.equal(await readFile(join(changed.cwd, 'keep-for-review.txt'), 'utf8'), 'local changes\n')
+  const restored = (await restarted.changeProjectWorktree(cwd, prior.id, prior.fingerprint, 'restore')).items.find(item => item.id === prior.id)
+  assert.equal(restored.state, 'detached')
+  assert.equal(fake.session(recycled.sessionId).archived, false)
+  assert.equal(await readFile(join(recycled.cwd, 'README.md'), 'utf8'), 'common original\n')
+  const again = (await restarted.cleanupProjectWorktrees(cwd, [restored])).items.find(item => item.id === prior.id)
+  assert.equal(again.state, 'recycled')
+  const storedWorktree = (await restarted.store.read()).projectWorktrees.find(tree => tree.id === prior.id)
+  const removed = await restarted.changeProjectWorktree(cwd, prior.id, again.fingerprint, 'purge')
+  assert.ok(!removed.items.some(item => item.id === prior.id))
+  assert.ok(removed.notice.includes(recycled.branch))
+  assert.ok(git('branch', '--list', recycled.branch), 'directory-only deletion leaves the branch')
+  assert.ok(git('branch', '--list', 'main'))
+  await restarted.store.update(db => {
+    // Older versions kept the deleted directory in the project catalog to offer branch removal later.
+    db.projectWorktrees.push({...storedWorktree, purgedAt: new Date().toISOString()})
+  })
+  assert.ok(!(await restarted.previewDirectProjectCleanup(cwd)).items.some(item => item.id === prior.id))
+  assert.ok(!(await restarted.store.read()).projectWorktrees.some(tree => tree.id === prior.id))
+  assert.ok(git('branch', '--list', recycled.branch))
+
+  const retained = (await restarted.previewDirectProjectCleanup(cwd)).items.find(item => item.routeId === first.id)
+  assert.equal(retained.canRemove, true, retained.reason)
+  const result = await restarted.deleteProjectWorktrees(cwd, [retained], true)
+  assert.deepEqual(result.items, [])
+  assert.ok(!(await restarted.store.read()).projectWorktrees.some(tree => tree.id === retained.id),
+    'focused deletion removes the purged record without waiting for a project refresh')
+  assert.ok(result.notice.includes(first.branch))
+  assert.equal(git('branch', '--list', first.branch), first.branch)
+  assert.equal(git('worktree', 'list', '--porcelain').split('\n').includes(`worktree ${first.cwd}`), false)
+  assert.equal(await readFile(join(last.cwd, 'README.md'), 'utf8'), 'common original\n')
+  assert.equal(await readFile(join(changed.cwd, 'keep-for-review.txt'), 'utf8'), 'local changes\n')
+})
+
+test('project direct cleanup removes the directory from the list and reports its retained branch', async t => {
+  const {cwd, service, fake, git, options} = await fixture(t)
+  const run = await service.get((await service.openStandalone({nativeWorkbench: true, requireGitChoice: true,
+    layout: 'quad', clientRequestId: 'project-direct-delete', cwd})).id)
+  const [clean, changed, legacy] = run.routes
+  for (const route of [clean, changed, legacy]) await service.setWorkbenchWindowAttached(run.id, route.id, false)
+  const entry = async (instance, route) => (await instance.previewDirectProjectCleanup(cwd)).items.find(item => item.routeId === route.id)
+  const cleanProof = await entry(service, clean)
+  const changedProof = await entry(service, changed)
+  assert.equal(cleanProof.canRemove, true, cleanProof.reason)
+  assert.equal(changedProof.canRemove, true, changedProof.reason)
+  const available = (await service.worktreeOptions(run.id)).worktrees
+  assert.equal(available.find(tree => tree.path === clean.cwd).cleanupId, cleanProof.id)
+  assert.equal(available.find(tree => tree.path === run.routes[3].cwd).cleanupId, undefined)
+  assert.equal(available.find(tree => tree.path === cwd).cleanupId, undefined)
+  const focused = await service.previewDirectProjectCleanup(cwd, cleanProof.id)
+  assert.deepEqual(focused.items.map(item => [item.id, item.path, item.fingerprint]), [[cleanProof.id, clean.cwd, cleanProof.fingerprint]])
+  await assert.rejects(service.deleteProjectWorktrees(cwd, [cleanProof, changedProof], true), {code: 'bad-request'})
+
+  await writeFile(join(changed.cwd, 'local.txt'), 'keep this\n')
+  await assert.rejects(service.deleteProjectWorktrees(cwd, [cleanProof, changedProof]), {code: 'stale-preview'})
+  assert.equal(await readFile(join(clean.cwd, 'README.md'), 'utf8'), 'common original\n')
+  assert.equal(fake.session(clean.sessionId).archived, undefined, 'stale batches are rejected before applying any entry')
+  assert.equal(await readFile(join(changed.cwd, 'local.txt'), 'utf8'), 'keep this\n')
+
+  const oldChoice = (await service.previewProjectCleanup(cwd)).items.find(item => item.routeId === legacy.id)
+  const recycled = (await service.cleanupProjectWorktrees(cwd, [oldChoice])).items.find(item => item.id === oldChoice.id)
+  assert.equal(recycled.state, 'recycled', 'an old client request stays reversible')
+  assert.ok(recycled.quarantinePath)
+  assert.equal(recycled.canRestore, true, recycled.reason)
+  const oldInNew = await entry(service, legacy)
+  assert.equal(oldInNew.canRemove, false)
+  assert.equal(oldInNew.canRestore, true)
+  await assert.rejects(service.deleteProjectWorktrees(cwd, [oldInNew]), {code: 'stale-preview'})
+
+  const approved = await entry(service, clean)
+  const cleanupProbe = t.mock.method(service, 'projectCleanupEntries')
+  const deleted = await service.deleteProjectWorktrees(cwd, [approved], true)
+  assert.ok(deleted.notice.includes(clean.branch))
+  assert.deepEqual(deleted.items, [])
+  assert.deepEqual(cleanupProbe.mock.calls.map(call => call.arguments), [[cwd, new Set([approved.id]), true]],
+    'single-worktree deletion does not preview other project worktrees')
+  const reopened = new ComparisonService({}, options)
+  assert.equal(await entry(reopened, clean), undefined)
+  assert.equal(fake.session(clean.sessionId).archived, true)
+  assert.equal(git('rev-parse', `refs/heads/${clean.branch}`), git('rev-parse', 'HEAD'))
+  assert.equal(git('worktree', 'list', '--porcelain').split('\n').includes(`worktree ${clean.cwd}`), false)
+
+  await reopened.changeProjectWorktree(cwd, recycled.id, oldInNew.fingerprint, 'restore')
+  assert.equal(await readFile(join(legacy.cwd, 'README.md'), 'utf8'), 'common original\n')
+  assert.equal(fake.session(legacy.sessionId).archived, false)
+  git('worktree', 'remove', '--', legacy.cwd)
+  assert.equal(await entry(reopened, legacy), undefined, 'a checkout removed through Git also leaves the cleanup list')
+  assert.ok(git('branch', '--list', legacy.branch))
+  assert.ok(git('branch', '--list', clean.branch))
+  assert.equal(await readFile(join(changed.cwd, 'local.txt'), 'utf8'), 'keep this\n')
+  assert.equal(await readFile(join(cwd, 'README.md'), 'utf8'), 'common uncommitted work\n')
+})
+
+async function gitBranchCleanupFixture(t) {
+  const {root, cwd, git, fake, service: shared, options} = await fixture(t)
+  const service = new ComparisonService(shared.ctx, {...options, directWorktreeCleanupOnly: true})
+  const run = await service.get((await service.openStandalone({nativeWorkbench: true, requireGitChoice: true,
+    layout: 'dual', clientRequestId: 'git-branch-cleanup', cwd})).id)
+  const preview = async path => {
+    const {worktrees} = await service.worktreeOptions(run.id)
+    const id = worktrees.find(tree => tree.path === path)?.cleanupId
+    assert.ok(id, 'the worktree has a cleanup entry')
+    return (await service.previewDirectProjectCleanup(cwd, id)).items[0]
+  }
+  const checkout = (name, startPoint = 'main') => {
+    const branch = `feature/${name}`
+    const path = join(root, name)
+    git('worktree', 'add', '-qb', branch, '--', path, startPoint)
+    return {branch, path}
+  }
+  const commit = (path, title) => {
+    git('-C', path, '-c', 'user.name=Test', '-c', 'user.email=test@example.org',
+      '-c', 'commit.gpgSign=false', 'commit', '--allow-empty', '-qm', title)
+    return git('-C', path, 'rev-parse', 'HEAD')
+  }
+  const branchExists = branch => Boolean(git('branch', '--list', '--format=%(refname)', branch))
+  const confirm = (item, deleteBranch = false) => service.deleteProjectWorktrees(cwd, [{id: item.id, fingerprint: item.fingerprint,
+    ...(deleteBranch ? {deleteBranch: true, branchFingerprint: item.branchFingerprint} : {})}], true)
+  return {root, cwd, git, fake, service, run, preview, checkout, commit, branchExists, confirm}
+}
+
+test('DSH directory cleanup accepts a live branch change and expires a switch to a missing checkout', async t => {
+  const {git, fake, service, run, preview, checkout, confirm} = await gitBranchCleanupFixture(t)
+  const [first, second] = run.routes
+  const target = checkout('abandoned-switch')
+  await service.store.update(db => {
+    const route = db.runs.find(item => item.id === run.id).routes.find(item => item.id === first.id)
+    route.workspaceTransition = {choice: {mode: 'existing', path: target.path}, destinationCwd: target.path,
+      sourceSessionId: first.sessionId, sourceCwd: first.cwd, atSeq: -1, attempt: first.attempt + 1}
+  })
+  assert.match((await preview(first.repoRoot)).reason, /正在切换/)
+  git('worktree', 'remove', '--', target.path)
+  git('-C', first.repoRoot, 'switch', '-qc', 'external-switch')
+  const item = await preview(first.repoRoot)
+  assert.equal(item.canRemove, true, item.reason)
+  assert.equal(item.branch, 'external-switch')
+  await confirm(item)
+  const expired = (await service.get(run.id)).routes.find(item => item.id === first.id)
+  assert.equal(expired.workspaceTransition, undefined)
+  assert.equal(expired.releasedWorktree.branch, 'external-switch')
+  assert.ok((await service.worktreeOptions(run.id)).resumableBranches.includes('external-switch'))
+  await assert.rejects(service.switchWorktreeBranch(run.id, second.id, 'external-switch'), /原会话续聊/)
+  await service.resumeReleasedWorktree(run.id, first.id)
+  assert.equal(git('-C', first.repoRoot, 'branch', '--show-current'), 'external-switch')
+  assert.ok(!fake.session(first.sessionId).archived)
+  assert.ok(!(await service.worktreeOptions(run.id)).resumableBranches.includes('external-switch'))
+})
+
+test('DSH group deletion can be reviewed after an unsuccessful switch loses its destination checkout', async t => {
+  const {cwd, git, fake, service, run, checkout} = await gitBranchCleanupFixture(t)
+  const [route] = run.routes
+  const target = checkout('missing-group-destination')
+  const session = fake.session(route.sessionId)
+  begin(session, 'Keep working in the original checkout')
+  end(session, 'Keep this original reply')
+  const history = structuredClone(session.events)
+  const originalHead = git('rev-parse', `refs/heads/${route.branch}`)
+  const targetHead = git('rev-parse', `refs/heads/${target.branch}`)
+  const localPath = join(route.cwd, 'keep-local-file.txt')
+  await writeFile(localPath, 'uncommitted work belongs to the original window\n')
+
+  fake.failCreate.add(route.title)
+  await assert.rejects(service.setWorktree(run.id, route.id, {mode: 'existing', path: target.path}), /Fixture directory refused/)
+  const storedRoute = async () => (await service.store.read()).runs.find(saved => saved.id === run.id)
+    .routes.find(saved => saved.id === route.id)
+  const {workspaceTransition: pending} = await storedRoute()
+  assert.equal(pending.destinationCwd, target.path)
+  assert.equal(pending.created, undefined)
+  assert.equal(pending.allocated, undefined)
+  assert.equal(fake.sessions.has(`session-comparison-${route.id}-${pending.attempt}`), false)
+  await assert.rejects(service.inspectWorkbenchDeletion(run.id), {code: 'busy'})
+  assert.deepEqual((await storedRoute()).workspaceTransition, pending)
+
+  git('worktree', 'remove', '--', target.path)
+  await assert.rejects(lstat(target.path), {code: 'ENOENT'})
+  assert.ok(!git('worktree', 'list', '--porcelain').split('\n').includes(`worktree ${target.path}`))
+  const scope = await service.inspectWorkbenchDeletion(run.id)
+  assert.ok(scope.sessionIds.includes(route.sessionId))
+  assert.ok(scope.directories.includes(route.cwd))
+  assert.ok(!scope.directories.includes(target.path))
+  const after = await storedRoute()
+  assert.equal(after.workspaceTransition, undefined)
+  assert.equal(after.sessionId, route.sessionId)
+  assert.equal(after.cwd, route.cwd)
+  assert.deepEqual(after.allocatedWorktree, route.allocatedWorktree)
+  assert.equal(fake.session(route.sessionId).cwd, route.cwd)
+  assert.deepEqual(await fake.native.readDurableEvents(route.sessionId), history)
+  assert.equal(git('rev-parse', `refs/heads/${route.branch}`), originalHead)
+  assert.equal(git('rev-parse', `refs/heads/${target.branch}`), targetHead)
+  assert.equal(await readFile(localPath, 'utf8'), 'uncommitted work belongs to the original window\n')
+  assert.equal(await readFile(join(cwd, 'README.md'), 'utf8'), 'common uncommitted work\n')
+})
+
+test('DSH group deletion preserves a pending switch with an existing candidate session', async t => {
+  const {git, fake, service, run, checkout} = await gitBranchCleanupFixture(t)
+  const [route] = run.routes
+  const target = checkout('missing-group-destination-with-candidate')
+  const session = fake.session(route.sessionId)
+  begin(session, 'Keep the original chat')
+  end(session, 'This is the original reply')
+  fake.beforeCreate.set(route.title, () => {
+    begin(session, 'Started another turn while changing directories')
+    end(session, 'Completed in the original checkout')
+  })
+  await assert.rejects(service.setWorktree(run.id, route.id, {mode: 'existing', path: target.path}), {code: 'source-changed'})
+  const storedRoute = async () => (await service.store.read()).runs.find(saved => saved.id === run.id)
+    .routes.find(saved => saved.id === route.id)
+  const {workspaceTransition: pending} = await storedRoute()
+  assert.equal(pending.created, true)
+  const candidate = `session-comparison-${route.id}-${pending.attempt}`
+  assert.equal(fake.session(candidate).cwd, target.path)
+  const candidateHistory = await fake.native.readDurableEvents(candidate)
+
+  git('worktree', 'remove', '--', target.path)
+  await assert.rejects(service.inspectWorkbenchDeletion(run.id), {code: 'busy'})
+  assert.deepEqual((await storedRoute()).workspaceTransition, pending)
+
+  // The host created the candidate, but the application stopped before writing the flag.
+  const beforeMarker = {...pending}
+  delete beforeMarker.created
+  await service.store.update(db => {
+    db.runs.find(saved => saved.id === run.id).routes.find(saved => saved.id === route.id).workspaceTransition = beforeMarker
+  })
+  await assert.rejects(service.inspectWorkbenchDeletion(run.id), {code: 'busy'})
+  assert.deepEqual((await storedRoute()).workspaceTransition, beforeMarker)
+  assert.deepEqual(await fake.native.readDurableEvents(candidate), candidateHistory)
+  assert.ok(git('branch', '--list', target.branch))
+})
+
+test('DSH can add a removed window back after deleting only its detached Git directory', async t => {
+  const {git, fake, service, run} = await gitBranchCleanupFixture(t)
+  const route = run.routes[1]
+  const session = fake.session(route.sessionId)
+  begin(session, 'Keep this chat when the directory is removed')
+  end(session, 'The files are clean')
+  await service.get(run.id)
+  git('-C', route.repoRoot, 'switch', '--detach', 'HEAD')
+  const scope = [route.id]
+  const [item] = (await service.previewDirectCleanup(run.id, scope)).items
+  assert.equal(item.canRemove, true, item.reason)
+  await service.setWorkbenchWindowAttached(run.id, route.id, false)
+  await service.deleteDirectCleanup(run.id, [item], scope)
+  const repeated = (await service.deleteDirectCleanup(run.id, [item], scope)).routes.find(item => item.id === route.id)
+  assert.ok(repeated.detachedAt)
+  assert.equal(repeated.releasedWorktree.fingerprint, item.fingerprint)
+  assert.equal(repeated.releasedWorktree.branch, undefined)
+  assert.ok(!session.archived)
+  await service.setWorkbenchWindowAttached(run.id, route.id, true)
+  await assert.rejects(lstat(route.repoRoot), {code: 'ENOENT'})
+  await service.resumeReleasedWorktree(run.id, route.id)
+  assert.equal(git('-C', route.repoRoot, 'branch', '--show-current'), '')
+  assert.ok(!session.archived)
+})
+
+test('DSH refuses to create or switch a checkout while its workbench is archived', async t => {
+  const {cwd, git, fake, service, run} = await gitBranchCleanupFixture(t)
+  nativeGroupArchive(service, fake)
+  const route = run.routes[0]
+  begin(fake.session(route.sessionId), 'A conversation to archive')
+  end(fake.session(route.sessionId), 'Keep this history')
+  await service.get(run.id)
+  const receipt = await service.setWorkbenchArchived(run.id, true)
+  assert.ok(receipt.archivedAt)
+  const before = git('worktree', 'list', '--porcelain')
+  await assert.rejects(service.createProjectWorktree(run.id, {mode: 'create', branch: 'audit/archived'}), /已归档/)
+  await assert.rejects(service.setWorktree(run.id, route.id, {mode: 'current'}), /已归档/)
+  await assert.rejects(service.switchWorktreeBranch(run.id, route.id, 'main'), /已归档/)
+  assert.equal(git('worktree', 'list', '--porcelain'), before)
+  assert.equal(git('-C', cwd, 'branch', '--show-current'), 'main')
+  await service.setWorkbenchArchived(run.id, false, receipt.archivedAt)
+  assert.equal((await service.get(run.id)).archivedAt, undefined)
+})
+
+test('DSH keeps the local branch by default and deletes a merged one only on explicit opt-in', async t => {
+  const {cwd, git, fake, service, run, preview, checkout, commit, branchExists, confirm} = await gitBranchCleanupFixture(t)
+  const kept = checkout('keep-merged-branch')
+  const removed = checkout('remove-merged-branch')
+  await writeFile(join(removed.path, 'saved.txt'), 'saved in main on merge\n')
+  git('-C', removed.path, 'add', '--', 'saved.txt')
+  const mergedCommit = commit(removed.path, 'Commit the work before merging')
+  git('merge', '--ff-only', removed.branch)
+  const history = structuredClone(fake.source.events)
+  const historyReads = t.mock.method(fake.native, 'readSessionReferences')
+
+  const keepPreview = await preview(kept.path)
+  assert.equal(keepPreview.canRemove, true, keepPreview.reason)
+  assert.equal(keepPreview.canDeleteBranch, true)
+  assert.ok(keepPreview.branchFingerprint)
+  // A caller posting a preview item has not checked the optional branch deletion box.
+  await service.deleteProjectWorktrees(cwd, [keepPreview], true)
+  await assert.rejects(lstat(kept.path), {code: 'ENOENT'})
+  assert.equal(branchExists(kept.branch), true)
+  assert.ok(!(await service.worktreeOptions(run.id)).resumableBranches.includes(kept.branch))
+
+  const removePreview = await preview(removed.path)
+  assert.equal(removePreview.canDeleteBranch, true)
+  assert.ok(removePreview.branchFingerprint)
+  const result = await confirm(removePreview, true)
+  await assert.rejects(lstat(removed.path), {code: 'ENOENT'})
+  assert.equal(branchExists(removed.branch), false)
+  assert.equal(git('rev-parse', 'main'), mergedCommit)
+  assert.equal(await readFile(join(cwd, 'saved.txt'), 'utf8'), 'saved in main on merge\n')
+  assert.equal(await readFile(join(cwd, 'README.md'), 'utf8'), 'common uncommitted work\n')
+  assert.deepEqual(fake.source.events, history)
+  assert.equal(historyReads.mock.callCount(), 0)
+  assert.equal((await confirm(removePreview, true)).notice, result.notice, 'retry preserves the previously confirmed outcome')
+  const route = run.routes.find(route => route.repoRoot !== cwd)
+  await service.switchWorktreeBranch(run.id, route.id, kept.branch)
+  assert.equal(git('-C', route.repoRoot, 'branch', '--show-current'), kept.branch)
+})
+
+test('DSH leaves the local branch option out for unmerged, checked out or resumable work', async t => {
+  const {root, cwd, git, fake, run, preview, checkout, commit, confirm} = await gitBranchCleanupFixture(t)
+  const unmerged = checkout('unmerged-branch')
+  commit(unmerged.path, 'Commit outside main')
+  const otherCheckout = checkout('branch-checked-out-twice')
+  git('worktree', 'add', '--force', '--quiet', '--', join(root, 'same-branch-again'), otherCheckout.branch)
+  const ordinary = checkout('ordinary-dsh-history')
+  fake.sessions.set('archived-native-history', {cwd: join(ordinary.path, 'child'), archived: true, turn: 0, events: [], queue: []})
+
+  for (const path of [unmerged.path, otherCheckout.path, ordinary.path, run.routes[1].repoRoot]) {
+    const item = await preview(path)
+    assert.equal(item.canRemove, true, item.reason)
+    assert.ok(!item.canDeleteBranch, path)
+    assert.equal(item.branchFingerprint, undefined, path)
+  }
+
+  // The worktree is gone but its ordinary session still depends on the branch.
+  await confirm(await preview(ordinary.path))
+  await assert.rejects(lstat(ordinary.path), {code: 'ENOENT'})
+  const newLocation = join(root, 'moved-branch-with-released-session')
+  git('worktree', 'add', '-q', '--', newLocation, ordinary.branch)
+  const protectedBranch = await preview(newLocation)
+  assert.equal(protectedBranch.canRemove, true, protectedBranch.reason)
+  assert.ok(!protectedBranch.canDeleteBranch)
+  assert.equal(protectedBranch.branchFingerprint, undefined)
+})
+
+test('DSH preserves both a Git worktree and its local branch if confirmation becomes stale', async t => {
+  const {cwd, git, fake, preview, checkout, commit, branchExists, confirm} = await gitBranchCleanupFixture(t)
+  const dirty = checkout('file-after-branch-preview')
+  const dirtyApproval = await preview(dirty.path)
+  assert.equal(dirtyApproval.canDeleteBranch, true)
+  const localFile = join(dirty.path, 'new-file.txt')
+  await writeFile(localFile, 'preserve this local file\n')
+  await assert.rejects(confirm(dirtyApproval, true))
+  assert.equal(await readFile(localFile, 'utf8'), 'preserve this local file\n')
+  assert.equal(branchExists(dirty.branch), true)
+
+  const attached = checkout('attach-after-branch-preview')
+  const attachedApproval = await preview(attached.path)
+  assert.equal(attachedApproval.canDeleteBranch, true)
+  fake.sessions.set('new-native-continuation', {cwd: attached.path, turn: 0, events: [], queue: []})
+  await assert.rejects(confirm(attachedApproval, true))
+  assert.ok((await lstat(attached.path)).isDirectory())
+  assert.equal(branchExists(attached.branch), true)
+
+  const movedMain = checkout('main-moves-after-branch-preview')
+  const base = git('rev-parse', 'main')
+  const newHead = commit(movedMain.path, 'Work merged before preview')
+  git('merge', '--ff-only', movedMain.branch)
+  const changedApproval = await preview(movedMain.path)
+  assert.equal(changedApproval.canDeleteBranch, true)
+  git('-C', cwd, 'update-ref', 'refs/heads/main', base, newHead)
+  await assert.rejects(confirm(changedApproval, true))
+  assert.ok((await lstat(movedMain.path)).isDirectory())
+  assert.equal(git('rev-parse', `refs/heads/${movedMain.branch}`), newHead)
+})
+
+test('DSH reports a retained local branch if it changes after its worktree is removed', async t => {
+  const {cwd, git, fake, preview, checkout, commit, confirm} = await gitBranchCleanupFixture(t)
+  const selected = checkout('move-branch-during-removal')
+  const approvedCommit = git('rev-parse', `refs/heads/${selected.branch}`)
+  const replacementCommit = commit(cwd, 'A different commit that is already on main')
+  const approval = await preview(selected.path)
+  assert.equal(approval.canDeleteBranch, true)
+
+  const originalProof = fake.native.canDeleteWorktreeBranch
+  let changedAfterFolderRemoval = false
+  t.mock.method(fake.native, 'canDeleteWorktreeBranch', async path => {
+    const present = await lstat(path).then(() => true, error => {
+      if (error.code !== 'ENOENT') throw error
+      return false
+    })
+    if (!present && path === selected.path && !changedAfterFolderRemoval) {
+      assert.equal(git('rev-parse', `refs/heads/${selected.branch}`), approvedCommit,
+        'the branch is still present when removal of the directory has finished')
+      git('update-ref', `refs/heads/${selected.branch}`, replacementCommit, approvedCommit)
+      changedAfterFolderRemoval = true
+    }
+    return originalProof(path)
+  })
+
+  const result = await confirm(approval, true)
+  assert.equal(changedAfterFolderRemoval, true)
+  assert.deepEqual(result.items, [])
+  assert.match(result.notice, /保留.*分支|分支.*保留/)
+  await assert.rejects(lstat(selected.path), {code: 'ENOENT'})
+  assert.equal(git('rev-parse', `refs/heads/${selected.branch}`), replacementCommit)
+  assert.equal(git('rev-parse', 'main'), replacementCommit)
+})
+
+test('DSH keeps a removed worktree absent when Git refuses the optional local branch deletion', async t => {
+  const {cwd, git, fake, preview, checkout, confirm} = await gitBranchCleanupFixture(t)
+  const selected = checkout('lock-branch-after-directory-removal')
+  const head = git('rev-parse', `refs/heads/${selected.branch}`)
+  const approval = await preview(selected.path)
+  assert.equal(approval.canDeleteBranch, true)
+
+  const originalProof = fake.native.canDeleteWorktreeBranch
+  const refLock = join(cwd, '.git', 'refs', 'heads', `${selected.branch}.lock`)
+  let lockCreated = false
+  t.mock.method(fake.native, 'canDeleteWorktreeBranch', async path => {
+    const present = await lstat(path).then(() => true, error => {
+      if (error.code !== 'ENOENT') throw error
+      return false
+    })
+    if (!present && path === selected.path && !lockCreated) {
+      await writeFile(refLock, '', {flag: 'wx'})
+      lockCreated = true
+    }
+    return originalProof(path)
+  })
+
+  const result = await confirm(approval, true)
+  assert.equal(lockCreated, true)
+  assert.deepEqual(result.items, [])
+  assert.match(result.notice, /保留.*分支|分支.*保留/)
+  await assert.rejects(lstat(selected.path), {code: 'ENOENT'})
+  assert.equal(git('rev-parse', `refs/heads/${selected.branch}`), head)
+})
+
+test('DSH keeps a worktree when a new detached commit appears during the final activity check', async t => {
+  const {git, fake, preview, checkout, commit, confirm} = await gitBranchCleanupFixture(t)
+  const selected = checkout('detached-commit-after-confirmation')
+  const approval = await preview(selected.path)
+  assert.equal(approval.canRemove, true, approval.reason)
+  let detachedCommit
+  const original = fake.native.readActiveWorktreeReferences
+  t.mock.method(fake.native, 'readActiveWorktreeReferences', async path => {
+    if (path === selected.path && !detachedCommit) {
+      git('-C', path, 'switch', '-q', '--detach')
+      detachedCommit = commit(path, 'A new unpublished commit')
+    }
+    return original(path)
+  })
+
+  await assert.rejects(confirm(approval), /保留.*提交|状态已变化/)
+  assert.ok(detachedCommit)
+  assert.equal(git('-C', selected.path, 'rev-parse', 'HEAD'), detachedCommit)
+  assert.ok((await lstat(selected.path)).isDirectory())
+})
+
+test('DSH uses native branch protection for a concurrent rebase after its worktree is removed', async t => {
+  const {root, cwd, git, fake, preview, checkout, commit, confirm} = await gitBranchCleanupFixture(t)
+  const selected = checkout('branch-rebases-after-directory-removal')
+  const onto = 'conflicting-target'
+  git('branch', onto)
+  await writeFile(join(selected.path, 'overlap.txt'), 'window side\n')
+  git('-C', selected.path, 'add', 'overlap.txt')
+  const tip = commit(selected.path, 'Window change')
+  git('restore', '--', 'README.md')
+  git('merge', '--ff-only', selected.branch)
+  const holder = join(root, 'rebase-holder')
+  git('worktree', 'add', '-q', '--', holder, onto)
+  await writeFile(join(holder, 'overlap.txt'), 'conflicting side\n')
+  git('-C', holder, 'add', 'overlap.txt')
+  commit(holder, 'Conflicting change')
+  const approval = await preview(selected.path)
+  assert.equal(approval.canDeleteBranch, true, approval.reason)
+
+  const original = fake.native.canDeleteWorktreeBranch
+  let started = false
+  t.mock.method(fake.native, 'canDeleteWorktreeBranch', async path => {
+    if (path === selected.path && !started && !await lstat(path).then(() => true, error => {
+      if (error.code !== 'ENOENT') throw error
+      return false
+    })) {
+      git('-C', holder, 'switch', '-q', selected.branch)
+      assert.throws(() => execFileSync('git', ['-C', holder, '-c', 'user.name=Test', '-c', 'user.email=test@example.org',
+        '-c', 'commit.gpgSign=false', 'rebase', onto], {cwd, stdio: 'pipe'}), {status: 1})
+      started = true
+    }
+    return original(path)
+  })
+
+  const result = await confirm(approval, true)
+  assert.equal(started, true)
+  assert.equal(git('-C', holder, 'branch', '--show-current'), '')
+  assert.equal(git('-C', holder, 'rev-parse', 'REBASE_HEAD'), tip)
+  assert.match(result.notice, /保留.*分支|分支.*保留/)
+  assert.equal(git('rev-parse', `refs/heads/${selected.branch}`), tip)
+  await assert.rejects(lstat(selected.path), {code: 'ENOENT'})
+})
+
+test('DSH deletes an idle Git worktree and recreates it for a native session only on continuation', async t => {
+  const {root, cwd, git, fake, service: shared, options} = await fixture(t)
+  const service = new ComparisonService(shared.ctx, {...options, directWorktreeCleanupOnly: true})
+  const external = join(root, 'created-directly-with-git')
+  const sibling = join(root, 'another-linked-worktree')
+  const branch = 'feature/external-work'
+  git('worktree', 'add', '-qb', branch, '--', external)
+  git('worktree', 'add', '-qb', 'feature/sibling', '--', sibling)
+  const nativeCwd = join(external, 'source')
+  await mkdir(nativeCwd)
+  await writeFile(join(nativeCwd, 'saved.txt'), 'committed outside Qask\n')
+  git('-C', external, 'add', '--', 'source/saved.txt')
+  git('-C', external, '-c', 'user.name=Test', '-c', 'user.email=test@example.org',
+    '-c', 'commit.gpgSign=false', 'commit', '-qm', 'Save the external work')
+  const externalHead = git('-C', external, 'rev-parse', 'HEAD')
+  const mainHead = git('rev-parse', 'HEAD')
+  const run = await service.get((await service.openStandalone({nativeWorkbench: true, requireGitChoice: true,
+    layout: 'dual', clientRequestId: 'external-git-worktree', cwd})).id)
+  assert.equal((await shared.worktreeOptions(run.id)).worktrees.find(tree => tree.path === external).cleanupId, undefined)
+  const available = (await service.worktreeOptions(run.id)).worktrees
+  assert.equal(available.find(tree => tree.path === cwd).cleanupId, undefined)
+  const occupied = run.routes.find(route => route.repoRoot && route.repoRoot !== cwd)
+  assert.ok(occupied)
+  const id = available.find(tree => tree.path === external).cleanupId
+  assert.ok(id)
+  const nativeSessionId = 'native-session-with-external-worktree'
+  const nativeSession = {cwd: nativeCwd, turn: 0, events: [], queue: []}
+  begin(nativeSession, 'Work on this branch')
+  end(nativeSession, 'Changes committed')
+  fake.sessions.set(nativeSessionId, nativeSession)
+  const siblingSession = {cwd: sibling, turn: 0, events: [], queue: []}
+  begin(siblingSession, 'An unrelated worktree is still busy')
+  fake.sessions.set('native-session-on-sibling-worktree', siblingSession)
+  const history = structuredClone(nativeSession.events)
+  const historyReferences = t.mock.method(fake.native, 'readSessionReferences')
+  const liveReferences = t.mock.method(fake.native, 'readActiveWorktreeReferences')
+  const {items: [item, extra]} = await service.previewDirectProjectCleanup(cwd, id)
+  assert.equal(extra, undefined)
+  assert.equal(item.path, external)
+  assert.equal(item.branch, branch)
+  assert.equal(item.state, 'git')
+  assert.equal(item.canRemove, true, item.reason)
+  assert.ok(item.fingerprint)
+  const state = await service.store.read()
+  assert.ok(!(state.projectWorktrees ?? []).some(tree => tree.path === external), 'reading the Git registration needs no saved allocation')
+  const cleanupProbe = t.mock.method(service, 'projectCleanupEntries')
+  const {items, notice} = await service.deleteProjectWorktrees(cwd, [item], true)
+  assert.deepEqual(items, [])
+  assert.ok(notice.includes(branch))
+  assert.ok(cleanupProbe.mock.calls.every(({arguments: [, selected]}) => selected?.size === 1 && selected.has(item.id)),
+    'direct deletion does not preview other project worktrees')
+  assert.equal(historyReferences.mock.callCount(), 0)
+  assert.ok(liveReferences.mock.callCount() >= 2, 'preview and confirmation both check current use')
+  assert.ok(liveReferences.mock.calls.every(({arguments: [path]}) => path === external))
+
+  await assert.rejects(readFile(join(nativeCwd, 'saved.txt')), {code: 'ENOENT'})
+  assert.equal(git('rev-parse', `refs/heads/${branch}`), externalHead)
+  assert.equal(git('show', `${branch}:source/saved.txt`), 'committed outside Qask')
+  assert.equal(git('rev-parse', 'HEAD'), mainHead)
+  assert.equal(await readFile(join(cwd, 'README.md'), 'utf8'), 'common uncommitted work\n')
+  assert.equal(await readFile(join(sibling, 'README.md'), 'utf8'), 'common original\n')
+  assert.equal(await readFile(join(occupied.repoRoot, 'README.md'), 'utf8'), 'common original\n')
+  assert.ok(!(await service.worktreeOptions(run.id)).worktrees.some(tree => tree.path === external))
+
+  const restarted = new ComparisonService(shared.ctx, {...options, directWorktreeCleanupOnly: true})
+  assert.deepEqual(await restarted.native.readEvents(nativeSessionId), history)
+  await assert.rejects(lstat(external), {code: 'ENOENT'}, 'reading the conversation leaves its checkout absent')
+  const background = t.mock.fn()
+  await assert.rejects(restarted.withWorktreeContinuation(nativeSession.cwd, background, false), /工作树|继续/)
+  assert.equal(background.mock.callCount(), 0)
+  await assert.rejects(lstat(external), {code: 'ENOENT'}, 'background activity does not recreate the checkout')
+  const otherTree = await restarted.withWorktreeContinuation(sibling, async () => 'unrelated message admitted', false)
+  assert.equal(otherTree, 'unrelated message admitted')
+  const send = message => restarted.withWorktreeContinuation(nativeSession.cwd, async () => {
+    assert.equal(git('-C', external, 'branch', '--show-current'), branch)
+    assert.equal(git('-C', external, 'rev-parse', 'HEAD'), externalHead)
+    assert.equal(await readFile(join(nativeCwd, 'saved.txt'), 'utf8'), 'committed outside Qask\n')
+    return message
+  }, true)
+  assert.deepEqual(await Promise.all([send('first message'), send('second message')]), ['first message', 'second message'])
+  assert.equal(git('worktree', 'list', '--porcelain').split('\n').filter(line => line === `worktree ${external}`).length, 1)
+  assert.deepEqual(await restarted.native.readEvents(nativeSessionId), history)
+  assert.equal(fake.session(nativeSessionId).archived, undefined)
+})
+
+test('DSH releases a bound worktree directory and reconstructs it only when the original conversation resumes', async t => {
+  const {root, cwd, git, fake, service: shared, options} = await fixture(t)
+  const service = new ComparisonService(shared.ctx, {...options, directWorktreeCleanupOnly: true})
+  const open = async clientRequestId => service.get((await service.openStandalone({nativeWorkbench: true,
+    requireGitChoice: true, layout: 'dual', clientRequestId, cwd})).id)
+  const owner = await open('release-bound-worktree')
+  const viewer = await open('release-from-another-workbench')
+  const route = owner.routes[1]
+  assert.ok(route.repoRoot && route.repoRoot !== cwd && route.branch)
+  fake.session(route.sessionId).model = modelA
+  const committed = join(route.cwd, 'keep-committed.txt')
+  await writeFile(committed, 'part of the original branch\n')
+  git('-C', route.cwd, 'add', '--', 'keep-committed.txt')
+  git('-C', route.cwd, '-c', 'user.name=Test', '-c', 'user.email=test@example.org',
+    '-c', 'commit.gpgSign=false', 'commit', '-qm', 'Save work before releasing the checkout')
+  const commit = git('-C', route.cwd, 'rev-parse', 'HEAD')
+  const result = await completePlan(service, fake, owner.id, route, 'bound-history', 'Keep this conversation')
+  assert.ok(result)
+  const history = structuredClone(fake.session(route.sessionId).events)
+  const childSessionId = 'bound-worktree-finished-child'
+  const childSession = {cwd: route.cwd, turn: 0, events: [], queue: []}
+  begin(childSession, 'Read the branch', 'child-task')
+  end(childSession, 'Completed the read-only task')
+  fake.sessions.set(childSessionId, childSession)
+  fake.session(route.sessionId).children = [{sessionId: childSessionId, parentSessionId: route.sessionId,
+    status: 'completed', active: false}]
+  const childHistory = structuredClone(childSession.events)
+  const tree = (await service.worktreeOptions(viewer.id)).worktrees.find(item => item.path === route.repoRoot)
+  assert.ok(tree?.cleanupId)
+  assert.equal(tree.releasable, true)
+  const observeProbe = t.mock.method(fake.native, 'observe')
+  const familyProbe = t.mock.method(fake.native, 'readCandidateArchiveTree')
+  const historyReferences = t.mock.method(fake.native, 'readSessionReferences')
+  const liveReferences = t.mock.method(fake.native, 'readActiveWorktreeReferences')
+  const projectPreviewProbe = t.mock.method(service, 'projectCleanupEntries')
+  const {items: [preview, extra]} = await service.previewDirectProjectCleanup(cwd, tree.cleanupId)
+  assert.equal(extra, undefined)
+  assert.equal(preview.canRemove, true, preview.reason)
+  assert.equal(preview.path, route.repoRoot)
+  assert.equal(preview.branch, route.branch)
+
+  const removed = await service.deleteProjectWorktrees(cwd, [preview], true)
+  assert.ok(removed.notice.includes(route.branch))
+  assert.deepEqual(await service.deleteProjectWorktrees(cwd, [preview], true), removed, 'retrying the same confirmed deletion is safe')
+  assert.equal(projectPreviewProbe.mock.callCount(), 0)
+  assert.equal(observeProbe.mock.callCount(), 0)
+  assert.equal(familyProbe.mock.callCount(), 0)
+  assert.equal(historyReferences.mock.callCount(), 0)
+  assert.ok(liveReferences.mock.callCount() >= 2, 'preview and confirmation both check current use')
+  assert.ok(liveReferences.mock.calls.every(({arguments: [path]}) => path === route.repoRoot))
+  observeProbe.mock.restore()
+  familyProbe.mock.restore()
+  await assert.rejects(readFile(committed), {code: 'ENOENT'})
+  assert.equal(git('rev-parse', `refs/heads/${route.branch}`), commit)
+  assert.equal(await readFile(join(cwd, 'README.md'), 'utf8'), 'common uncommitted work\n')
+  assert.equal((await service.worktreeOptions(viewer.id)).worktrees.some(item => item.path === route.repoRoot), false)
+
+  const restarted = new ComparisonService(shared.ctx, {...options, directWorktreeCleanupOnly: true})
+  const stored = (await restarted.get(owner.id)).routes.find(item => item.id === route.id)
+  assert.equal(stored.releasedWorktree?.path, route.repoRoot)
+  assert.equal(stored.releasedWorktree?.branch, route.branch)
+  assert.equal(stored.releasedWorktree?.commit, commit)
+  assert.equal(stored.releasedWorktree?.pending, undefined)
+  assert.equal(stored.sessionId, route.sessionId)
+  assert.equal(stored.result.id, result.id)
+  assert.ok((await restarted.workbenches(cwd)).find(group => group.id === owner.id)?.members.some(member => member.sessionId === route.sessionId))
+  assert.deepEqual(await fake.native.readEvents(route.sessionId), history)
+  assert.deepEqual(await fake.native.readEvents(childSessionId), childHistory)
+  assert.equal(fake.session(route.sessionId).archived, undefined)
+  assert.equal(fake.session(childSessionId).archived, undefined)
+  assert.deepEqual(fake.adoptionSessionRemovals, [])
+  await assert.rejects(readFile(committed), {code: 'ENOENT'}, 'reading history does not create a checkout')
+  await assert.rejects(restarted.checkFollowup(owner.id, [route.id]), /工作树/)
+
+  const elsewhere = join(root, 'same-branch-elsewhere')
+  git('worktree', 'add', '-q', '--', elsewhere, route.branch)
+  await assert.rejects(restarted.resumeReleasedWorktree(owner.id, route.id), /检出|工作树/)
+  assert.equal(await readFile(join(elsewhere, 'keep-committed.txt'), 'utf8'), 'part of the original branch\n')
+  await assert.rejects(readFile(committed), {code: 'ENOENT'})
+  await writeFile(join(elsewhere, 'branch-tip.txt'), 'another commit on the preserved branch\n')
+  git('-C', elsewhere, 'add', '--', 'branch-tip.txt')
+  git('-C', elsewhere, '-c', 'user.name=Test', '-c', 'user.email=test@example.org',
+    '-c', 'commit.gpgSign=false', 'commit', '-qm', 'Advance the preserved branch')
+  const branchTip = git('-C', elsewhere, 'rev-parse', 'HEAD')
+  git('worktree', 'remove', '--', elsewhere)
+
+  git('update-ref', '-d', `refs/heads/${route.branch}`, branchTip)
+  await assert.rejects(restarted.resumeReleasedWorktree(owner.id, route.id), /分支/)
+  await assert.rejects(readFile(committed), {code: 'ENOENT'})
+  git('update-ref', `refs/heads/${route.branch}`, branchTip)
+
+  await mkdir(route.repoRoot)
+  const replacement = join(route.repoRoot, 'unrelated.txt')
+  await writeFile(replacement, 'another directory is here now\n')
+  await assert.rejects(restarted.resumeReleasedWorktree(owner.id, route.id), /目录|占用/)
+  assert.equal(await readFile(replacement, 'utf8'), 'another directory is here now\n')
+  await rm(route.repoRoot, {recursive: true})
+
+  const resumed = (await restarted.resumeReleasedWorktree(owner.id, route.id)).routes.find(item => item.id === route.id)
+  assert.equal(resumed.releasedWorktree, undefined)
+  assert.equal(resumed.sessionId, route.sessionId)
+  assert.equal(resumed.cwd, route.cwd)
+  assert.equal(resumed.result.id, result.id)
+  assert.equal(git('-C', route.cwd, 'branch', '--show-current'), route.branch)
+  assert.equal(git('-C', route.cwd, 'rev-parse', 'HEAD'), branchTip)
+  assert.equal(await readFile(committed, 'utf8'), 'part of the original branch\n')
+  assert.equal(await readFile(join(route.cwd, 'branch-tip.txt'), 'utf8'), 'another commit on the preserved branch\n')
+  assert.deepEqual(await fake.native.readEvents(route.sessionId), history)
+  assert.deepEqual(await fake.native.readEvents(childSessionId), childHistory)
+  assert.deepEqual(await restarted.checkFollowup(owner.id, [route.id]), {ready: true})
+
+  await restarted.setWorkbenchWindowAttached(owner.id, route.id, false)
+  const detached = (await restarted.worktreeOptions(owner.id)).worktrees.find(item => item.path === route.repoRoot)
+  assert.equal(detached?.releasable, true)
+  assert.equal(detached.inUse, route.title)
+  const {items: [detachedPreview]} = await restarted.previewDirectProjectCleanup(cwd, detached.cleanupId)
+  assert.equal(detachedPreview.canRemove, true, detachedPreview.reason)
+  await restarted.deleteProjectWorktrees(cwd, [detachedPreview], true)
+  assert.deepEqual(await fake.native.readEvents(route.sessionId), history)
+  const reattached = (await restarted.setWorkbenchWindowAttached(owner.id, route.id, true)).routes.find(item => item.id === route.id)
+  assert.equal(reattached.detachedAt, undefined)
+  assert.equal(reattached.sessionId, route.sessionId)
+  assert.equal(reattached.releasedWorktree?.branch, route.branch)
+  await assert.rejects(readFile(committed), {code: 'ENOENT'}, 'attaching for history does not create the directory')
+})
+
+test('DSH rebuilds a clean checkout once for multiple idle workbench windows', async t => {
+  const {cwd, git, fake, service: shared, options} = await fixture(t)
+  const service = new ComparisonService(shared.ctx, {...options, directWorktreeCleanupOnly: true})
+  const open = async clientRequestId => service.get((await service.openStandalone({nativeWorkbench: true,
+    requireGitChoice: true, layout: 'dual', clientRequestId, cwd})).id)
+  const owner = await open('shared-checkout-owner')
+  const viewer = await open('shared-checkout-viewer')
+  const route = owner.routes[1]
+  await service.setWorktree(viewer.id, viewer.routes[1].id, {mode: 'current'})
+  const borrower = (await service.setWorktree(viewer.id, viewer.routes[1].id, {mode: 'existing', path: route.repoRoot})).routes[1]
+  assert.equal(borrower.repoRoot, route.repoRoot)
+  const sessionIds = [route.sessionId, borrower.sessionId]
+  const histories = await Promise.all(sessionIds.map(id => fake.native.readEvents(id)))
+
+  const id = (await service.worktreeOptions(viewer.id)).worktrees.find(item => item.path === route.repoRoot)?.cleanupId
+  assert.ok(id)
+  const {items: [item]} = await service.previewDirectProjectCleanup(cwd, id)
+  assert.equal(item.canRemove, true, item.reason)
+  await service.deleteProjectWorktrees(cwd, [item], true)
+  const windows = async () => Promise.all([owner.id, viewer.id].map(async runId => (await service.get(runId)).routes[1]))
+  assert.ok((await windows()).every(window => window.releasedWorktree?.path === route.repoRoot))
+  await assert.rejects(lstat(route.repoRoot), {code: 'ENOENT'})
+
+  await service.resumeReleasedWorktree(viewer.id, borrower.id)
+  assert.deepEqual((await windows()).map(window => window.sessionId), sessionIds)
+  assert.ok((await windows()).every(window => window.releasedWorktree === undefined))
+  assert.equal(git('-C', route.repoRoot, 'branch', '--show-current'), route.branch)
+  assert.deepEqual(await Promise.all(sessionIds.map(id => fake.native.readEvents(id))), histories)
+})
+
+test('DSH releases and resumes a bound worktree after its recorded device number changes', async t => {
+  const {root, cwd, git, fake, service: shared, options} = await fixture(t)
+  const service = new ComparisonService(shared.ctx, {...options, directWorktreeCleanupOnly: true})
+  const owner = await service.get((await service.openStandalone({nativeWorkbench: true, requireGitChoice: true,
+    layout: 'dual', clientRequestId: 'release-bound-worktree-after-device-change', cwd})).id)
+  const route = owner.routes[1]
+  assert.ok(route.repoRoot && route.repoRoot !== cwd && route.branch)
+  fake.session(route.sessionId).model = modelA
+  await completePlan(service, fake, owner.id, route, 'remounted-worktree-history', 'Preserve this conversation')
+  const history = structuredClone(fake.session(route.sessionId).events)
+  const commonDir = await realpath(git('rev-parse', '--path-format=absolute', '--git-common-dir'))
+  const repoInfo = await lstat(commonDir, {bigint: true})
+  const checkoutInfo = await lstat(route.repoRoot, {bigint: true})
+  assert.equal(repoInfo.dev, checkoutInfo.dev)
+  const oldDevice = repoInfo.dev + 1n
+  const legacyRepositoryIdentity = inode => createHash('sha256')
+    .update(JSON.stringify([commonDir, String(oldDevice), String(inode)])).digest('hex')
+  const oldRepositoryIdentity = legacyRepositoryIdentity(repoInfo.ino)
+  const oldDirectoryIdentity = `${oldDevice}:${checkoutInfo.ino}`
+  const savedRoute = db => db.runs.find(run => run.id === owner.id).routes.find(item => item.id === route.id)
+  const saveLegacyBinding = (repositoryIdentity, directoryIdentity) => service.store.update(db => {
+    Object.assign(savedRoute(db).allocatedWorktree.linked, {repositoryIdentity, directoryIdentity})
+  })
+
+  const tree = (await service.worktreeOptions(owner.id)).worktrees.find(item => item.path === route.repoRoot)
+  assert.ok(tree?.cleanupId)
+  const preview = async () => (await service.previewDirectProjectCleanup(cwd, tree.cleanupId)).items[0]
+  await saveLegacyBinding(legacyRepositoryIdentity(repoInfo.ino + 1n), oldDirectoryIdentity)
+  assert.equal((await preview()).canRemove, false, 'a different repository inode falls outside the device-rename fallback')
+  await saveLegacyBinding(oldRepositoryIdentity, oldDirectoryIdentity)
+
+  const displaced = join(root, 'displaced-checkout')
+  git('worktree', 'move', '--', route.repoRoot, displaced)
+  git('-C', displaced, 'switch', '-q', '--detach')
+  git('worktree', 'add', '-q', '--', route.repoRoot, route.branch)
+  assert.notEqual((await lstat(route.repoRoot, {bigint: true})).ino, checkoutInfo.ino)
+  assert.equal((await preview()).canRemove, false, 'Git registration cannot authorize a replacement checkout at the saved path')
+  git('worktree', 'remove', '--', route.repoRoot)
+  git('-C', displaced, 'switch', '-q', route.branch)
+  git('worktree', 'move', '--', displaced, route.repoRoot)
+
+  const confirmed = await preview()
+  assert.equal(confirmed.canRemove, true, confirmed.reason)
+  assert.equal(confirmed.sessionId, route.sessionId)
+  const previewed = savedRoute(await service.store.read())
+  assert.equal(previewed.allocatedWorktree.linked.directoryIdentity, oldDirectoryIdentity)
+  assert.equal(previewed.allocatedWorktree.linked.repositoryIdentity, oldRepositoryIdentity)
+  const branchRef = `refs/heads/${route.branch}`
+  const branchTip = git('rev-parse', branchRef)
+  const removed = await service.deleteProjectWorktrees(cwd, [confirmed], true)
+  assert.ok(removed.notice.includes(route.branch))
+  await assert.rejects(lstat(route.repoRoot), {code: 'ENOENT'})
+  assert.equal(git('rev-parse', branchRef), branchTip)
+  assert.equal(await readFile(join(cwd, 'README.md'), 'utf8'), 'common uncommitted work\n')
+  assert.deepEqual(await fake.native.readEvents(route.sessionId), history)
+  assert.equal(fake.session(route.sessionId).archived, undefined)
+
+  const release = savedRoute(await service.store.read()).releasedWorktree
+  assert.ok(release)
+  if (checkoutInfo.ino > 0n && checkoutInfo.birthtimeNs > 0n) assert.ok(release.durableDirectoryIdentity)
+  if (repoInfo.birthtimeNs > 0n) {
+    assert.ok(release.durableRepositoryIdentity)
+    const wrongIdentity = release.durableRepositoryIdentity.replace(/[0-9a-f]$/, digit => digit === '0' ? '1' : '0')
+    assert.notEqual(wrongIdentity, release.durableRepositoryIdentity)
+    await service.store.update(db => {
+      db.releasedGitCheckouts[tree.cleanupId].durableRepositoryIdentity = wrongIdentity
+      savedRoute(db).releasedWorktree.durableRepositoryIdentity = wrongIdentity
+    })
+    await assert.rejects(service.resumeReleasedWorktree(owner.id, route.id), /工作树|仓库|绑定/)
+    await assert.rejects(lstat(route.repoRoot), {code: 'ENOENT'})
+    await service.store.update(db => {
+      // An installed older version only saved the release on its workbench route.
+      delete db.releasedGitCheckouts[tree.cleanupId]
+      const saved = savedRoute(db)
+      saved.releasedWorktree.durableRepositoryIdentity = release.durableRepositoryIdentity
+      saved.releasedWorktree.repositoryIdentity = oldRepositoryIdentity
+      saved.allocatedWorktree.linked.repositoryIdentity = oldRepositoryIdentity
+    })
+  }
+
+  const restarted = new ComparisonService(shared.ctx, {...options, directWorktreeCleanupOnly: true})
+  const resumed = (await restarted.resumeReleasedWorktree(owner.id, route.id)).routes.find(item => item.id === route.id)
+  assert.equal(resumed.releasedWorktree, undefined)
+  assert.equal(resumed.sessionId, route.sessionId)
+  assert.equal(resumed.cwd, route.cwd)
+  assert.equal(git('-C', route.cwd, 'branch', '--show-current'), route.branch)
+  assert.equal(git('-C', route.cwd, 'rev-parse', 'HEAD'), branchTip)
+  assert.deepEqual(await fake.native.readEvents(route.sessionId), history)
+})
+
+test('DSH protects a bound worktree with local changes or active work and allows idle shared history', async t => {
+  const {cwd, git, fake, service: shared, options} = await fixture(t)
+  const service = new ComparisonService(shared.ctx, {...options, directWorktreeCleanupOnly: true})
+  const owner = await service.get((await service.openStandalone({nativeWorkbench: true, requireGitChoice: true,
+    layout: 'dual', clientRequestId: 'protect-bound-worktree', cwd})).id)
+  const route = owner.routes[1]
+  const id = (await service.worktreeOptions(owner.id)).worktrees.find(item => item.path === route.repoRoot)?.cleanupId
+  assert.ok(id)
+  const preview = async () => (await service.previewDirectProjectCleanup(cwd, id)).items[0]
+  const approved = await preview()
+  assert.equal(approved.canRemove, true, approved.reason)
+
+  const tracked = join(route.cwd, 'README.md')
+  await writeFile(tracked, 'uncommitted edits\n')
+  const dirty = await preview()
+  assert.equal(dirty.canRemove, false)
+  assert.match(dirty.reason, /未提交|本地文件/)
+  await assert.rejects(service.deleteProjectWorktrees(cwd, [approved], true))
+  assert.equal(await readFile(tracked, 'utf8'), 'uncommitted edits\n')
+  git('-C', route.cwd, 'restore', '--', 'README.md')
+
+  const untracked = join(route.cwd, 'untouched-draft.txt')
+  await writeFile(untracked, 'an untracked draft\n')
+  assert.equal((await preview()).canRemove, false)
+  await assert.rejects(service.deleteProjectWorktrees(cwd, [approved], true))
+  assert.equal(await readFile(untracked, 'utf8'), 'an untracked draft\n')
+  await rm(untracked)
+
+  const inProgress = await preview()
+  begin(fake.session(route.sessionId), 'A turn starts after confirmation')
+  const busy = await preview()
+  assert.equal(busy.canRemove, false)
+  assert.match(busy.reason, /运行|排队|空闲|占用/)
+  await assert.rejects(service.deleteProjectWorktrees(cwd, [inProgress], true))
+  assert.equal(await readFile(tracked, 'utf8'), 'common original\n')
+  end(fake.session(route.sessionId), 'The turn finishes')
+
+  const beforeShared = await preview()
+  assert.equal(beforeShared.canRemove, true, beforeShared.reason)
+  const second = 'bound-worktree-shared-with-native-session'
+  const secondSession = {cwd: route.cwd, turn: 0, events: [], queue: []}
+  fake.sessions.set(second, secondSession)
+  begin(secondSession, 'The regular session is working here')
+  const activeTree = await preview()
+  assert.equal(activeTree.canRemove, false)
+  assert.match(activeTree.reason, /会话|运行|排队|占用/)
+  await assert.rejects(service.deleteProjectWorktrees(cwd, [beforeShared], true))
+  end(secondSession, 'Finished working')
+
+  secondSession.queue.push({id: 'pending-on-the-shared-checkout'})
+  const queuedTree = await preview()
+  assert.equal(queuedTree.canRemove, false)
+  assert.match(queuedTree.reason, /会话|运行|排队|占用/)
+  await assert.rejects(service.deleteProjectWorktrees(cwd, [beforeShared], true))
+  assert.equal(await readFile(tracked, 'utf8'), 'common original\n')
+  secondSession.queue.length = 0
+
+  const history = structuredClone(secondSession.events)
+  const sharedTree = await preview()
+  assert.equal(sharedTree.canRemove, true, sharedTree.reason)
+  await service.deleteProjectWorktrees(cwd, [sharedTree], true)
+  assert.equal((await service.get(owner.id)).routes.find(item => item.id === route.id).releasedWorktree?.branch, route.branch)
+  assert.equal(fake.session(route.sessionId).archived, undefined)
+  assert.deepEqual(await fake.native.readEvents(second), history)
+  assert.equal(fake.session(second).archived, undefined)
+  await assert.rejects(lstat(route.cwd), {code: 'ENOENT'})
+  await service.withWorktreeContinuation(secondSession.cwd, async () => {
+    assert.equal(git('-C', route.cwd, 'branch', '--show-current'), route.branch)
+    assert.equal(await readFile(tracked, 'utf8'), 'common original\n')
+  }, true)
+  assert.equal((await service.get(owner.id)).routes.find(item => item.id === route.id).releasedWorktree, undefined)
+  assert.deepEqual(await fake.native.readEvents(second), history)
+})
+
+test('DSH refuses deletion when a linked Git worktree changes or is in use', async t => {
+  const {root, cwd, fake, git, service: shared, options} = await fixture(t)
+  const service = new ComparisonService(shared.ctx, {...options, directWorktreeCleanupOnly: true})
+  const external = join(root, 'linked-with-safety-checks')
+  git('worktree', 'add', '-qb', 'feature/safe-external', '--', external)
+  const run = await service.get((await service.openStandalone({nativeWorkbench: true, requireGitChoice: true,
+    layout: 'dual', clientRequestId: 'external-git-worktree-safety', cwd})).id)
+  const id = (await service.worktreeOptions(run.id)).worktrees.find(tree => tree.path === external).cleanupId
+  assert.ok(id)
+  const preview = async () => (await service.previewDirectProjectCleanup(cwd, id)).items[0]
+  const approved = await preview()
+  assert.equal(approved.canRemove, true, approved.reason)
+  const unrelated = join(root, 'different-repository')
+  git('clone', '-q', '--', cwd, unrelated)
+  await assert.rejects(service.deleteProjectWorktrees(unrelated, [approved], true))
+  assert.equal(await readFile(join(external, 'README.md'), 'utf8'), 'common original\n')
+
+  const untracked = join(external, 'keep-locally.txt')
+  await writeFile(untracked, 'working notes\n')
+  const dirty = await preview()
+  assert.equal(dirty.canRemove, false)
+  assert.match(dirty.reason, /未提交|未跟踪|本地文件/)
+  await assert.rejects(service.deleteProjectWorktrees(cwd, [approved], true))
+  assert.equal(await readFile(untracked, 'utf8'), 'working notes\n')
+  await rm(untracked)
+
+  const ignored = join(external, 'ignored-build-output')
+  await writeFile(join(cwd, '.git', 'info', 'exclude'), '/ignored-build-output\n')
+  await writeFile(ignored, 'ignored but still valuable\n')
+  assert.equal(git('-C', external, 'check-ignore', 'ignored-build-output'), 'ignored-build-output')
+  const ignoredProof = await preview()
+  assert.equal(ignoredProof.canRemove, false)
+  assert.match(ignoredProof.reason, /忽略|本地文件/)
+  await rm(ignored)
+
+  git('worktree', 'lock', '--reason', 'test removal protection', '--', external)
+  const locked = await preview()
+  assert.equal(locked.canRemove, false)
+  assert.match(locked.reason, /锁/)
+  await assert.rejects(service.deleteProjectWorktrees(cwd, [approved], true))
+  git('worktree', 'unlock', '--', external)
+
+  const nativeSessionId = 'native-session-outside-qask'
+  const nativeSession = {cwd: external, turn: 0, events: [], queue: []}
+  fake.sessions.set(nativeSessionId, nativeSession)
+  begin(nativeSession, 'An ordinary conversation is working here')
+  const inUse = await preview()
+  assert.equal(inUse.canRemove, false)
+  assert.match(inUse.reason, /会话|使用|运行|排队|占用/)
+  await assert.rejects(service.deleteProjectWorktrees(cwd, [approved], true))
+  assert.ok(fake.sessions.has(nativeSessionId))
+  end(nativeSession, 'Finished working here')
+  assert.equal((await preview()).canRemove, true)
+
+  const terminal = spawn(process.execPath, ['-e', 'setInterval(() => {}, 30_000)'], {cwd: external, stdio: 'ignore'})
+  const terminalExit = once(terminal, 'close')
+  try {
+    await once(terminal, 'spawn')
+    const processOccupied = await preview()
+    assert.equal(processOccupied.canRemove, false)
+    assert.match(processOccupied.reason, /进程|占用/)
+    await assert.rejects(service.deleteProjectWorktrees(cwd, [approved], true))
+    assert.equal(await readFile(join(external, 'README.md'), 'utf8'), 'common original\n')
+  } finally {
+    terminal.kill()
+    await terminalExit
+  }
+
+  shared.ctx.workspaceRegistry = {list: async () => [{path: external}]}
+  const registeredProject = await preview()
+  assert.equal(registeredProject.canRemove, false)
+  assert.match(registeredProject.reason, /项目/)
+  await assert.rejects(service.deleteProjectWorktrees(cwd, [approved], true))
+  delete shared.ctx.workspaceRegistry
+
+  const beforeCommit = await preview()
+  assert.equal(beforeCommit.canRemove, true, beforeCommit.reason)
+  git('-C', external, '-c', 'user.name=Test', '-c', 'user.email=test@example.org',
+    '-c', 'commit.gpgSign=false', 'commit', '--allow-empty', '-qm', 'Change after confirmation')
+  await assert.rejects(service.deleteProjectWorktrees(cwd, [beforeCommit], true), {code: 'stale-preview'})
+
+  git('-C', external, 'switch', '-q', '--detach')
+  const detached = await preview()
+  assert.equal(detached.canRemove, true, detached.reason)
+  git('-C', external, '-c', 'user.name=Test', '-c', 'user.email=test@example.org',
+    '-c', 'commit.gpgSign=false', 'commit', '--allow-empty', '-qm', 'A commit whose only reference is the checkout')
+  const unpreserved = await preview()
+  assert.equal(unpreserved.canRemove, false)
+  assert.match(unpreserved.reason, /提交/)
+  await assert.rejects(service.deleteProjectWorktrees(cwd, [detached], true))
+  assert.equal(await readFile(join(external, 'README.md'), 'utf8'), 'common original\n')
+
+  const savedDetachedHead = git('-C', external, 'rev-parse', 'HEAD')
+  git('tag', 'preserve-detached-commit', savedDetachedHead)
+  const saved = await preview()
+  assert.equal(saved.canRemove, true, saved.reason)
+  await service.deleteProjectWorktrees(cwd, [saved], true)
+  await assert.rejects(lstat(external), {code: 'ENOENT'})
+  await service.withWorktreeContinuation(nativeSession.cwd, async () => {
+    assert.equal(git('-C', external, 'rev-parse', 'HEAD'), savedDetachedHead)
+    assert.equal(git('-C', external, 'branch', '--show-current'), '')
+  }, true)
+})
+
+test('project cleanup deletes a detached unmerged checkout while its combination stays archived', async t => {
+  const {root, cwd, service, fake, git} = await fixture(t)
+  const {archived, changes} = nativeGroupArchive(service, fake)
+  const run = await service.get((await service.openStandalone({nativeWorkbench: true, requireGitChoice: true,
+    layout: 'quad', clientRequestId: 'archived-project-cleanup', cwd})).id)
+  const [keep, discard, dirty, other] = run.routes
+  const keepSession = fake.session(keep.sessionId)
+  begin(keepSession, 'A conversation to keep with the group', 'keep-archived-group')
+  end(keepSession, 'Keep the history')
+  await service.get(run.id)
+  await service.resizeWorkbench(run.id, 'dual', run.routes.map(route => route.id), [discard.id, dirty.id])
+  const dirtyPath = join(dirty.cwd, 'local.txt')
+  await writeFile(dirtyPath, 'unsaved in the detached checkout\n')
+  const main = git('rev-parse', 'HEAD')
+  const candidateFile = 'candidate.txt'
+  const commitCandidate = () => git('-C', discard.cwd, '-c', 'user.name=Test', '-c', 'user.email=test@example.org',
+    '-c', 'commit.gpgSign=false', 'commit', '-qm', 'Save in the local candidate branch')
+  await writeFile(join(discard.cwd, candidateFile), 'first saved candidate\n')
+  git('-C', discard.cwd, 'add', '--', candidateFile)
+  commitCandidate()
+
+  const receipt = await service.setWorkbenchArchived(run.id, true)
+  assert.ok(receipt.archivedAt)
+  const groupArchive = [...archived]
+  const groupChanges = changes.length
+  assert.ok(archived.has(keep.sessionId))
+  assert.equal(archived.has(discard.sessionId), false)
+  const items = async () => (await service.previewDirectProjectCleanup(cwd)).items
+  const before = await items()
+  const oldProof = before.find(item => item.routeId === discard.id)
+  assert.equal(oldProof.canRemove, true, oldProof.reason)
+  assert.equal(oldProof.branch, discard.branch)
+  assert.match(before.find(item => item.routeId === dirty.id).reason, /未提交改动/)
+  assert.ok(!before.some(item => [keep.id, other.id].includes(item.routeId)), 'project cleanup excludes windows still attached')
+
+  await writeFile(join(discard.cwd, candidateFile), 'second saved candidate\n')
+  git('-C', discard.cwd, 'add', '--', candidateFile)
+  commitCandidate()
+  const commit = git('-C', discard.cwd, 'rev-parse', 'HEAD')
+  assert.notEqual(commit, main)
+  await assert.rejects(service.deleteProjectWorktrees(cwd, [oldProof]), {code: 'stale-preview'})
+  assert.equal(fake.session(discard.sessionId).archived, undefined)
+  const approved = (await items()).find(item => item.routeId === discard.id)
+  const result = await service.deleteProjectWorktrees(cwd, [approved])
+  assert.equal(result.items.some(item => item.routeId === discard.id), false)
+  assert.ok(result.items.some(item => item.routeId === dirty.id), 'project cleanup still returns the remaining entries')
+  assert.ok(result.notice.includes(discard.branch))
+  assert.deepEqual([...archived], groupArchive)
+  assert.equal(changes.length, groupChanges, 'project cleanup does not touch the group archive receipt')
+  const saved = await service.get(run.id)
+  assert.equal(saved.archivedAt, receipt.archivedAt)
+  assert.ok(saved.routes.find(route => route.id === discard.id).purgedAt)
+  assert.equal(fake.session(discard.sessionId).archived, true)
+  assert.equal(git('rev-parse', 'HEAD'), main)
+  assert.equal(git('rev-parse', `refs/heads/${discard.branch}`), commit)
+  assert.ok(!git('worktree', 'list', '--porcelain').split('\n').includes(`worktree ${discard.cwd}`))
+  await assert.rejects(readFile(join(discard.cwd, candidateFile)), {code: 'ENOENT'})
+  assert.equal(await readFile(dirtyPath, 'utf8'), 'unsaved in the detached checkout\n')
+  assert.equal(await readFile(join(cwd, 'README.md'), 'utf8'), 'common uncommitted work\n')
+
+  await service.forgetSession(discard.sessionId, async () => { fake.sessions.delete(discard.sessionId) })
+  assert.equal((await items()).some(item => item.routeId === discard.id), false)
+  assert.equal((await service.get(run.id)).archivedAt, receipt.archivedAt)
+
+  const reopened = join(root, 'reopened-candidate')
+  git('worktree', 'add', '-q', '--', reopened, discard.branch)
+  assert.equal(await readFile(join(reopened, candidateFile), 'utf8'), 'second saved candidate\n')
+})
+
+test('project cleanup preserves the unmerged branch of a worktree left behind when switching directories', async t => {
+  const {cwd, service: shared, options, fake, git} = await fixture(t)
+  const service = new ComparisonService(shared.ctx, {...options, directWorktreeCleanupOnly: true})
+  const run = await service.get((await service.openStandalone({nativeWorkbench: true, requireGitChoice: true,
+    layout: 'dual', clientRequestId: 'retained-unmerged-project-cleanup', cwd})).id)
+  const original = run.routes[1]
+  await writeFile(join(original.cwd, 'retained.txt'), 'finished alternative\n')
+  git('-C', original.cwd, 'add', '--', 'retained.txt')
+  git('-C', original.cwd, '-c', 'user.name=Test', '-c', 'user.email=test@example.org', '-c', 'commit.gpgSign=false',
+    'commit', '-qm', 'Save the alternative')
+  const savedCommit = git('-C', original.cwd, 'rev-parse', 'HEAD')
+  const swapped = await service.setWorktree(run.id, original.id, {mode: 'current'})
+  const currentRoute = swapped.routes[1]
+  assert.equal(currentRoute.cwd, cwd)
+  const {items} = await service.previewDirectProjectCleanup(cwd)
+  const old = items.find(item => item.path === original.cwd)
+  assert.ok(old.worktreeId)
+  assert.equal(old.canRemove, true, old.reason)
+  const result = await service.deleteProjectWorktrees(cwd, [old])
+  assert.equal(result.items.some(item => item.id === old.id), false)
+  assert.ok(result.notice.includes(original.branch))
+  assert.equal(git('rev-parse', `refs/heads/${original.branch}`), savedCommit)
+  assert.equal(git('show', `${original.branch}:retained.txt`), 'finished alternative')
+  await assert.rejects(readFile(join(original.cwd, 'retained.txt')), {code: 'ENOENT'})
+  assert.equal(fake.session(currentRoute.sessionId).archived, undefined)
+  assert.ok(!fake.session(original.sessionId).archived)
+  assert.equal((await service.get(run.id)).routes[1].priorAttempts.find(attempt => attempt.sessionId === original.sessionId).cleanedAt, undefined)
+  await service.withWorktreeContinuation(original.cwd, async () => undefined, true)
+  assert.equal(await readFile(join(original.cwd, 'retained.txt'), 'utf8'), 'finished alternative\n')
+  assert.equal((await service.get(run.id)).routes[1].cwd, cwd)
+})
+
+test('retained owned worktrees survive multiple switches and restart with independent cleanup', async t => {
+  const {root, cwd, service, fake, git} = await fixture(t)
+  git('restore', '--', 'README.md')
+  const run = await service.openStandalone({nativeWorkbench: true, requireGitChoice: true,
+    clientRequestId: 'retained-lifecycle', layout: 'dual', cwd})
+  const original = (await service.get(run.id)).routes[1]
+  const explicit = (await service.setWorktree(run.id, original.id,
+    {mode: 'create', branch: 'feature/explicit-retained', directoryName: 'explicit-retained'})).routes[1]
+  assert.equal(explicit.allocatedWorktree?.linked?.ready, true)
+  const borrowed = join(root, 'borrowed')
+  git('worktree', 'add', '-qb', 'feature/borrowed', borrowed)
+  const final = (await service.setWorktree(run.id, original.id, {mode: 'existing', path: borrowed})).routes[1]
+  await service.setWorktree(run.id, final.id, {mode: 'current'})
+  const restarted = new ComparisonService({}, {native: fake.native})
+  const saved = await restarted.get(run.id)
+  const retained = saved.retainedWorktrees
+  assert.deepEqual(retained.map(old => old.path), [original.repoRoot, explicit.repoRoot])
+  assert.equal(new Set(retained.map(old => old.id)).size, 2)
+  assert.equal(saved.routes[1].cwd, cwd)
+  assert.equal(saved.mergeTarget.cwd, cwd)
+  assert.ok((await restarted.workbenches()).some(group => group.id === run.id), 'a workbench without chat still exposes retained trees')
+
+  const [first, second] = retained
+  const one = id => restarted.previewCleanup(run.id, id).then(preview => {
+    assert.equal(preview.worktreeId, id)
+    assert.equal(preview.items.length, 1)
+    return preview
+  })
+  assert.deepEqual((await one(first.id)).items[0].sessions, [{sessionId: first.sessionId, archived: false}])
+  fake.session(second.sessionId).archived = true
+  fake.session(final.sessionId).cwd = first.path
+  assert.match((await one(first.id)).items[0].reason, /其他会话仍引用/)
+  fake.session(final.sessionId).cwd = borrowed
+
+  const oldFile = join(second.path, 'notes.txt')
+  await writeFile(oldFile, 'uncommitted content\n')
+  const firstFile = join(first.path, 'changed-before-move.txt')
+  const beforeArchive = fake.native.archiveCandidate
+  fake.native.archiveCandidate = async function (input) {
+    const pending = (await restarted.store.read()).runs.find(item => item.id === run.id).retainedWorktrees[0]
+    assert.equal(pending.recyclePending, true)
+    assert.deepEqual(pending.cleanupArchivedSessionIds, [first.sessionId])
+    await beforeArchive.call(this, input)
+    throw new Error('Fixture archive reply lost')
+  }
+  const beforeInterruption = await one(first.id)
+  await assert.rejects(restarted.cleanup(run.id, beforeInterruption.fingerprint, first.id), /archive reply lost/)
+  assert.equal(fake.session(first.sessionId).archived, true)
+  const afterInterruption = new ComparisonService({}, {native: fake.native})
+  await afterInterruption.previewCleanup(run.id, first.id)
+  assert.equal(fake.session(first.sessionId).archived, false, 'restart recovers the inverse without an archive receipt')
+  assert.equal(fake.session(second.sessionId).archived, true)
+
+  fake.native.archiveCandidate = async function (input) {
+    assert.deepEqual(input.expectedSessionIds, [first.sessionId])
+    const archived = await beforeArchive.call(this, input)
+    await writeFile(firstFile, 'created while confirming\n')
+    return archived
+  }
+  const stale = await one(first.id)
+  await assert.rejects(restarted.cleanup(run.id, stale.fingerprint, first.id), /重新预览/)
+  fake.native.archiveCandidate = beforeArchive
+  await one(first.id)
+  assert.equal(fake.session(first.sessionId).archived, false, 'the interrupted cleanup rolls back only its confirmed archive')
+  assert.equal(await readFile(firstFile, 'utf8'), 'created while confirming\n')
+  await rm(firstFile)
+  const firstPreview = await one(first.id)
+  assert.equal(firstPreview.items[0].canRemove, true, firstPreview.items[0].reason)
+  await assert.rejects(restarted.cleanup(run.id, firstPreview.fingerprint, second.id), {code: 'stale-preview'})
+  await restarted.cleanup(run.id, firstPreview.fingerprint, first.id)
+  assert.equal(fake.session(first.sessionId).archived, true, 'confirmation archives the verified old session')
+  assert.equal(fake.session(saved.routes[1].sessionId).archived, undefined)
+  assert.equal(await readFile(oldFile, 'utf8'), 'uncommitted content\n')
+  assert.equal((await one(second.id)).items[0].canRemove, true)
+  assert.ok((await restarted.inspectWorkbenchDeletion(run.id)).directories.includes(first.path), 'settled recycled trees may be kept by the project')
+  await assert.rejects(restarted.forgetRun(run.id), /清理工作树/)
+  const firstRecycled = (await one(first.id)).items[0]
+  assert.ok(firstRecycled.quarantinePath)
+  assert.equal(firstRecycled.canRestore, true, firstRecycled.reason)
+  assert.equal(firstRecycled.canPurge, true, firstRecycled.reason)
+  assert.ok((await restarted.worktreeOptions(run.id)).worktrees.every(tree => !tree.path.startsWith(firstRecycled.quarantinePath)))
+  await mkdir(first.path)
+  await writeFile(join(first.path, 'user-data.txt'), 'existing directory\n')
+  assert.equal((await one(first.id)).items[0].canRestore, false)
+  await assert.rejects(restarted.restoreCleaned(run.id, first.routeId, firstRecycled.fingerprint, first.id), /原位置已被占用/)
+  assert.equal(await readFile(join(first.path, 'user-data.txt'), 'utf8'), 'existing directory\n')
+  await rm(first.path, {recursive: true})
+  const restored = await restarted.restoreCleaned(run.id, first.routeId, firstRecycled.fingerprint, first.id)
+  assert.equal(restored.retainedWorktrees[0].quarantinePath, undefined)
+  assert.equal(restored.routes[1].sessionId, saved.routes[1].sessionId)
+  assert.ok((await restarted.inspectWorkbenchDeletion(run.id)).directories.includes(first.path))
+  assert.equal(fake.session(first.sessionId).archived, false, 'restore reverses this cleanup’s archive')
+
+  const secondPreview = await one(second.id)
+  assert.equal(secondPreview.items[0].dirty, true)
+  await restarted.cleanup(run.id, secondPreview.fingerprint, second.id)
+  const reopened = new ComparisonService({}, {native: fake.native})
+  const secondRecycled = (await reopened.previewCleanup(run.id, second.id)).items[0]
+  assert.equal(secondRecycled.canRestore, true, secondRecycled.reason)
+  assert.equal(secondRecycled.canPurge, false)
+  await assert.rejects(reopened.purgeCleaned(run.id, second.routeId, secondRecycled.fingerprint, second.id), /未提交|未跟踪/)
+  await reopened.restoreCleaned(run.id, second.routeId, secondRecycled.fingerprint, second.id)
+  assert.equal(fake.session(second.sessionId).archived, true, 'restore preserves the earlier manual archive')
+  assert.equal(await readFile(oldFile, 'utf8'), 'uncommitted content\n')
+
+  await rm(oldFile)
+  await reopened.store.update(db => {
+    const current = db.runs.find(item => item.id === run.id)
+    current.routes[1].attempt += 5 // Versions that changed directory in place could increment this counter without a new ID.
+  })
+  assert.ok((await reopened.inspectWorkbenchDeletion(run.id)).sessionIds.includes(saved.routes[1].sessionId))
+  const clean = (await reopened.previewCleanup(run.id, second.id))
+  await reopened.cleanup(run.id, clean.fingerprint, second.id)
+  const cleanRecycled = (await reopened.previewCleanup(run.id, second.id)).items[0]
+  await reopened.purgeCleaned(run.id, second.routeId, cleanRecycled.fingerprint, second.id)
+  assert.ok((await reopened.previewCleanup(run.id, second.id)).items[0].purgedAt)
+  assert.equal(git('show-ref', '--verify', 'refs/heads/feature/explicit-retained').endsWith('feature/explicit-retained'), true)
+  assert.equal(await readFile(join(borrowed, 'README.md'), 'utf8'), 'common original\n')
+  assert.equal(await readFile(join(cwd, 'README.md'), 'utf8'), 'common original\n')
+  assert.ok((await reopened.inspectWorkbenchDeletion(run.id)).sessionIds.includes(saved.routes[1].sessionId))
+})
+
+test('path-only worktrees use private layout proof, and interrupted recycle blocks group deletion', async t => {
+  const {root, cwd, service, fake, git} = await fixture(t)
+  git('restore', '--', 'README.md')
+  const opened = await service.openStandalone({nativeWorkbench: true, requireGitChoice: true,
+    clientRequestId: 'legacy-retained', layout: 'dual', cwd})
+  const run = await service.get(opened.id)
+  const route = run.routes[1]
+  const snapshot = await captureComparisonSnapshot(cwd, {id: 'legacy-retained-snapshot'})
+  const legacy = await materializeComparisonSnapshot(snapshot, route.id + '-8')
+  const borrowed = join(root, 'legacy-borrowed')
+  git('worktree', 'add', '-qb', 'feature/legacy-borrowed', borrowed)
+  await service.store.update(db => {
+    const target = db.runs.find(item => item.id === run.id)
+    target.snapshotId = snapshot.id
+    target.routes[1].previousManagedWorktrees = [legacy.repoRoot, borrowed]
+  })
+  const preview = await service.previewCleanup(run.id)
+  const owned = preview.items.find(item => item.path === legacy.repoRoot)
+  const user = preview.items.find(item => item.path === borrowed)
+  assert.ok(owned?.worktreeId)
+  assert.equal(owned.canRemove, true, owned.reason)
+  assert.equal(user.canRemove, false)
+  assert.equal(user.worktreeId, undefined)
+
+  const scoped = await service.previewCleanup(run.id, owned.worktreeId)
+  await service.cleanup(run.id, scoped.fingerprint, owned.worktreeId)
+  // Keep the write-ahead record and drop the post-move state to model an interrupted service.
+  await service.store.update(db => {
+    const retained = db.runs.find(item => item.id === run.id).retainedWorktrees[0]
+    delete retained.quarantinePath
+    retained.recyclePending = true
+  })
+  const restarted = new ComparisonService({}, {native: fake.native})
+  await assert.rejects(restarted.deleteWorkbenchConversation(run.id, {
+    prepare() { assert.fail('deletion must stop before preparing native sessions') },
+    finish() { assert.fail('deletion must stop before removing native sessions') },
+  }), /清理工作树/)
+  const recovered = (await restarted.previewCleanup(run.id, owned.worktreeId)).items[0]
+  assert.ok(recovered.quarantinePath)
+  assert.equal(recovered.canRestore, true, recovered.reason)
+  assert.equal(recovered.canPurge, true, recovered.reason)
+  await restarted.purgeCleaned(run.id, route.id, recovered.fingerprint, owned.worktreeId)
+  assert.equal(await readFile(join(borrowed, 'README.md'), 'utf8'), 'common original\n')
+  assert.ok(await restarted.inspectWorkbenchDeletion(run.id))
+})
+
+test('explicitly closing a blank reordered workbench removes its unused sessions and linked trees', async t => {
+  const {cwd, fake, service, git} = await fixture(t)
+  git('branch', 'unrelated-user-branch')
+  const opened = await service.openStandalone({nativeWorkbench: true, requireGitChoice: true,
+    clientRequestId: 'close-blank-layout', cwd, layout: 'dual'})
+  const original = await service.get(opened.id)
+  await service.resizeWorkbench(original.id, 'triple', original.routes.map(route => route.id), [])
+  const expanded = await service.get(original.id)
+  const routeIds = expanded.routes.map(route => route.id)
+  await service.reorderWorkbenchWindows(original.id, [routeIds[2], routeIds[1], routeIds[0]], routeIds)
+  const detached = await service.setWorkbenchWindowAttached(original.id, routeIds[1], false)
+  assert.ok(detached.routes[1].detachedAt)
+  assert.ok(detached.routes.every(route => route.allocatedWorktree?.createdBranch === route.branch))
+
+  const sessionIds = detached.routes.map(route => route.sessionId)
+  assert.deepEqual(await service.closeBlankWorkbench(original.id, sessionIds), {status: 'removed'})
+  assert.deepEqual(await service.closeBlankWorkbench(original.id, sessionIds), {status: 'removed'})
+  assert.deepEqual(fake.adoptionSessionRemovals.sort(), sessionIds.sort())
+  assert.ok(!(await service.store.read()).runs.some(run => run.id === original.id))
+  assert.equal(git('worktree', 'list', '--porcelain').split('\n').filter(line => line.startsWith('worktree ')).length, 1)
+  assert.deepEqual(git('for-each-ref', '--format=%(refname:short)', 'refs/heads').split('\n'), ['main', 'unrelated-user-branch'])
+  assert.equal(await readFile(join(cwd, 'README.md'), 'utf8'), 'common uncommitted work\n')
+})
+
+test('explicitly closing an ended blank workbench removes its unused sessions and linked trees', async t => {
+  const {cwd, fake, service, git} = await fixture(t)
+  const opened = await service.openStandalone({nativeWorkbench: true, requireGitChoice: true,
+    clientRequestId: 'close-ended-blank', cwd, layout: 'dual'})
+  const ready = await service.get(opened.id)
+  const sessionIds = ready.routes.map(route => route.sessionId)
+  const ended = await service.dismiss(ready.id)
+  assert.ok(ended.dismissedAt)
+  assert.deepEqual(fake.adoptionSessionRemovals, [])
+  assert.equal(git('worktree', 'list', '--porcelain').split('\n').filter(line => line.startsWith('worktree ')).length, 3)
+
+  assert.deepEqual(await service.closeBlankWorkbench(ready.id, sessionIds), {status: 'removed'})
+  assert.deepEqual(fake.adoptionSessionRemovals.sort(), sessionIds.sort())
+  assert.ok(!(await service.store.read()).runs.some(run => run.id === ready.id))
+  assert.equal(git('worktree', 'list', '--porcelain').split('\n').filter(line => line.startsWith('worktree ')).length, 1)
+  assert.deepEqual(git('for-each-ref', '--format=%(refname:short)', 'refs/heads').split('\n'), ['main'])
+  assert.equal(await readFile(join(cwd, 'README.md'), 'utf8'), 'common uncommitted work\n')
+})
+
+test('ending a DSH comparison removes only confirmed worktrees and explicitly discarded local branches', async t => {
+  const {cwd, fake, git, service: shared, options} = await fixture(t)
+  const service = new ComparisonService(shared.ctx, {...options, directWorktreeCleanupOnly: true})
+  const run = await service.get((await service.openStandalone({nativeWorkbench: true, requireGitChoice: true,
+    clientRequestId: 'end-comparison-cleanup', cwd, layout: 'dual'})).id)
+  const [keepBranch, discardBranch] = run.routes
+  const originalHead = git('rev-parse', 'HEAD')
+  const chats = new Map()
+  for (const route of run.routes) {
+    const session = fake.session(route.sessionId)
+    begin(session, 'Compare these approaches')
+    end(session, `Result from ${route.title}`)
+    chats.set(route.sessionId, structuredClone(session.events))
+    await writeFile(join(route.cwd, 'candidate.txt'), `${route.title}\n`)
+    git('-C', route.cwd, 'add', '--', 'candidate.txt')
+    git('-C', route.cwd, '-c', 'user.name=Test', '-c', 'user.email=test@example.org',
+      '-c', 'commit.gpgSign=false', 'commit', '-qm', `Save ${route.title} locally`)
+  }
+  const keptCommit = git('rev-parse', `refs/heads/${keepBranch.branch}`)
+  const preview = await service.previewDismissCleanup(run.id)
+  const directory = preview.items.find(item => item.routeId === keepBranch.id)
+  const branch = preview.items.find(item => item.routeId === discardBranch.id)
+  assert.equal(directory.canRemove, true, directory.reason)
+  assert.equal(branch.canRemove, true, branch.reason)
+  assert.equal(branch.canDeleteBranch, true, branch.branchReason)
+  assert.equal(branch.unmergedCommits, 1)
+  assert.ok(branch.branchFingerprint)
+  const approvals = [{routeId: directory.routeId, fingerprint: directory.fingerprint},
+    {routeId: branch.routeId, fingerprint: branch.fingerprint, branchFingerprint: branch.branchFingerprint}]
+
+  await assert.rejects(service.cleanupDismissedWorktrees(run.id, approvals), {code: 'bad-state'})
+  const worktrees = git('worktree', 'list', '--porcelain')
+  const ended = await service.dismiss(run.id)
+  assert.ok(ended.dismissedAt)
+  assert.equal(git('worktree', 'list', '--porcelain'), worktrees, 'ending alone preserves both worktrees')
+  assert.ok(git('branch', '--list', discardBranch.branch))
+
+  const {results} = await service.cleanupDismissedWorktrees(run.id, approvals)
+  const kept = results.find(item => item.routeId === keepBranch.id)
+  const discarded = results.find(item => item.routeId === discardBranch.id)
+  assert.equal(kept.directoryRemoved, true, kept.reason)
+  assert.ok(!kept.branchDeleted)
+  assert.equal(discarded.directoryRemoved, true, discarded.reason)
+  assert.equal(discarded.branchDeleted, true, discarded.reason)
+  assert.equal(git('rev-parse', `refs/heads/${keepBranch.branch}`), keptCommit)
+  assert.equal(git('branch', '--list', discardBranch.branch), '')
+  assert.equal(git('rev-parse', 'HEAD'), originalHead)
+  for (const route of run.routes) {
+    await assert.rejects(lstat(route.cwd), {code: 'ENOENT'})
+    assert.ok(!git('worktree', 'list', '--porcelain').split('\n').includes(`worktree ${route.cwd}`))
+    assert.deepEqual(fake.session(route.sessionId).events, chats.get(route.sessionId))
+  }
+  assert.deepEqual(fake.adoptionSessionRemovals, [])
+  assert.equal(await readFile(join(cwd, 'README.md'), 'utf8'), 'common uncommitted work\n')
+  // Reopen after Git removed the branch but before the final receipt was written.
+  await service.store.update(db => {
+    const release = Object.values(db.releasedGitCheckouts).find(record => record.path === discardBranch.cwd)
+    const route = db.runs.find(item => item.id === run.id).routes.find(item => item.id === discardBranch.id)
+    release.branchDeletion.status = 'pending'
+    route.releasedWorktree = {...release, sessionIds: [route.sessionId]}
+    delete route.cleanedAt
+    delete route.purgedAt
+    delete route.purgedBranchRemoved
+    delete route.purgedBranchCommit
+  })
+  const restarted = new ComparisonService(shared.ctx, {...options, directWorktreeCleanupOnly: true})
+  const reopened = await restarted.get(run.id)
+  assert.equal(reopened.routes.find(route => route.id === discardBranch.id).purgedBranchRemoved, true)
+  assert.deepEqual((await restarted.cleanupDismissedWorktrees(run.id, approvals)).results, results)
+  await assert.rejects(restarted.withWorktreeContinuation(discardBranch.cwd, async () => {
+    assert.fail('a discarded branch must not fall through to the host default directory')
+  }, true), {code: 'bad-state', message: /已删除原工作树和本地分支/})
+  const restoredCommit = await restarted.withWorktreeContinuation(keepBranch.cwd,
+    async () => git('-C', keepBranch.cwd, 'rev-parse', 'HEAD'), true)
+  assert.equal(restoredCommit, keptCommit)
+})
+
+test('an adoption cleanup preview before selection authorizes only confirmed alternatives without merging', async t => {
+  const {cwd, fake, git, service: shared, options} = await fixture(t)
+  const service = new ComparisonService(shared.ctx, {...options, directWorktreeCleanupOnly: true})
+  const run = await service.get((await service.openStandalone({nativeWorkbench: true, requireGitChoice: true,
+    clientRequestId: 'adopt-without-merge-cleanup', cwd, layout: 'quad'})).id)
+  const [adopted, discarded, preserved, changed] = run.routes
+  const head = git('rev-parse', 'HEAD')
+  const draft = join(changed.cwd, 'untouched.txt')
+  await writeFile(join(discarded.cwd, 'opportunity.txt'), 'alternative change\n')
+  git('-C', discarded.cwd, 'add', 'opportunity.txt')
+  git('-C', discarded.cwd, '-c', 'user.name=Test', '-c', 'user.email=test@example.org',
+    '-c', 'commit.gpgSign=false', 'commit', '-qm', 'Save a candidate locally')
+  begin(fake.session(discarded.sessionId), 'Try this alternative')
+  end(fake.session(discarded.sessionId), 'Available later as conversation history')
+  const history = structuredClone(fake.session(discarded.sessionId).events)
+  fake.session(adopted.sessionId).model = modelA
+  const result = await completePlan(service, fake, run.id, adopted, 'adopted-result', 'Continue here')
+
+  const preview = await service.previewAdoptionCleanup(run.id, adopted.id)
+  assert.deepEqual(preview.items.map(item => item.routeId), [discarded.id, preserved.id, changed.id])
+  const [discard, , stale] = preview.items
+  assert.equal(discard.canRemove, true, discard.reason)
+  assert.equal(discard.canDeleteBranch, true, discard.branchReason)
+  assert.equal(discard.unmergedCommits, 1)
+  assert.equal(stale.canRemove, true, stale.reason)
+  const items = [{routeId: discard.routeId, fingerprint: discard.fingerprint, branchFingerprint: discard.branchFingerprint},
+    {routeId: stale.routeId, fingerprint: stale.fingerprint}]
+  await assert.rejects(service.cleanupAdoptionAlternatives(run.id, adopted.id, 'unconfirmed', items), {code: 'stale-preview'})
+  assert.equal((await service.get(run.id)).selection, undefined)
+
+  const {run: selected} = await service.select(run.id, adopted.id, result.id)
+  const {decisionId} = selected.selection
+  await assert.rejects(service.cleanupAdoptionAlternatives(run.id, adopted.id, decisionId,
+    [{...items[0], routeId: adopted.id}]), {code: 'bad-request'})
+  await assert.rejects(service.cleanupDismissedWorktrees(run.id, items), {code: 'bad-state'})
+  await writeFile(draft, 'Saved after review\n')
+  const {results} = await service.cleanupAdoptionAlternatives(run.id, adopted.id, decisionId, items)
+  assert.equal(results[0].directoryRemoved, true, results[0].reason)
+  assert.equal(results[0].branchDeleted, true, results[0].reason)
+  assert.equal(results[1].directoryRemoved, false)
+  await assert.rejects(lstat(discarded.cwd), {code: 'ENOENT'})
+  assert.equal(git('branch', '--list', discarded.branch), '')
+  assert.equal(git('rev-parse', 'HEAD'), head)
+  assert.equal(await readFile(draft, 'utf8'), 'Saved after review\n')
+  assert.ok((await lstat(preserved.cwd)).isDirectory())
+  assert.ok((await lstat(adopted.cwd)).isDirectory())
+  assert.ok(git('branch', '--list', preserved.branch))
+  assert.deepEqual(fake.session(discarded.sessionId).events, history)
+  assert.deepEqual(fake.adoptionSessionRemovals, [])
+  const saved = await service.get(run.id)
+  assert.equal(saved.selection.sessionId, adopted.sessionId)
+  assert.equal(saved.dismissedAt, undefined)
+  assert.equal(saved.integrations, undefined)
+  assert.deepEqual((await service.cleanupAdoptionAlternatives(run.id, adopted.id, decisionId, items)).results, results)
+})
+
+test('an adoption cleanup preview stays valid across the confirmed merge after continuation', async t => {
+  const {cwd, fake, git, service: shared, options} = await fixture(t)
+  const service = new ComparisonService(shared.ctx, {...options, directWorktreeCleanupOnly: true})
+  git('restore', '--', 'README.md')
+  git('config', 'user.name', 'Test')
+  git('config', 'user.email', 'test@example.org')
+  git('config', 'commit.gpgSign', 'false')
+  const run = await service.get((await service.openStandalone({nativeWorkbench: true, requireGitChoice: true,
+    clientRequestId: 'adopt-with-merge-cleanup', cwd, layout: 'dual'})).id)
+  const [adopted, discarded] = run.routes
+  for (const [route, file] of [[adopted, 'selected.txt'], [discarded, 'discarded.txt']]) {
+    await writeFile(join(route.cwd, file), file + '\n')
+    git('-C', route.cwd, 'add', file)
+    git('-C', route.cwd, 'commit', '-qm', `Save ${file}`)
+  }
+  fake.session(adopted.sessionId).model = modelA
+  const result = await completePlan(service, fake, run.id, adopted, 'completed-adoption', 'Use this selected change')
+  const {items: [review]} = await service.previewAdoptionCleanup(run.id, adopted.id)
+  assert.equal(review.routeId, discarded.id)
+  assert.equal(review.canDeleteBranch, true, review.branchReason)
+  const items = [{routeId: review.routeId, fingerprint: review.fingerprint, branchFingerprint: review.branchFingerprint}]
+  const {run: selected} = await service.select(run.id, adopted.id, result.id)
+  const {decisionId} = selected.selection
+  const preview = await service.previewIntegration(run.id, [adopted.id], undefined, undefined, true)
+  assert.equal(preview.canApply, true, preview.reason)
+  const merged = await service.applyIntegration(run.id, preview.fingerprint, [adopted.id], undefined, undefined, true)
+  assert.equal(merged.applied, true, merged.error)
+  await assert.rejects(service.cleanupAdoptionAlternatives(run.id, adopted.id, decisionId, items), {code: 'bad-state'})
+  assert.ok((await lstat(discarded.cwd)).isDirectory())
+
+  const continued = await service.continueAfterIntegration(run.id, merged.receipt.id)
+  assert.equal(continued.run.selection.decisionId, decisionId)
+  assert.notEqual(continued.sessionId, adopted.sessionId)
+  const {results: [removed]} = await service.cleanupAdoptionAlternatives(run.id, adopted.id, decisionId, items)
+  assert.equal(removed.directoryRemoved, true, removed.reason)
+  assert.equal(removed.branchDeleted, true, removed.reason)
+  assert.equal(git('branch', '--list', discarded.branch), '')
+  assert.ok((await lstat(adopted.cwd)).isDirectory())
+  assert.equal(git('branch', '--show-current'), 'main')
+  assert.equal(await readFile(join(cwd, 'selected.txt'), 'utf8'), 'selected.txt\n')
+  await assert.rejects(lstat(join(cwd, 'discarded.txt')), {code: 'ENOENT'})
+})
+
+test('task adoption cleanup accepts the reviewed single-window integration and keeps the selected chat', async t => {
+  const {cwd, fake, git, service: shared, options} = await fixture(t)
+  const service = new ComparisonService(shared.ctx, {...options, directWorktreeCleanupOnly: true})
+  git('restore', '--', 'README.md')
+  git('config', 'user.name', 'Test')
+  git('config', 'user.email', 'test@example.org')
+  git('config', 'commit.gpgSign', 'false')
+  await service.saveSettings({...await service.settings(), taskWindowCount: 3})
+  const run = await settledStart(service, {nativeWorkbench: true, requireGitChoice: true, sourceSessionId: sourceId,
+    question: '', clientRequestId: 'task-adoption-merge-cleanup'})
+  const [mainline, adopted, discarded] = run.routes
+  for (const [route, file] of [[adopted, 'task-selected.txt'], [discarded, 'task-discarded.txt']]) {
+    await writeFile(join(route.cwd, file), file + '\n')
+    git('-C', route.cwd, 'add', file)
+    git('-C', route.cwd, 'commit', '-qm', `Save ${file}`)
+  }
+  fake.session(adopted.sessionId).model = modelA
+  const result = await completePlan(service, fake, run.id, adopted, 'task-reply-for-merge', 'Use this task change')
+  const {items: optionsBeforeSelection} = await service.previewAdoptionCleanup(run.id, adopted.id)
+  const protectedMainline = optionsBeforeSelection.find(item => item.routeId === mainline.id)
+  assert.equal(protectedMainline.canRemove, false)
+  const review = optionsBeforeSelection.find(item => item.routeId === discarded.id)
+  assert.equal(review.canDeleteBranch, true, review.branchReason)
+  const approval = {routeId: discarded.id, fingerprint: review.fingerprint, branchFingerprint: review.branchFingerprint}
+  const {run: selected} = await service.select(run.id, adopted.id, result.id)
+  const {decisionId} = selected.selection
+  const preview = await service.previewIntegration(run.id, [adopted.id])
+  assert.equal(preview.canApply, true, preview.reason)
+  const merged = await service.applyIntegration(run.id, preview.fingerprint, [adopted.id])
+  assert.equal(merged.applied, true, merged.error)
+  assert.equal(merged.receipt.continuationSource, undefined)
+  const unbound = await service.cleanupAdoptionAlternatives(run.id, adopted.id, decisionId, [approval])
+  assert.equal(unbound.results[0].directoryRemoved, false)
+  await assert.rejects(service.cleanupAdoptionAlternatives(run.id, adopted.id, decisionId, [approval], 'unknown'), {code: 'stale-preview'})
+  assert.ok((await lstat(discarded.cwd)).isDirectory())
+
+  const {results: [removed]} = await service.cleanupAdoptionAlternatives(run.id, adopted.id, decisionId, [approval], merged.receipt.id)
+  assert.equal(removed.directoryRemoved, true, removed.reason)
+  assert.equal(removed.branchDeleted, true, removed.reason)
+  assert.equal(git('branch', '--list', discarded.branch), '')
+  assert.equal((await service.get(run.id)).selection.sessionId, adopted.sessionId)
+  assert.equal(await readFile(join(cwd, 'task-selected.txt'), 'utf8'), 'task-selected.txt\n')
+  assert.deepEqual(fake.adoptionSessionRemovals, [])
+})
+
+test('adoption cleanup rechecks a removed directory and retries only the failed branch after reopening', async t => {
+  const {cwd, fake, git, service: shared, options} = await fixture(t)
+  const service = new ComparisonService(shared.ctx, {...options, directWorktreeCleanupOnly: true})
+  const run = await service.get((await service.openStandalone({nativeWorkbench: true, requireGitChoice: true,
+    clientRequestId: 'reopen-partial-adoption-cleanup', cwd, layout: 'dual'})).id)
+  const [adopted, discarded] = run.routes
+  fake.session(adopted.sessionId).model = modelA
+  const reply = await completePlan(service, fake, run.id, adopted, 'adopt-before-partial-cleanup', 'Keep this window')
+  const {items: [initial]} = await service.previewAdoptionCleanup(run.id, adopted.id)
+  assert.equal(initial.canDeleteBranch, true, initial.branchReason)
+  const {run: selected} = await service.select(run.id, adopted.id, reply.id)
+  const {decisionId} = selected.selection
+  const refLock = join(cwd, '.git', 'refs', 'heads', discarded.branch + '.lock')
+  const activeReferences = fake.native.readActiveWorktreeReferences
+  let lockedBranchAfterDirectoryRemoval = false
+  t.mock.method(fake.native, 'readActiveWorktreeReferences', async path => {
+    if (path === discarded.cwd && !lockedBranchAfterDirectoryRemoval &&
+        await lstat(path).then(() => false, error => error.code === 'ENOENT')) {
+      await writeFile(refLock, '', {flag: 'wx'})
+      lockedBranchAfterDirectoryRemoval = true
+    }
+    return activeReferences(path)
+  })
+  const approval = {routeId: discarded.id, fingerprint: initial.fingerprint, branchFingerprint: initial.branchFingerprint}
+  const {results: [partial]} = await service.cleanupAdoptionAlternatives(run.id, adopted.id, decisionId, [approval])
+  assert.equal(lockedBranchAfterDirectoryRemoval, true)
+  assert.equal(partial.directoryRemoved, true, partial.reason)
+  assert.equal(partial.branchDeleted, false)
+  assert.ok(git('branch', '--list', discarded.branch))
+  await rm(refLock)
+
+  const reopened = new ComparisonService(shared.ctx, {...options, directWorktreeCleanupOnly: true})
+  const inspect = () => reopened.previewAdoptionCleanup(run.id, adopted.id, decisionId, undefined, [discarded.id])
+  const {items: [retry]} = await inspect()
+  assert.equal(retry.directoryRemoved, true, retry.reason)
+  assert.equal(retry.branchDeleted, false)
+  assert.equal(retry.canRemove, false)
+  assert.equal(retry.canDeleteBranch, true, retry.branchReason)
+  const {results: [stale]} = await reopened.cleanupAdoptionAlternatives(run.id, adopted.id, decisionId,
+    [{...approval, branchOnly: true}], undefined, true)
+  assert.equal(stale.branchDeleted, false)
+  assert.ok(git('branch', '--list', discarded.branch))
+
+  const branchOnly = {routeId: discarded.id, fingerprint: retry.fingerprint, branchFingerprint: retry.branchFingerprint, branchOnly: true}
+  await assert.rejects(reopened.cleanupAdoptionAlternatives(run.id, adopted.id, decisionId, [branchOnly]), {code: 'bad-request'})
+  const {results: [finished]} = await reopened.cleanupAdoptionAlternatives(run.id, adopted.id, decisionId, [branchOnly], undefined, true)
+  assert.equal(finished.directoryRemoved, true, finished.reason)
+  assert.equal(finished.branchDeleted, true, finished.reason)
+  await assert.rejects(lstat(discarded.cwd), {code: 'ENOENT'})
+  assert.equal(git('branch', '--list', discarded.branch), '')
+  assert.ok((await lstat(adopted.cwd)).isDirectory())
+  const {items: [completed]} = await inspect()
+  assert.equal(completed.directoryRemoved, true, completed.reason)
+  assert.equal(completed.branchDeleted, true)
+  assert.equal(completed.fingerprint, undefined)
+  assert.deepEqual((await reopened.cleanupAdoptionAlternatives(run.id, adopted.id, decisionId, [branchOnly], undefined, true)).results, [finished])
+})
+
+test('adoption cleanup requires fresh review on the advanced mainline and refuses another advance before retry', async t => {
+  const {cwd, fake, git, service: shared, options} = await fixture(t)
+  const service = new ComparisonService(shared.ctx, {...options, directWorktreeCleanupOnly: true})
+  git('restore', '--', 'README.md')
+  git('config', 'user.name', 'Test')
+  git('config', 'user.email', 'test@example.org')
+  git('config', 'commit.gpgSign', 'false')
+  const run = await service.get((await service.openStandalone({nativeWorkbench: true, requireGitChoice: true,
+    clientRequestId: 'adoption-cleanup-main-advanced', cwd, layout: 'dual'})).id)
+  const [adopted, discarded] = run.routes
+  await writeFile(join(adopted.cwd, 'adoption.txt'), 'selected change\n')
+  git('-C', adopted.cwd, 'add', 'adoption.txt')
+  git('-C', adopted.cwd, 'commit', '-qm', 'Selected change')
+  fake.session(adopted.sessionId).model = modelA
+  const reply = await completePlan(service, fake, run.id, adopted, 'adopt-before-main-advances', 'Keep this window')
+  const {items: [initial]} = await service.previewAdoptionCleanup(run.id, adopted.id)
+  const {run: selected} = await service.select(run.id, adopted.id, reply.id)
+  const {decisionId} = selected.selection
+  const merge = await service.previewIntegration(run.id, [adopted.id], undefined, undefined, true)
+  const integrated = await service.applyIntegration(run.id, merge.fingerprint, [adopted.id], undefined, undefined, true)
+  assert.equal(integrated.applied, true, integrated.error)
+  const receipt = integrated.receipt.id
+  const advanceMain = title => git('commit', '--allow-empty', '-qm', title)
+  advanceMain('Advance main after merge')
+  const head = git('rev-parse', 'main')
+  await assert.rejects(service.previewAdoptionCleanup(run.id, adopted.id, decisionId, receipt, [discarded.id]), {code: 'bad-state'})
+  await service.continueAfterIntegration(run.id, receipt, head)
+
+  const reopen = new ComparisonService(shared.ctx, {...options, directWorktreeCleanupOnly: true})
+  const inspect = () => reopen.previewAdoptionCleanup(run.id, adopted.id, decisionId, receipt, [discarded.id])
+  const apply = (item, recheck) => reopen.cleanupAdoptionAlternatives(run.id, adopted.id, decisionId,
+    [{routeId: discarded.id, fingerprint: item.fingerprint, branchFingerprint: item.branchFingerprint}], receipt, recheck)
+  await assert.rejects(apply(initial, false), {code: 'stale-preview'})
+  const {items: [beforeSecondAdvance]} = await inspect()
+  assert.equal(beforeSecondAdvance.canDeleteBranch, true, beforeSecondAdvance.branchReason)
+  advanceMain('Advance main again after checking cleanup')
+  const newestHead = git('rev-parse', 'main')
+  const {results: [stale]} = await apply(beforeSecondAdvance, true)
+  assert.equal(stale.directoryRemoved, false)
+  assert.ok((await lstat(discarded.cwd)).isDirectory())
+  assert.ok(git('branch', '--list', discarded.branch))
+
+  git('reset', '--hard', integrated.receipt.before)
+  await assert.rejects(inspect(), {code: 'stale-preview'})
+  assert.ok((await lstat(discarded.cwd)).isDirectory())
+  git('reset', '--hard', newestHead)
+
+  const {items: [fresh]} = await inspect()
+  assert.notEqual(fresh.fingerprint, beforeSecondAdvance.fingerprint)
+  const {results: [finished]} = await apply(fresh, true)
+  assert.equal(finished.directoryRemoved, true, finished.reason)
+  assert.equal(finished.branchDeleted, true, finished.reason)
+  assert.equal(git('rev-parse', 'main'), newestHead)
+  assert.equal(await readFile(join(cwd, 'adoption.txt'), 'utf8'), 'selected change\n')
+})
+
+test('a successful mainline integration can discard confirmed alternatives and preserve changes and chats', async t => {
+  const {cwd, fake, git, service: shared, options} = await fixture(t)
+  const service = new ComparisonService(shared.ctx, {...options, directWorktreeCleanupOnly: true})
+  git('restore', '--', 'README.md')
+  git('config', 'user.name', 'Test')
+  git('config', 'user.email', 'test@example.org')
+  git('config', 'commit.gpgSign', 'false')
+  const opened = await service.openStandalone({nativeWorkbench: true, requireGitChoice: true,
+    clientRequestId: 'merge-and-discard-alternatives', cwd, layout: 'quad'})
+  const run = await service.get(opened.id)
+  const [selected, discarded, dirty, changed] = run.routes
+  for (const [route, filename] of [[selected, 'selected.txt'], [discarded, 'alternative.txt']]) {
+    await writeFile(join(route.cwd, filename), `${filename}\n`)
+    git('-C', route.cwd, 'add', '--', filename)
+    git('-C', route.cwd, 'commit', '-qm', `Save ${filename}`)
+  }
+  const dirtyFile = join(dirty.cwd, 'draft.txt')
+  await writeFile(dirtyFile, 'Keep this local work\n')
+  fake.session(selected.sessionId).model = modelA
+  const reply = await completePlan(service, fake, run.id, selected, 'selected-result', 'Use this result')
+  await service.select(run.id, selected.id, reply.id)
+  const discardSession = fake.session(discarded.sessionId)
+  begin(discardSession, 'Explore an alternative')
+  end(discardSession, 'An alternative with committed changes')
+  const chats = new Map(run.routes.map(route => [route.sessionId, structuredClone(fake.session(route.sessionId).events)]))
+
+  const preview = await service.previewIntegration(run.id, [selected.id])
+  assert.equal(preview.canApply, true, preview.reason)
+  const alternatives = await service.previewIntegrationAlternatives(run.id, selected.id, preview.target.head)
+  assert.deepEqual(alternatives.items.map(item => item.routeId), [discarded.id, dirty.id, changed.id])
+  const approval = route => {
+    const item = alternatives.items.find(row => row.routeId === route.id)
+    assert.equal(item.canRemove, true, item.reason)
+    assert.equal(item.canDeleteBranch, true, item.branchReason)
+    assert.ok(item.fingerprint)
+    assert.ok(item.branchFingerprint)
+    return {routeId: item.routeId, fingerprint: item.fingerprint, branchFingerprint: item.branchFingerprint}
+  }
+  assert.equal(alternatives.items.find(item => item.routeId === discarded.id).unmergedCommits, 1)
+  assert.equal(alternatives.items.find(item => item.routeId === dirty.id).canRemove, false)
+  const approved = [approval(discarded), approval(changed)]
+  await assert.rejects(service.cleanupIntegrationAlternatives(run.id, 'missing-receipt', approved))
+  await assert.rejects(service.cleanupDismissedWorktrees(run.id, approved), {code: 'bad-state'})
+  assert.ok((await lstat(discarded.cwd)).isDirectory())
+
+  const lateFile = join(changed.cwd, 'late.txt')
+  await writeFile(lateFile, 'Keep work saved after the preview\n')
+  const merge = await service.applyIntegration(run.id, preview.fingerprint, [selected.id])
+  assert.equal(merge.applied, true, merge.error)
+  assert.notEqual(merge.receipt.before, merge.receipt.after)
+  await assert.rejects(service.cleanupIntegrationAlternatives(run.id, merge.receipt.id,
+    [{...approved[0], routeId: selected.id}]))
+
+  const {results} = await service.cleanupIntegrationAlternatives(run.id, merge.receipt.id, approved)
+  assert.equal(results[0].directoryRemoved, true, results[0].reason)
+  assert.equal(results[0].branchDeleted, true, results[0].reason)
+  assert.equal(results[1].directoryRemoved, false)
+  assert.equal(results[1].branchDeleted, false)
+  await assert.rejects(lstat(discarded.cwd), {code: 'ENOENT'})
+  assert.equal(git('branch', '--list', discarded.branch), '')
+  assert.equal(git('rev-parse', 'HEAD'), merge.receipt.after)
+  assert.equal(await readFile(join(cwd, 'selected.txt'), 'utf8'), 'selected.txt\n')
+  await assert.rejects(lstat(join(cwd, 'alternative.txt')), {code: 'ENOENT'})
+  assert.ok((await lstat(selected.cwd)).isDirectory())
+  assert.ok(git('branch', '--list', selected.branch))
+  assert.equal(await readFile(dirtyFile, 'utf8'), 'Keep this local work\n')
+  assert.equal(await readFile(lateFile, 'utf8'), 'Keep work saved after the preview\n')
+  for (const route of [dirty, changed]) assert.ok(git('branch', '--list', route.branch))
+
+  const restarted = new ComparisonService(shared.ctx, {...options, directWorktreeCleanupOnly: true})
+  const reopened = await restarted.get(run.id)
+  assert.equal(reopened.dismissedAt, undefined)
+  assert.equal(reopened.selection.routeId, selected.id)
+  assert.equal(reopened.routes.find(route => route.id === discarded.id).purgedBranchRemoved, true)
+  assert.deepEqual((await restarted.cleanupIntegrationAlternatives(run.id, merge.receipt.id, approved)).results, results)
+  for (const [sessionId, events] of chats) assert.deepEqual(fake.session(sessionId).events, events)
+  assert.deepEqual(fake.adoptionSessionRemovals, [])
+})
+
+test('ending a DSH comparison reviews attached, detached and borrowed window worktrees together', async t => {
+  const {root, cwd, fake, git, service: shared, options} = await fixture(t)
+  const service = new ComparisonService(shared.ctx, {...options, directWorktreeCleanupOnly: true})
+  const run = await service.get((await service.openStandalone({nativeWorkbench: true, requireGitChoice: true,
+    clientRequestId: 'end-comparison-all-windows', cwd, layout: 'triple'})).id)
+  const [attached, detached, switching] = run.routes
+  const borrowedPath = join(root, 'borrowed-window')
+  const borrowedBranch = 'feature/borrowed-window'
+  git('worktree', 'add', '-qb', borrowedBranch, borrowedPath)
+  const switched = await service.setWorktree(run.id, switching.id, {mode: 'existing', path: borrowedPath})
+  const borrowed = switched.routes.find(route => route.id === switching.id)
+  assert.equal(borrowed.cwd, borrowedPath)
+
+  const chats = new Map()
+  for (const route of [attached, detached, borrowed]) {
+    const session = fake.session(route.sessionId)
+    begin(session, 'Keep this conversation')
+    end(session, `Reply from ${route.title}`)
+    chats.set(route.sessionId, structuredClone(session.events))
+  }
+  const updated = await service.setWorkbenchWindowAttached(run.id, detached.id, false)
+  assert.ok(updated.routes.find(route => route.id === detached.id).detachedAt)
+
+  const {items} = await service.previewDismissCleanup(run.id)
+  const approvals = [attached, detached].map(route => {
+    const row = items.find(item => item.routeId === route.id && item.path === route.repoRoot)
+    assert.ok(row, route.title)
+    assert.equal(row.canRemove, true, row.reason)
+    assert.equal(row.canDeleteBranch, true, row.branchReason)
+    assert.ok(row.fingerprint)
+    assert.ok(row.branchFingerprint)
+    return {routeId: route.id, fingerprint: row.fingerprint, branchFingerprint: row.branchFingerprint}
+  })
+  const borrowedRow = items.find(item => item.routeId === borrowed.id && item.path === borrowedPath)
+  assert.ok(borrowedRow)
+  assert.equal(borrowedRow.canRemove, false)
+  assert.equal(borrowedRow.fingerprint, undefined)
+  assert.equal(borrowedRow.branchFingerprint, undefined)
+  assert.match(borrowedRow.reason, /会保留/)
+
+  const retainedRow = items.find(item => item.routeId === switching.id && item.path === switching.repoRoot)
+  assert.ok(retainedRow?.worktreeId)
+  assert.equal(retainedRow.canRemove, false)
+  assert.equal(retainedRow.fingerprint, undefined)
+  assert.equal(retainedRow.branchFingerprint, undefined)
+
+  const borrowedHead = git('rev-parse', `refs/heads/${borrowedBranch}`)
+  const retainedHead = git('rev-parse', `refs/heads/${switching.branch}`)
+  await service.dismiss(run.id)
+  const {results} = await service.cleanupDismissedWorktrees(run.id, approvals)
+  for (const route of [attached, detached]) {
+    const result = results.find(item => item.routeId === route.id)
+    assert.equal(result.directoryRemoved, true, result.reason)
+    assert.equal(result.branchDeleted, true, result.reason)
+    await assert.rejects(lstat(route.cwd), {code: 'ENOENT'})
+    assert.equal(git('branch', '--list', route.branch), '')
+  }
+  assert.ok((await lstat(borrowedPath)).isDirectory())
+  assert.ok((await lstat(switching.cwd)).isDirectory())
+  assert.equal(git('rev-parse', `refs/heads/${borrowedBranch}`), borrowedHead)
+  assert.equal(git('rev-parse', `refs/heads/${switching.branch}`), retainedHead)
+  assert.equal(await readFile(join(cwd, 'README.md'), 'utf8'), 'common uncommitted work\n')
+  for (const [sessionId, events] of chats) assert.deepEqual(fake.session(sessionId).events, events)
+  assert.deepEqual(fake.adoptionSessionRemovals, [])
+})
+
+test('ending a DSH comparison keeps dirty, active, shared and changed worktrees', async t => {
+  const {cwd, fake, git, service: shared, options} = await fixture(t)
+  const service = new ComparisonService(shared.ctx, {...options, directWorktreeCleanupOnly: true})
+  const run = await service.get((await service.openStandalone({nativeWorkbench: true, requireGitChoice: true,
+    clientRequestId: 'end-comparison-protections', cwd, layout: 'quad'})).id)
+  const [changed, dirty, active, sharedDirectory] = run.routes
+  const dirtyFile = join(dirty.cwd, 'draft.txt')
+  await writeFile(dirtyFile, 'Keep unsaved edits\n')
+  const activeSession = fake.session(active.sessionId)
+  begin(activeSession, 'Keep this running')
+  fake.sessions.set('other-session-in-checkout', {cwd: sharedDirectory.cwd, turn: 0, events: [], queue: []})
+
+  const {items} = await service.previewDismissCleanup(run.id)
+  for (const route of [dirty, active, sharedDirectory]) {
+    const protectedItem = items.find(item => item.routeId === route.id)
+    assert.equal(protectedItem.canRemove, false, route.title)
+    assert.ok(protectedItem.reason, route.title)
+    assert.equal(protectedItem.branchFingerprint, undefined, route.title)
+  }
+  const approval = items.find(item => item.routeId === changed.id)
+  assert.equal(approval.canRemove, true, approval.reason)
+  assert.ok(approval.branchFingerprint)
+  await service.dismiss(run.id)
+  git('-C', changed.cwd, '-c', 'user.name=Test', '-c', 'user.email=test@example.org',
+    '-c', 'commit.gpgSign=false', 'commit', '--allow-empty', '-qm', 'Commit after preview')
+  const changedCommit = git('rev-parse', `refs/heads/${changed.branch}`)
+  const {results: [stale]} = await service.cleanupDismissedWorktrees(run.id, [{routeId: changed.id,
+    fingerprint: approval.fingerprint, branchFingerprint: approval.branchFingerprint}])
+  assert.equal(stale.directoryRemoved, false)
+  assert.ok(stale.reason)
+  assert.equal(git('rev-parse', `refs/heads/${changed.branch}`), changedCommit)
+  assert.equal(await readFile(dirtyFile, 'utf8'), 'Keep unsaved edits\n')
+  assert.ok(!activeSession.events.some(event => event.type === 'turn/end'))
+  assert.deepEqual(fake.adoptionSessionRemovals, [])
+  for (const route of run.routes) {
+    assert.ok((await lstat(route.cwd)).isDirectory())
+    assert.ok(git('branch', '--list', route.branch))
+  }
+})
+
+test('DSH releases a shared starting snapshot only after its last blank workbench closes', async t => {
+  const {cwd, service, git, options} = await fixture(t)
+  // An older unregistered manifest can still share objects and must never be treated as garbage.
+  const older = await captureComparisonSnapshot(cwd, {id: 'retained-older-snapshot'})
+  async function open(clientRequestId) {
+    const opened = await service.openStandalone({nativeWorkbench: true, requireGitChoice: true, clientRequestId, cwd, layout: 'dual'})
+    return service.get(opened.id)
+  }
+  const first = await open('cleanup-shared-first')
+  const second = await open('cleanup-shared-second')
+  assert.equal(first.snapshotId, second.snapshotId)
+  const close = run => service.closeBlankWorkbench(run.id, run.routes.map(route => route.sessionId))
+  assert.deepEqual(await close(first), {status: 'removed'})
+  await service.tick()
+  assert.ok(await readComparisonSnapshot(first.snapshotId), 'another workbench still owns this snapshot')
+  assert.deepEqual(await close(second), {status: 'removed'})
+  assert.deepEqual((await service.store.read()).releasedSnapshots, [first.snapshotId])
+
+  // Reopening the store after deletion retains the pending cleanup record.
+  const restarted = new ComparisonService({}, {...options, store: new ComparisonStore(service.store.directory)})
+  await restarted.tick()
+  assert.equal(await readComparisonSnapshot(first.snapshotId), undefined)
+  assert.ok(await readComparisonSnapshot(older.id))
+  const archive = join(comparisonStorageRoot(), 'sha1.git')
+  const refs = execFileSync('git', ['--git-dir=' + archive, 'for-each-ref', '--format=%(objectname)']).toString().trim().split('\n')
+  assert.ok(refs.includes(older.commit))
+  assert.ok(refs.includes(git('rev-parse', 'HEAD')), 'older source commit is still pinned')
+  assert.equal((await restarted.store.read()).releasedSnapshots, undefined)
+  assert.equal(await readFile(join(cwd, 'README.md'), 'utf8'), 'common uncommitted work\n')
+})
+
+test('DSH removes the private objects of a released unique starting snapshot', async t => {
+  const {cwd, service, git} = await fixture(t)
+  const archive = join(comparisonStorageRoot(), 'sha1.git')
+  const commit = git('rev-parse', 'HEAD')
+  const opened = await service.openStandalone({nativeWorkbench: true, requireGitChoice: true,
+    clientRequestId: 'cleanup-unique-snapshot', cwd, layout: 'dual'})
+  const ready = await service.get(opened.id)
+  assert.ok(await readComparisonSnapshot(ready.snapshotId))
+  assert.deepEqual(await service.closeBlankWorkbench(ready.id, ready.routes.map(route => route.sessionId)), {status: 'removed'})
+  await service.tick()
+  assert.equal(await readComparisonSnapshot(ready.snapshotId), undefined)
+  assert.equal(execFileSync('git', ['--git-dir=' + archive, 'for-each-ref']).toString().trim(), '')
+  assert.throws(() => execFileSync('git', ['--git-dir=' + archive, 'cat-file', '-e', commit], {stdio: 'ignore'}))
+  assert.equal(git('rev-parse', 'HEAD'), commit)
+})
+
+test('DSH protects active snapshot operations and legacy route markers while retiring abandoned scratch files', async t => {
+  const {cwd, service} = await fixture(t)
+  const opened = await service.openStandalone({nativeWorkbench: true, requireGitChoice: true,
+    clientRequestId: 'cleanup-protected-snapshot', cwd, layout: 'dual'})
+  const ready = await service.get(opened.id)
+  const root = comparisonStorageRoot()
+  const route = join(root, 'routes', ready.snapshotId)
+  await mkdir(route, {recursive: true})
+  await writeFile(join(route, 'existing-route.json'), JSON.stringify({snapshotId: ready.snapshotId}))
+  await service.closeBlankWorkbench(ready.id, ready.routes.map(route => route.sessionId))
+  await service.tick()
+  assert.ok(await readComparisonSnapshot(ready.snapshotId))
+  assert.deepEqual((await service.store.read()).releasedSnapshots, [ready.snapshotId])
+  await rm(route, {recursive: true})
+
+  const stale = join(root, 'capture-zzzzzz')
+  const active = join(root, 'capture-yyyyyy')
+  const external = join(cwd, 'worktree-data')
+  await Promise.all([mkdir(stale), mkdir(active), mkdir(external)])
+  await writeFile(join(external, 'user-content'), 'protected')
+  if (process.platform !== 'win32') await symlink(external, join(root, 'capture-link01'), 'dir')
+  const date = new Date(Date.now() - 48 * 60 * 60_000)
+  await utimes(stale, date, date)
+  const two = new ComparisonStore(service.store.directory)
+  let finish
+  const holding = two.withSnapshotActivity(() => new Promise(resolve => { finish = resolve }))
+  try {
+    await service.store.maintainSnapshots(true)
+    assert.ok(await readComparisonSnapshot(ready.snapshotId))
+  } finally {
+    finish()
+    await holding
+  }
+  await service.store.maintainSnapshots(true)
+  assert.equal(await readComparisonSnapshot(ready.snapshotId), undefined)
+  const entries = await readdir(root)
+  assert.ok(!entries.includes('capture-zzzzzz'))
+  assert.ok(entries.includes('capture-yyyyyy'))
+  assert.equal(await readFile(join(external, 'user-content'), 'utf8'), 'protected')
+})
+
+test('explicitly closing a blank workbench protects a branch switched by the user', async t => {
+  const {cwd, fake, service, git} = await fixture(t)
+  git('branch', 'user-topic')
+  const opened = await service.openStandalone({nativeWorkbench: true, requireGitChoice: true,
+    clientRequestId: 'close-blank-user-branch', cwd, layout: 'dual'})
+  const run = await service.get(opened.id)
+  const route = run.routes[1]
+  const switched = await service.switchWorktreeBranch(run.id, route.id, 'user-topic')
+  assert.equal(switched.routes[1].allocatedWorktree.branch, 'user-topic')
+  assert.equal(switched.routes[1].allocatedWorktree.createdBranch, route.branch)
+
+  assert.deepEqual(await service.closeBlankWorkbench(run.id, run.routes.map(item => item.sessionId)), {status: 'retained'})
+  assert.ok((await service.workbenches(cwd)).some(group => group.id === run.id))
+  assert.deepEqual(fake.adoptionSessionRemovals, [])
+  assert.equal(git('-C', route.cwd, 'branch', '--show-current'), 'user-topic')
+  assert.equal(git('rev-parse', 'user-topic'), git('rev-parse', 'HEAD'))
+})
+
+test('explicitly closing with a draft keeps the combination, and Git ignored files also block automatic cleanup', async t => {
+  const {cwd, fake, service, git} = await fixture(t)
+  git('config', 'core.excludesFile', '/dev/null')
+  await writeFile(join(cwd, '.git', 'info', 'exclude'), 'draft-note.txt\n')
+  const opened = await service.openStandalone({nativeWorkbench: true, requireGitChoice: true,
+    clientRequestId: 'close-with-draft', cwd, layout: 'dual'})
+  const run = await service.get(opened.id)
+  const sessionIds = run.routes.map(route => route.sessionId)
+  assert.deepEqual(await service.closeBlankWorkbench(run.id, sessionIds, true), {status: 'retained'})
+  assert.ok((await service.workbenches(cwd)).some(group => group.id === run.id), 'kept drafts can be reopened')
+  assert.deepEqual(fake.adoptionSessionRemovals, [])
+
+  const savedFile = join(run.routes[1].cwd, 'draft-note.txt')
+  await writeFile(savedFile, 'saved outside Git\n')
+  assert.deepEqual(await service.closeBlankWorkbench(run.id, sessionIds), {status: 'retained'})
+  assert.deepEqual(fake.adoptionSessionRemovals, [])
+  assert.equal(await readFile(savedFile, 'utf8'), 'saved outside Git\n')
+})
+
+test('explicitly closing preflights every window before deleting and keeps late-arriving native messages', async t => {
+  const {cwd, fake, service, git} = await fixture(t)
+  const opened = await service.openStandalone({nativeWorkbench: true, requireGitChoice: true,
+    clientRequestId: 'close-blank-queue-race', cwd, layout: 'dual'})
+  const run = await service.get(opened.id)
+  const [first, second] = run.routes
+  const sessionIds = run.routes.map(route => route.sessionId)
+  const later = fake.session(second.sessionId)
+  later.queue.push({source: {kind: 'user', rpcId: 'queued-before-close'}})
+  assert.deepEqual(await service.closeBlankWorkbench(run.id, sessionIds), {status: 'retained'})
+  assert.deepEqual(fake.adoptionSessionRemovals, [], 'a queued second window protects the whole combination')
+  later.queue.length = 0
+
+  const remove = fake.native.removeAdoptionSession
+  fake.native.removeAdoptionSession = async deletion => {
+    if (deletion.sessionId === second.sessionId) {
+      begin(later, 'Sent before deletion', 'late-native-message')
+      end(later, 'Keep this reply')
+    }
+    return remove(deletion)
+  }
+  assert.deepEqual(await service.closeBlankWorkbench(run.id, sessionIds), {status: 'retained'})
+  assert.deepEqual(fake.adoptionSessionRemovals, [first.sessionId])
+  const reopened = await service.get(run.id)
+  assert.deepEqual(reopened.routes.map(route => route.sessionId), [second.sessionId])
+  assert.equal(git('-C', second.cwd, 'branch', '--show-current'), second.branch)
+  assert.ok(later.events.some(event => event.type === 'user/message'))
 })

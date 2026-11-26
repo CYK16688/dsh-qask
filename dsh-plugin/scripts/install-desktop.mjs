@@ -1,14 +1,15 @@
 import { execFile, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { constants } from 'node:fs'
-import { access, lstat, mkdir, mkdtemp, open, readdir, realpath, rename, rm, writeFile } from 'node:fs/promises'
+import { access, lstat, mkdir, mkdtemp, open, readFile, readdir, realpath, rename, rm, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
 
 const sourceRoot = fileURLToPath(new URL('../', import.meta.url))
-const pluginName = 'dsh-multipane'
+const pluginName = 'dsh-qask'
+const legacyPluginName = 'dsh-multipane'
 const publishedPaths = ['package.json', 'cordis.patch.yml', 'icon.svg', 'lib', 'locale']
 const bundledCli = '/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh'
 const execFileAsync = promisify(execFile)
@@ -141,6 +142,67 @@ async function findDshCli() {
   return 'dsh'
 }
 
+async function desktopProfile(dshHome) {
+  const manifest = join(dshHome, 'profiles', 'desktop', 'package.json')
+  return JSON.parse(await readFile(manifest, 'utf8').catch(error => {
+    if (error.code === 'ENOENT') return '{}'
+    throw error
+  }))
+}
+
+function hasPlugin(profile, name) {
+  return ['dependencies', 'devDependencies', 'optionalDependencies'].some(section =>
+    Object.hasOwn(profile[section] ?? {}, name)) ||
+    profile.dsh?.profile?.bundles?.includes(name) === true
+}
+
+function runPluginCommand(cli, dshHome, action, target) {
+  const result = spawnSync(cli, ['plugin', '--profile', 'desktop', action, target], {
+    env: { ...process.env, DSH_HOME: dshHome },
+    stdio: 'inherit',
+  })
+  if (result.error) throw result.error
+  if (result.signal) throw new Error(`DSH CLI ${action} stopped with signal ${result.signal}`)
+  if (result.status !== 0) throw new Error(`DSH CLI ${action} exited with status ${result.status}`)
+}
+
+async function installSnapshot(cli, dshHome, snapshot) {
+  const profile = await desktopProfile(dshHome)
+  const hasLegacy = hasPlugin(profile, legacyPluginName)
+  const hasCurrent = hasPlugin(profile, pluginName)
+
+  try {
+    runPluginCommand(cli, dshHome, 'add', snapshot)
+    if (!hasLegacy) return
+    if (!hasPlugin(await desktopProfile(dshHome), pluginName)) {
+      throw new Error(`Desktop profile did not register ${pluginName}`)
+    }
+    runPluginCommand(cli, dshHome, 'remove', legacyPluginName)
+    if (hasPlugin(await desktopProfile(dshHome), legacyPluginName)) {
+      throw new Error(`Desktop profile still registers ${legacyPluginName}`)
+    }
+  } catch (error) {
+    // Desktop is stopped during an upgrade. If advancing to the new package
+    // failed, remove only a registration introduced by this invocation.
+    if (hasLegacy && !hasCurrent) {
+      try {
+        const after = await desktopProfile(dshHome)
+        if (hasPlugin(after, legacyPluginName) && hasPlugin(after, pluginName)) {
+          runPluginCommand(cli, dshHome, 'remove', pluginName)
+          if (hasPlugin(await desktopProfile(dshHome), pluginName)) {
+            throw new Error(`Desktop profile still registers ${pluginName}`)
+          }
+        }
+      } catch (rollbackError) {
+        throw new Error(`${error.message}. Could not roll back ${pluginName}: ${rollbackError.message}. Keep Desktop closed and rerun the installer.`, {
+          cause: rollbackError,
+        })
+      }
+    }
+    throw error
+  }
+}
+
 async function main(args) {
   if (args.length > 1 || (args.length === 1 && args[0] !== '--prepare-only')) {
     throw new Error('Usage: node scripts/install-desktop.mjs [--prepare-only]')
@@ -157,13 +219,7 @@ async function main(args) {
     }
   }
   const cli = await findDshCli()
-  const result = spawnSync(cli, ['plugin', '--profile', 'desktop', 'add', snapshot], {
-    env: { ...process.env, DSH_HOME: dshHome },
-    stdio: 'inherit',
-  })
-  if (result.error) throw result.error
-  if (result.signal) throw new Error(`DSH CLI stopped with signal ${result.signal}`)
-  if (result.status !== 0) throw new Error(`DSH CLI exited with status ${result.status}`)
+  await installSnapshot(cli, dshHome, snapshot)
 }
 
 const entrypoint = process.argv[1] && await realpath(process.argv[1]).catch(() => process.argv[1])

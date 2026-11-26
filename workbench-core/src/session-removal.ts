@@ -1,10 +1,101 @@
 import type { ComparisonDatabase } from './comparison-store.js'
 import type { ComparisonResult, ComparisonRun, ComparisonSelection } from './comparison-types.js'
+import { hasRetainedWorktrees } from './comparison-types.js'
+import { ComparisonError, isWorkbenchRouteSession, workbenchGroup, workbenchMembers } from './comparison-helpers.js'
+
+function referencedByOtherWorkbench(db: ComparisonDatabase, runId: string, id: string): boolean {
+  return db.runs.some(other => other.id !== runId && (runReferencesSession(other, id) ||
+    other.workbenchDeletion?.some(job => job.sessionId === id) ||
+    other.taskAdoption?.cleanup?.items.some(item => item.sessionRevisions.some(session => session.sessionId === id)))) ||
+    Object.entries(db.continuations).some(([taskId, item]) => item.runId !== runId && (taskId === id || item.sessionId === id))
+}
+
+export function exclusiveWorkbenchMembers(db: ComparisonDatabase, run: ComparisonRun): string[] {
+  return workbenchMembers(run, new Set()).filter(member => member.createdByWorkbench && !member.unavailable &&
+    member.sessionId !== run.mainline?.sessionId && member.sessionId !== run.taskId &&
+    !referencedByOtherWorkbench(db, run.id, member.sessionId)).map(member => member.sessionId).sort()
+}
+
+export function workbenchDeletionScope(db: ComparisonDatabase, run: ComparisonRun) {
+  const unsettledCleanup = run.routes.some(route => !route.purgedAt &&
+    (!route.quarantinePath && Boolean(route.cleanedAt || route.cleanupArchivedSessionIds) || Boolean(route.purgeIntent))) ||
+    run.retainedWorktrees?.some(worktree => !worktree.purgedAt &&
+      (worktree.recyclePending || worktree.purgeIntent || !worktree.quarantinePath && worktree.cleanupArchivedSessionIds?.length))
+  if (unsettledCleanup) {
+    throw new ComparisonError('busy', '组合的工作树操作尚未完成。请打开「清理工作树」核对后，再删除组合。', 409)
+  }
+  if (['preparing', 'waiting_source'].includes(run.phase) || run.applicationIntent ||
+      (run.taskAdoption && (!run.taskAdoption.confirmedAt || (run.taskAdoption.cleanup && !run.taskAdoption.cleanup.completedAt))) ||
+      run.merges?.some(merge => merge.status !== 'applied') || run.integrationIntents?.length ||
+      run.routes.some(route => route.pendingWorkspace || route.workspaceTransition || route.purgeIntent || route.directDeleteIntent || route.implementationPreparation)) {
+    throw new ComparisonError('busy', '工作台正在准备、采纳结果或修改工作区。操作结束后可以删除组合会话。', 409)
+  }
+  const exclusive = new Set<string>()
+  const preserved = new Set<string>(run.entry === 'standalone' ? [] : [run.sourceSessionId, run.taskId])
+  if (run.mainline) preserved.add(run.mainline.sessionId)
+  for (const route of run.routes) {
+    const attempts = [route, ...route.priorAttempts ?? []]
+    for (const attempt of attempts) {
+      const owned = !route.detachedAt && isWorkbenchRouteSession(route, attempt.sessionId)
+      ;(owned ? exclusive : preserved).add(attempt.sessionId)
+    }
+    for (const worktree of run.retainedWorktrees ?? []) {
+      if (worktree.routeId === route.id && !route.detachedAt && isWorkbenchRouteSession(route, worktree.sessionId)) {
+        exclusive.add(worktree.sessionId)
+      }
+    }
+  }
+  const isShared = (id: string) => preserved.has(id) || referencedByOtherWorkbench(db, run.id, id)
+  for (const id of exclusive) {
+    if (!isShared(id)) continue
+    exclusive.delete(id)
+    preserved.add(id)
+  }
+  const directories = new Set([run.sourceCwd])
+  for (const worktree of run.retainedWorktrees ?? []) if (!worktree.purgedAt) directories.add(worktree.path)
+  for (const route of run.routes) {
+    for (const path of [...sessionWorkDirectories(run, route.sessionId),
+      ...(route.priorAttempts ?? []).map(attempt => attempt.cwd)]) {
+      if (path) directories.add(path)
+    }
+  }
+  const managedBranches = [...new Set([...run.routes.filter(route => !route.purgedBranchRemoved).map(route => route.allocatedWorktree),
+    ...run.retainedWorktrees?.filter(worktree => !worktree.purgedBranchRemoved).map(worktree => worktree.allocation) ?? []].flatMap(allocation =>
+      allocation?.linked?.ready && allocation.createdBranch === allocation.branch ? [allocation.branch] : []))].sort()
+  return {
+    title: workbenchGroup(run, workbenchMembers(run, new Set())).title,
+    sessionIds: [...exclusive].sort(), preservedSessionIds: [...preserved], directories: [...directories].filter(Boolean),
+    confirmedSessions: run.workbenchDeletion ?? [], managedBranches,
+    isShared,
+  }
+}
+
+export function removeWorkbenchConversation(db: ComparisonDatabase, runId: string, sessionIds: ReadonlySet<string>) {
+  db.runs = db.runs.filter(run => run.id !== runId)
+  for (const run of db.runs) {
+    if (run.parentRunId === runId) run.parentRunId = undefined
+    if (run.applicationIntent?.previousContinuation?.runId === runId) run.applicationIntent.previousContinuation = undefined
+    for (const selection of [run.selection, ...run.selectionHistory ?? []]) {
+      if (selection?.priorDecision?.runId === runId) selection.priorDecision = undefined
+    }
+  }
+  for (const [taskId, continuation] of Object.entries(db.continuations)) {
+    if (continuation.runId === runId) delete db.continuations[taskId]
+  }
+  for (const slots of Object.values(db.layoutModelRevisions ?? {})) {
+    for (const revision of slots ?? []) if (revision?.sessionId && sessionIds.has(revision.sessionId)) {
+      revision.sessionId = undefined
+      revision.seq = undefined
+    }
+  }
+}
 
 export function runReferencesSession(run: ComparisonRun, sessionId: string): boolean {
   return run.sourceSessionId === sessionId || run.taskId === sessionId || run.mainline?.sessionId === sessionId ||
     Boolean(run.mainline?.children.some(child => child.sessionId === sessionId || child.parentSessionId === sessionId)) ||
     Boolean(run.waitingChildren?.some(child => child.sessionId === sessionId || child.parentSessionId === sessionId)) ||
+    Boolean(run.retainedWorktrees?.some(worktree => worktree.sessionId === sessionId ||
+      worktree.cleanupArchivedSessionIds?.includes(sessionId))) ||
     run.routes.some(route => route.sessionId === sessionId || route.cleanupArchivedSessionIds?.includes(sessionId) ||
       [route.implementationPreparation, ...route.implementationPreparationHistory ?? []].some(preparation => preparation &&
         (preparation.fromSessionId === sessionId || `session-comparison-${route.id}-${preparation.attempt}` === sessionId)) ||
@@ -18,10 +109,14 @@ export function sessionWorkDirectories(run: ComparisonRun, sessionId: string): s
   const directories: Array<string | undefined> = []
   if (run.sourceSessionId === sessionId) directories.push(run.sourceCwd)
   if (run.mainline?.sessionId === sessionId) directories.push(run.mainline.cwd)
+  for (const worktree of run.retainedWorktrees ?? []) {
+    if (worktree.sessionId === sessionId && !worktree.purgedAt) directories.push(worktree.path, worktree.quarantinePath)
+  }
   for (const route of run.routes) {
     if (route.sessionId === sessionId) {
       directories.push(route.cwd, route.repoRoot, route.allocatedWorktree?.path, route.pendingWorkspace?.allocated?.path,
-        route.implementationPreparation?.allocated?.path, route.quarantinePath)
+        route.workspaceTransition?.allocated?.path, route.implementationPreparation?.allocated?.path,
+        route.quarantinePath, ...route.previousManagedWorktrees ?? [])
       directories.push(...(route.implementationPreparationHistory ?? []).map(preparation => preparation.allocated?.path))
     }
     for (const preparation of [route.implementationPreparation, ...route.implementationPreparationHistory ?? []]) {
@@ -101,11 +196,14 @@ export function removeSessionFromComparisons(db: ComparisonDatabase, sessionId: 
       route.cleanupArchivedSessionIds = route.cleanupArchivedSessionIds?.filter(id => id !== sessionId)
     }
     run.routes = run.routes.filter(route => route.sessionId !== sessionId && !(removeMainline && route.id === 'mainline'))
+    if (run.workbenchStandaloneSessionIds?.includes(sessionId)) {
+      run.workbenchStandaloneSessionIds = run.workbenchStandaloneSessionIds.filter(id => id !== sessionId)
+    }
     run.broadcasts = run.broadcasts?.flatMap(batch => {
       const routeIds = batch.routeIds.filter(id => !removedRoutes.has(id))
       return routeIds.length ? [{...batch, routeIds, ...(removeMainline ? {mainlineResultId: undefined} : {})}] : []
     })
-    if (!run.routes.length && !run.mainline) {
+    if (!run.routes.length && !run.mainline && !hasRetainedWorktrees(run)) {
       removedRuns.add(run.id)
       continue
     }

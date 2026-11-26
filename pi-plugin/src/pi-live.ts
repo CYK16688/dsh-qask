@@ -7,6 +7,7 @@ import type {
   MessageUpdateEvent, ToolExecutionEndEvent, ToolExecutionStartEvent,
 } from '@earendil-works/pi-coding-agent'
 import type { PiSelection } from './pi-runtime.js'
+import type { PiSkillReference } from './session-catalogs.js'
 
 export type PiLiveEvent =
   | AgentStartEvent
@@ -27,6 +28,7 @@ export interface PiLiveConnection {
   readonly initialEvents: readonly PiLiveEvent[]
   readonly selection?: PiSelection
   models(): Array<PiSelection & { name: string }>
+  skills?(): PiSkillReference[]
   isIdle(): boolean
   hasPending(): boolean
   send(text: string, images: ImageContent[], mode: 'queue' | 'steer', requestId: string): void
@@ -164,6 +166,12 @@ export function createPiLiveBridge(pi: ExtensionAPI) {
           provider: model.provider, model: model.id, name: model.name,
           ...(thinkingLevel ? { reasoningEffort: thinkingLevel } : {}),
         }))
+      },
+      skills() {
+        active()
+        return pi.getCommands().flatMap(command => command.source === 'skill' && command.name.startsWith('skill:') &&
+          command.sourceInfo?.path ? [{ name: command.name.slice('skill:'.length), description: command.description,
+            path: command.sourceInfo.path }] : [])
       },
       isIdle: () => active().isIdle(),
       hasPending: () => active().hasPendingMessages(),

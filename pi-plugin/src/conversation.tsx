@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react'
 import type { ComparisonModel } from '../../workbench-core/src/comparison-types.js'
 import { createBroadcastComposer, prepareBroadcastAttachments } from '../../workbench-ui/src/broadcast-composer.js'
-import { core, fileUpload, value } from './api.js'
+import { core, fileUpload, pollWhileVisible, value } from './api.js'
 import { beginDraftSubmission, changeNativeDraft, nativeDraft, subscribeNativeDraft } from './conversation-drafts.js'
 
 const Composer = createBroadcastComposer(React)
@@ -42,6 +42,7 @@ function Conversation({ sessionId, onReady, layoutManaged, taskModelManaged }: {
   const { text, files } = useSyncExternalStore(subscribe, () => nativeDraft(sessionId))
   const [pending, setPending] = useState(false)
   const [error, setError] = useState('')
+  const [readError, setReadError] = useState('')
   const end = useRef<HTMLDivElement>(null)
   const loaded = session !== undefined
   const refresh = () => value<Session>('api/session/get', { sessionId })
@@ -50,23 +51,15 @@ function Conversation({ sessionId, onReady, layoutManaged, taskModelManaged }: {
   }, [loaded, onReady])
   useEffect(() => {
     const controller = new AbortController()
-    let timer: ReturnType<typeof setTimeout>
-    async function poll() {
-      try {
-        const next = await value<Session>('api/session/get', { sessionId }, controller.signal)
-        if (!controller.signal.aborted) setSession(next)
-      } catch (error) {
-        if (!controller.signal.aborted) setError(error.message)
-      } finally {
-        if (!controller.signal.aborted) timer = setTimeout(poll, 700)
-      }
-    }
-    void poll()
+    const stopPoll = pollWhileVisible(700, signal => value<Session>('api/session/get', { sessionId }, signal),
+      next => { setSession(next); setReadError('') },
+      failure => setReadError(failure instanceof Error && failure.name !== 'TimeoutError'
+        ? failure.message : '暂时无法刷新会话。'))
     void loadModels().then((rows) => { if (!controller.signal.aborted) setModels(rows) })
       .catch((error) => { if (!controller.signal.aborted) setError(error.message) })
     return () => {
       controller.abort()
-      clearTimeout(timer)
+      stopPoll()
     }
   }, [sessionId])
   useEffect(() => {
@@ -124,7 +117,7 @@ function Conversation({ sessionId, onReady, layoutManaged, taskModelManaged }: {
       {session?.streaming && <div className="message assistant">{session.streaming}</div>}
       <div ref={end} />
     </div>
-    {error && <div role="alert" className="conversation-error">{error}</div>}
+    {(error || readError) && <div role="alert" className="conversation-error">{error || readError}</div>}
     {editable && session.queue.map(({ id }, index) => <div className="queue-item" key={id}>
       <span>待发消息 {index + 1}</span>
       <button onClick={() => void act(async () => {

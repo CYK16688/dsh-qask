@@ -95,6 +95,47 @@ test('closing a web pane before native acquire completes releases the late lease
   assert.equal(frame.attached, undefined)
 })
 
+test('a stalled destination gets its own deadline and a later navigation can recover', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const { frame, guest, events } = viewport()
+  const states = []
+  const released = []
+  const bridge = {
+    acquire: async () => ({ lease: 'slow', partition: 'native-browser-partition' }),
+    release: async lease => { released.push(lease) },
+    onOpenRequested: () => () => {},
+  }
+  let finishNavigation
+  guest.loadURL = () => new Promise(resolve => { finishNavigation = resolve })
+  const close = mountWebChatGuest(bridge, frame, 'https://example.com/chat', state => states.push(state))
+  try {
+    await setImmediate()
+    t.mock.timers.tick(14_000)
+    events.get('dom-ready')()
+    await setImmediate()
+    assert.equal(typeof finishNavigation, 'function')
+    t.mock.timers.tick(14_999)
+    assert.equal(states.at(-1), 'loading')
+    t.mock.timers.tick(1)
+    assert.equal(states.at(-1), 'failed', 'the website can now be retried')
+    assert.deepEqual(released, [], 'loading slowly does not discard the live guest')
+
+    finishNavigation()
+    await setImmediate()
+    assert.equal(states.at(-1), 'ready')
+
+    events.get('did-start-navigation')({ isMainFrame: true, isInPlace: false })
+    assert.equal(states.at(-1), 'loading')
+    close()
+    const beforeClose = states.length
+    t.mock.timers.tick(15_000)
+    events.get('dom-ready')()
+    await setImmediate()
+    assert.equal(states.length, beforeClose, 'a closed pane ignores the deadline and late page events')
+    assert.deepEqual(released, ['slow'])
+  } finally { close() }
+})
+
 test('old website slots migrate in order and subsequent layout changes preserve names and identities', () => {
   const key = 'dsh-multipane.web-chat'
   const previous = Object.getOwnPropertyDescriptor(globalThis, 'localStorage')

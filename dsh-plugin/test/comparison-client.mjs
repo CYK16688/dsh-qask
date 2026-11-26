@@ -105,11 +105,16 @@ async function exerciseComparisonClient({ mergeOnly = false, orderOnly = false, 
     routeA, { ...routeB, dispatches: [{ question: 'Compare this', phase: 'failed' }] },
   ] })
   let workbenchReadGate
+  let failNextMergeSnapshot = false
+  let nextMergeGitRead
+  let failNextMergePreview = false
+  let mergeApplyGate
   let startResponseLost = true
   let initialPreviewFailure = false
   let initialPreviewGate
   let releaseInitialPreview
   let previewBlocked = true
+  let nextApplicationPreview
   let sourceBoundary = 32
   let sourceActive = true
   const standaloneRoutes = [routeA, routeB].map(({ error, ...route }) => ({ ...route, phase: 'idle', result: undefined,
@@ -156,6 +161,7 @@ async function exerciseComparisonClient({ mergeOnly = false, orderOnly = false, 
   let conflictPreview = false
   let integrationFailure = false
   let alternativesPreview = []
+  let failAdoptionAlternativesPreview = adoptionCleanupOnly
   let adoptionRecoveryItems = []
   let endCleanupPreview = []
   let endCleanupAttempts = 0
@@ -187,6 +193,11 @@ async function exerciseComparisonClient({ mergeOnly = false, orderOnly = false, 
   let standaloneHistoryAvailable = false
   let purgePending = false
   let taskHandoffUnconfirmed = false
+  let taskAdoptionPreviewGate
+  let taskHandoffPreviewGate
+  let taskAdoptionPreviewSignal
+  let workbenchCleanupPreviewGate
+  let failProjectCleanupPreview = false
   const storage = new Map([['dsh-multipane.hub-session-id', 'A']])
   const requests = []
   const webDeliveries = new Map()
@@ -618,6 +629,10 @@ async function exerciseComparisonClient({ mergeOnly = false, orderOnly = false, 
           value = run
           break
         case 'comparison.get':
+          if (failNextMergeSnapshot) {
+            failNextMergeSnapshot = false
+            throw new Error('无法读取工作台')
+          }
           value = projectRuns.get(payload.runId) ?? (payload.runId === standaloneRun.id ? standaloneRun : run)
           if (workbenchReadGate) await workbenchReadGate
           break
@@ -634,7 +649,17 @@ async function exerciseComparisonClient({ mergeOnly = false, orderOnly = false, 
           run = { ...run, phase: 'ready', layout: payload.layout, waitingLayout: undefined, pendingLayout: undefined }
           value = run
           break
-        case 'comparison.git.status': value = worktreeGitStatus; break
+        case 'comparison.git.status': {
+          const next = nextMergeGitRead
+          if (next) {
+            nextMergeGitRead = undefined
+            next.signal = init.signal
+            await next.pending
+            if (next.fail) throw new Error('无法读取 Git 状态')
+          }
+          value = worktreeGitStatus
+          break
+        }
         case 'comparison.git.inspect': value = gitStates.get(payload.cwd); break
         case 'comparison.git.initial.preview': {
           if (initialPreviewGate) await initialPreviewGate
@@ -671,6 +696,8 @@ async function exerciseComparisonClient({ mergeOnly = false, orderOnly = false, 
         }
         case 'comparison.task.adoption.preview': {
           assert.equal(payload.includeCleanup, false)
+          taskAdoptionPreviewSignal = init.signal
+          if (taskAdoptionPreviewGate) await taskAdoptionPreviewGate
           const current = projectRuns.get(payload.runId) ?? run
           const route = current.routes.find(route => route.id === payload.routeId)
           value = { kind: current.chatOnly ? 'text' : 'code', canApply: true, fingerprint: 'task-handoff',
@@ -705,6 +732,7 @@ async function exerciseComparisonClient({ mergeOnly = false, orderOnly = false, 
         }
         case 'comparison.task.adoption.recovery.preview':
           assert.deepEqual(payload, { runId: run.id })
+          if (taskHandoffPreviewGate) await taskHandoffPreviewGate
           value = { fingerprint: 'handoff-recovery', code: 'applied', context: 'saved', targetCwd: run.sourceCwd,
             canContinue: true, canEnd: true }
           break
@@ -721,7 +749,12 @@ async function exerciseComparisonClient({ mergeOnly = false, orderOnly = false, 
           break
         }
         case 'comparison.git.integration.preview':
-          if (payload.runId.startsWith('merge-shortcut') || ['git-merge-run', 'git-merge-task'].includes(payload.runId)) {
+          if (failNextMergePreview) {
+            failNextMergePreview = false
+            throw new Error('无法预演合并')
+          }
+          if ((payload.runId.startsWith('merge-shortcut') || ['git-merge-run', 'git-merge-task'].includes(payload.runId)) &&
+              !(piMergeOnly && payload.routeIds.length > 1)) {
             assert.deepEqual(payload.routeIds, ['a'])
             const target = payload.merge ? mergePreview.targets.find(item => item.branch === payload.merge.targetBranch) : mergePreview.target
             if (payload.merge) assert.deepEqual(payload.merge, { targetBranch: target.branch, targetCwd: target.cwd })
@@ -748,6 +781,7 @@ async function exerciseComparisonClient({ mergeOnly = false, orderOnly = false, 
             steps: payload.routeIds.map(ref => ({ ref, status: 'clean', files: [] })) }
           break
         case 'comparison.git.integration.apply':
+          if (mergeApplyGate) await mergeApplyGate
           if (payload.runId.startsWith('merge-shortcut') || ['git-merge-run', 'git-merge-task'].includes(payload.runId)) {
             const current = projectRuns.get(payload.runId) ?? run
             const selectedTarget = payload.merge ? mergePreview.targets.find(item => item.branch === payload.merge.targetBranch) : mergePreview.target
@@ -825,6 +859,11 @@ async function exerciseComparisonClient({ mergeOnly = false, orderOnly = false, 
           const current = projectRuns.get(payload.runId) ?? (payload.runId === standaloneRun.id ? standaloneRun : run)
           assert.equal(current.id, payload.runId)
           assert.ok(current.routes.some(route => route.id === payload.routeId))
+          if (failAdoptionAlternativesPreview && !payload.decisionId) {
+            failAdoptionAlternativesPreview = false
+            return { status: 503, text: async () => JSON.stringify({ ok: false,
+              error: { code: 'network', message: '暂时无法核对其他窗口。' } }) }
+          }
           value = { items: payload.decisionId ? adoptionRecoveryItems.filter(item => payload.routeIds?.includes(item.routeId))
             : alternativesPreview.filter(item => item.routeId !== payload.routeId) }
           break
@@ -1046,6 +1085,11 @@ async function exerciseComparisonClient({ mergeOnly = false, orderOnly = false, 
         case 'comparison.cleanup.project.delete': {
           let current = projectRuns.get('detach-cleanup-ui')
           assert.equal(payload.cwd, current.sourceCwd)
+          if (method.endsWith('.preview') && !payload.id && failProjectCleanupPreview) {
+            failProjectCleanupPreview = false
+            return { status: 503, text: async () => JSON.stringify({ ok: false,
+              error: { code: 'network', message: '暂时无法核对项目的工作树。' } }) }
+          }
           const route = current.routes.find(route => route.id === 'b')
           if (payload.id) {
             assert.equal(payload.id, 'project-b')
@@ -1094,6 +1138,7 @@ async function exerciseComparisonClient({ mergeOnly = false, orderOnly = false, 
             })}
             break
           }
+          if (workbenchCleanupPreviewGate) await workbenchCleanupPreviewGate
           if (payload.runId === 'unified-task' && run.retainedWorktrees?.length) {
             const old = run.retainedWorktrees[0]
             value = {fingerprint: 'all-old-preview',
@@ -1284,6 +1329,15 @@ async function exerciseComparisonClient({ mergeOnly = false, orderOnly = false, 
           break
         case 'comparison.application.preview':
           if (payload.runId === 'saved-pair') {
+            const pending = nextApplicationPreview
+            nextApplicationPreview = undefined
+            if (pending) {
+              pending.signal = init.signal
+              await pending.gate
+              if (pending.fail) return { status: 503, text: async () => JSON.stringify({
+                ok: false, error: { code: 'unavailable', message: '暂时无法核对带回的改动。' },
+              }) }
+            }
             const pair = projectRuns.get(payload.runId)
             assert.deepEqual(payload, { runId: pair.id, routeId: 'b', resultId: 'latest', toMainline: true })
             value = { canApply: true, fingerprint: 'pair-target', targetCwd: pair.sourceCwd, targetBranch: 'main',
@@ -1843,12 +1897,18 @@ async function exerciseComparisonClient({ mergeOnly = false, orderOnly = false, 
         const methods = () => requests.filter(({ payload }) => payload.runId === id).map(({ method }) => method)
         const choices = byName('其他窗口')
         assert.ok(choices)
+        const retryAlternatives = buttonIn(choices, '重新检查其他窗口')
+        assert.equal(retryAlternatives.props.disabled, false)
+        retryAlternatives.props.onClick()
+        await settle()
+        assert.equal(callsFor('comparison.adoption.cleanup.preview').length, 2)
+        assert.equal(buttonIn(byName('其他窗口'), '重新检查其他窗口'), undefined)
         assert.equal(byName('合入 main').props.checked, false)
         assert.equal(directory2().props.checked, false)
         assert.equal(branch2().props.checked, false)
         assert.equal(branch2().props.disabled, true)
         assert.equal(byName('删除工作树目录 · 窗口 3'), undefined)
-        assert.ok(find(choices, node => node.children.includes(dirtyReason)))
+        assert.ok(find(byName('其他窗口'), node => node.children.includes(dirtyReason)))
         check(byName('全选可删除的工作树目录'))
         await settle()
         assert.equal(directory2().props.checked, true)
@@ -2604,11 +2664,15 @@ async function exerciseComparisonClient({ mergeOnly = false, orderOnly = false, 
     assert.equal(workbenchPollPeriod(), 10000, 'an idle workbench polls every ten seconds')
     assert.equal(intervalPeriods.get([...gitStatusIntervals.keys()].at(-1)), 12000, 'Git uses its own slower polling interval')
     const beforeHide = pollRequests().length
+    const scheduledWorkbenchPoll = workbenchTimer()[1]
+    const scheduledGitPoll = [...gitStatusIntervals.values()].at(-1)
     document.visibilityState = 'hidden'
     document.dispatchEvent(new Event('visibilitychange'))
     workbenchEvents.dispatchEvent(new Event('focus'))
-    await pollWorkbench()
-    await [...gitStatusIntervals.values()].at(-1)()
+    assert.equal(workbenchPollPeriod(), undefined, 'a hidden page clears the snapshot timer')
+    assert.equal(gitStatusIntervals.size, 0, 'a hidden page clears the Git timer')
+    await scheduledWorkbenchPoll()
+    await scheduledGitPoll()
     await settle()
     assert.equal(pollRequests().length, beforeHide, 'a hidden page skips both workbench polls')
     document.visibilityState = 'visible'
@@ -2620,9 +2684,9 @@ async function exerciseComparisonClient({ mergeOnly = false, orderOnly = false, 
     advanceTime(200)
     const beforeFocus = pollRequests().length
     workbenchEvents.dispatchEvent(new Event('blur'))
-    await pollWorkbench()
-    await [...gitStatusIntervals.values()].at(-1)()
     await settle()
+    assert.equal(workbenchPollPeriod(), undefined, 'losing focus clears the snapshot timer even when visible')
+    assert.equal(gitStatusIntervals.size, 0, 'losing focus clears the Git timer even when visible')
     assert.equal(pollRequests().length, beforeFocus, 'a visible but unfocused window pauses workbench and Git reads')
     workbenchEvents.dispatchEvent(new Event('focus'))
     await settle()
@@ -2690,8 +2754,14 @@ async function exerciseComparisonClient({ mergeOnly = false, orderOnly = false, 
     standaloneRun = { ...standaloneRun, updatedAt: new Date(time).toISOString() }
     await pollWorkbench()
     await settle()
+    workbenchEvents.dispatchEvent(new Event('blur'))
+    assert.equal(workbenchPollPeriod(), undefined)
+    assert.ok(![...timeouts.values()].some(timeout => timeout.due === time + 45_000), 'backgrounding clears the fast-window downgrade timer')
     advanceTime(45_000)
-    assert.equal(workbenchPollPeriod(), 10000, 'rereading the same incomplete record does not extend its recovery window')
+    assert.equal(workbenchPollPeriod(), undefined, 'the elapsed fast window does not create a timer in the background')
+    workbenchEvents.dispatchEvent(new Event('focus'))
+    await settle()
+    assert.equal(workbenchPollPeriod(), 10000, 'refreshing and backgrounding do not extend the recovery window')
     standaloneRun = idleStandalone
     await pollWorkbench()
     await settle()
@@ -3493,9 +3563,11 @@ async function exerciseComparisonClient({ mergeOnly = false, orderOnly = false, 
     const beforeSourceFocus = cNotifications().length
     workbenchEvents.dispatchEvent(new Event('focus'))
     await settle()
-    assert.equal(cNotifications().length, beforeSourceFocus + 1)
+    assert.equal(cNotifications().length, beforeSourceFocus + 2,
+      'focus refreshes after the pending source-change read completes')
     assert.deepEqual(cNotifications().slice(beforeSourceChange + 1).map(({payload}) => payload),
-      Array.from({length: 4}, () => ({sourceSessionId: 'C', since: unseenC.id})),
+      [...Array.from({length: 4}, () => ({sourceSessionId: 'C', since: unseenC.id})),
+        {sourceSessionId: 'C', since: 'tool-run-c'}],
       'a stale reply never consumes an unseen notification cursor')
     assert.equal(selectedPanel, 'multipane')
     assert.equal(byName('请外援工作台').props['data-source-session-id'], 'C')
@@ -3961,6 +4033,23 @@ async function exerciseComparisonClient({ mergeOnly = false, orderOnly = false, 
     const bringBack = byName('带回原对话 · 窗口 2')
     assert.ok(byName('采纳 · 窗口 2'), 'the task result can stay in its own conversation')
     assert.match(bringBack.props['aria-description'], /原会话.*未提交/)
+    let finishTaskPreview
+    taskAdoptionPreviewGate = new Promise(resolve => { finishTaskPreview = resolve })
+    bringBack.props.onClick()
+    await settle()
+    const pendingBringBack = byName('带回原对话')
+    const cancelTaskPreview = buttonIn(pendingBringBack, '取消')
+    assert.equal(buttonIn(pendingBringBack, '确认带回').props.disabled, true)
+    assert.equal(cancelTaskPreview.props.disabled, false)
+    cancelTaskPreview.props.onClick()
+    await settle()
+    assert.equal(taskAdoptionPreviewSignal.aborted, true)
+    assert.equal(byName('带回原对话'), undefined)
+    assert.equal(byName('带回原对话 · 窗口 2').props.disabled, false, 'cancelling releases the workbench before the abandoned read returns')
+    finishTaskPreview()
+    taskAdoptionPreviewGate = undefined
+    await settle()
+    assert.equal(byName('带回原对话'), undefined, 'a cancelled read cannot reopen the preview')
     bringBack.props.onClick()
     await settle()
     assert.ok(byName('带回原对话'))
@@ -3985,6 +4074,19 @@ async function exerciseComparisonClient({ mergeOnly = false, orderOnly = false, 
     const handoffDialog = byName('核对交接')
     find(handoffDialog, node => node.type === 'button' && node.children.includes('关闭')).props.onClick()
     await settle()
+    let finishHandoffPreview
+    taskHandoffPreviewGate = new Promise(resolve => { finishHandoffPreview = resolve })
+    byText('核对交接').props.onClick()
+    await settle()
+    const pendingHandoff = byName('核对交接')
+    const closeHandoffPreview = buttonIn(pendingHandoff, '关闭')
+    assert.equal(buttonIn(pendingHandoff, '继续交接').props.disabled, true)
+    assert.equal(closeHandoffPreview.props.disabled, false)
+    closeHandoffPreview.props.onClick()
+    finishHandoffPreview()
+    taskHandoffPreviewGate = undefined
+    await settle()
+    assert.equal(buttonIn(byName('核对交接'), '继续交接'), undefined, 'a closed recovery preview stays closed')
     byText('核对交接').props.onClick()
     await settle()
     assert.ok(byText('已写入主线', 'dd'))
@@ -4021,6 +4123,18 @@ async function exerciseComparisonClient({ mergeOnly = false, orderOnly = false, 
     assert.ok(toolbar)
     assert.equal(toolbar.children.some(child => child?.props?.['aria-label'] === '清理工作树'), false)
     const cleanupMenu = toolbar.children.find(child => child?.type === 'details' && child.children[0]?.props['aria-label'] === '更多操作')
+    let finishCleanupPreview
+    workbenchCleanupPreviewGate = new Promise(resolve => { finishCleanupPreview = resolve })
+    buttonIn(cleanupMenu, '清理工作树').props.onClick()
+    await settle()
+    assert.ok(byText('正在核对工作树…', 'p'))
+    const closeLoadingCleanup = buttonIn(byName('清理预览'), '关闭清理预览')
+    assert.equal(closeLoadingCleanup.props.disabled, false)
+    closeLoadingCleanup.props.onClick()
+    finishCleanupPreview()
+    workbenchCleanupPreviewGate = undefined
+    await settle()
+    assert.equal(byName('清理预览'), undefined, 'a late preview must not reopen a cancelled cleanup')
     const focusCountBeforeCleanup = cleanupHeadingFocuses
     buttonIn(cleanupMenu, '清理工作树').props.onClick()
     await settle()
@@ -4325,7 +4439,27 @@ async function exerciseComparisonClient({ mergeOnly = false, orderOnly = false, 
     render()
     change(byName('窗口 2 的结果版本'), 'latest')
     render()
+    let finishAbandonedApplicationRead
+    const abandoned = { gate: new Promise(resolve => { finishAbandonedApplicationRead = resolve }) }
+    nextApplicationPreview = abandoned
     byText('预览并带回窗口 1').props.onClick()
+    await settle()
+    const pendingApplication = byName('应用预览')
+    assert.ok(find(pendingApplication, node => node.props.role === 'status' && node.children.includes('正在检查 Git 改动…')))
+    assert.equal(buttonIn(pendingApplication, '确认带回窗口 1'), undefined)
+    assert.equal(buttonIn(pendingApplication, '取消').props.disabled, false)
+    buttonIn(pendingApplication, '取消').props.onClick()
+    assert.equal(abandoned.signal.aborted, true)
+    await settle()
+    assert.equal(byName('应用预览'), undefined)
+    nextApplicationPreview = { fail: true }
+    byText('预览并带回窗口 1').props.onClick()
+    await settle()
+    finishAbandonedApplicationRead()
+    await settle()
+    assert.ok(byText('暂时无法核对带回的改动。', 'p'))
+    assert.equal(byText('确认带回窗口 1'), undefined)
+    buttonIn(byName('应用预览'), '重试').props.onClick()
     await settle()
     assert.ok(byText('带回窗口 1的预览', 'h3'))
     assert.ok(byText(' → 窗口 1', 'span'))
@@ -4821,7 +4955,20 @@ async function exerciseComparisonClient({ mergeOnly = false, orderOnly = false, 
     assert.equal(mergeThisWindow.props['aria-description'], '预览此窗口的已提交改动')
     assert.equal(mergeThisWindow.props.title, mergeThisWindow.props['aria-description'])
     assert.deepEqual(mergeThisWindow.children, ['合入此窗口'])
+    failNextMergeSnapshot = true
     mergeThisWindow.props.onClick()
+    await settle()
+    assert.equal(byText('重新预检').props.disabled, false)
+    const reviewedRun = run
+    run = { ...run, routes: run.routes.map(route => route.id === 'a'
+      ? { ...route, result: { ...latest, id: 'new-result-after-preview-failure' } } : route) }
+    const beforeWindowRetry = integrationCalls('preview').length
+    byText('重新预检').props.onClick()
+    await settle()
+    assert.ok(byText('所选窗口已变化，请重新核对。', 'p'))
+    assert.equal(integrationCalls('preview').length, beforeWindowRetry, 'retry must recheck the originally chosen result')
+    run = reviewedRun
+    byText('重新预检').props.onClick()
     await settle()
     change(byName('处理窗口与模型'), 'pick-model')
     render()
@@ -4838,7 +4985,13 @@ async function exerciseComparisonClient({ mergeOnly = false, orderOnly = false, 
     assert.equal(byName('合入 窗口 2').props.checked, true)
     assert.equal(byName('合入 窗口 3').props.checked, false)
     assert.equal(integrationCalls('apply').length, 0)
+    let finishMergeApply
+    mergeApplyGate = new Promise(resolve => { finishMergeApply = resolve })
     byText('确认合入').props.onClick()
+    await settle()
+    assert.equal(byText('取消').props.disabled, true, 'an already confirmed merge cannot be aborted as a preview')
+    finishMergeApply()
+    mergeApplyGate = undefined
     worktreeGitStatus = { [routeA.sessionId]: { branch: 'work/a', commit: 'abc12345', includedInTarget: true,
       changed: 0, conflicts: 0, files: [] } }
     await settle()
@@ -4887,9 +5040,35 @@ async function exerciseComparisonClient({ mergeOnly = false, orderOnly = false, 
     const openFreshMerge = byName('合入提交到目标分支')
     assert.ok(openFreshMerge, 'a cached all-merged state must still allow a fresh check')
     worktreeGitStatus[routeA.sessionId] = { ...worktreeGitStatus[routeA.sessionId], commit: 'next-commit-a', includedInTarget: false }
-    const beforeFreshMerge = requests.length
+    let finishCancelledRead
+    const cancelledRead = { pending: new Promise(resolve => { finishCancelledRead = resolve }) }
+    nextMergeGitRead = cancelledRead
     openFreshMerge.props.onClick()
     await settle()
+    assert.equal(byText('取消').props.disabled, false, 'a pending preview allows cancellation')
+    byText('取消').props.onClick()
+    await settle()
+    assert.equal(cancelledRead.signal.aborted, true)
+    assert.equal(byText('取消'), undefined)
+
+    let finishFailedRead
+    nextMergeGitRead = { pending: new Promise(resolve => { finishFailedRead = resolve }), fail: true }
+    byName('合入提交到目标分支').props.onClick()
+    await settle()
+    const beforeLateResponse = integrationCalls('preview').length
+    finishCancelledRead()
+    await settle()
+    assert.equal(integrationCalls('preview').length, beforeLateResponse, 'a cancelled response cannot advance to preview')
+    assert.equal(byName('合入提交到目标分支').props.disabled, true, 'a late read cannot release the newer preview')
+    finishFailedRead()
+    await settle()
+    assert.equal(byText('重新预检').props.disabled, false, 'failed first Git read can be retried without closing the dialog')
+
+    const beforeFreshMerge = requests.length
+    byText('重新预检').props.onClick()
+    await settle()
+    assert.deepEqual(requests.slice(beforeFreshMerge, beforeFreshMerge + 3).map(({ method }) => method),
+      ['comparison.get', 'comparison.git.status', 'comparison.git.integration.preview'])
     const freshReads = requests.slice(beforeFreshMerge)
       .filter(({ method }) => method === 'comparison.git.status' || method === 'comparison.git.integration.preview')
     assert.deepEqual(freshReads.slice(0, 2).map(({ method }) => method), ['comparison.git.status', 'comparison.git.integration.preview'])
@@ -4902,7 +5081,11 @@ async function exerciseComparisonClient({ mergeOnly = false, orderOnly = false, 
     await settle()
     assert.ok(byName('合入 窗口 2').props.checked)
     assert.equal(byName('合入 窗口 3').props.checked, false, 'refreshed candidates do not change the open selection')
+    failNextMergePreview = true
     byName('合入 窗口 3').props.onChange()
+    await settle()
+    assert.equal(byName('合入 窗口 3').props.checked, true, 'a preview failure preserves the chosen windows')
+    byText('重新预检').props.onClick()
     await settle()
     assert.deepEqual(integrationCalls('preview').at(-1).payload.routeIds, ['a', 'b'])
     byText('取消').props.onClick()
@@ -5599,9 +5782,15 @@ async function exerciseComparisonClient({ mergeOnly = false, orderOnly = false, 
     assert.equal(projectRuns.get(detachable.id).routes[1].releasedWorktree, undefined)
     assert.equal(projectRuns.get(detachable.id).routes[1].sessionId, detachedTree.sessionId)
     const totalOpens = requests.filter(({method}) => method === 'comparison.standalone.open').length
+    failProjectCleanupPreview = true
     projectMenu.resolve({path: detachable.sourceCwd}).find(action => action.id === 'cleanup').run()
     await settle()
     assert.ok(byName('清理工作树'))
+    const retryProjectPreview = buttonIn(byName('清理预览'), '重新核对')
+    assert.equal(retryProjectPreview.props.disabled, false)
+    retryProjectPreview.props.onClick()
+    await settle()
+    assert.equal(buttonIn(byName('清理预览'), '重新核对'), undefined)
     assert.equal(requests.filter(({method}) => method === 'comparison.standalone.open').length, totalOpens,
       'opening a project cleanup preview never creates a workbench')
     byText('关闭清理预览').props.onClick()

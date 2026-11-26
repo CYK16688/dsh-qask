@@ -7,7 +7,8 @@ import { WORKBENCHES_CHANGED_EVENT } from '../../workbench-ui/src/workbench-grou
 import type { ComparisonProject, WorkbenchGroup } from '../../workbench-core/src/comparison-types.js'
 import { setPlatformName } from '../../workbench-core/src/platform.js'
 import { createWebChatWorkbench } from '../../workbench-ui/src/web-chat.js'
-import { core, fileUpload, request, value } from './api.js'
+import { subscribeToForeground } from '../../workbench-ui/src/foreground.js'
+import { core, fileUpload, request, value, READ_TIMEOUT_MS } from './api.js'
 import { NativeConversation } from './conversation.js'
 import { appendNativeDraft, discardNativeDraft, preserveNativeDraft, readNativeDraft } from './conversation-drafts.js'
 import { Approvals } from './approvals.js'
@@ -133,7 +134,7 @@ function App() {
     }
     const dialog = createSessionDeleteDialog(document, {
       session: {
-        preview: sessionId => workbenchCall('native.session.delete.preview', { sessionId }),
+        preview: sessionId => workbenchCall('native.session.delete.preview', { sessionId }, AbortSignal.timeout(READ_TIMEOUT_MS)),
         async remove(sessionId, token) {
           const result = await workbenchCall<{ status: 'pending' | 'removed' }>('native.session.delete', { sessionId, token })
           if (result.status === 'removed') {
@@ -152,7 +153,7 @@ function App() {
         },
       },
       group: {
-        preview: runId => workbenchCall('comparison.workbench.delete.preview', { runId }),
+        preview: runId => workbenchCall('comparison.workbench.delete.preview', { runId }, AbortSignal.timeout(READ_TIMEOUT_MS)),
         async remove(runId, token) {
           const result = await workbenchCall<{ status: 'pending' | 'removed' }>('comparison.workbench.delete', { runId, token })
           if (result.status === 'removed') afterGroupRemoval(runId, true)
@@ -171,31 +172,38 @@ function App() {
   }, [])
   useEffect(() => {
     let pending: AbortController | undefined
-    let timer: ReturnType<typeof setTimeout>
-    async function refresh() {
+    let timer: ReturnType<typeof setTimeout> | undefined
+    function stopRefresh() {
       clearTimeout(timer)
       pending?.abort()
+    }
+    async function refresh() {
+      if (!foreground.isActive()) return
+      stopRefresh()
       const controller = pending = new AbortController()
-      const { signal } = controller
-      const [history, rows, projectRows] = await Promise.allSettled([
-        workbenchCall<WorkbenchGroup[]>('comparison.workbenches', { archiveFilter: 'all' }, signal),
-        value<PiSessionRow[]>('api/sessions', {}, signal),
-        workbenchCall<ComparisonProject[]>('comparison.projects', {}, signal),
+      const deadline = AbortSignal.timeout(READ_TIMEOUT_MS)
+      const signal = AbortSignal.any([controller.signal, deadline])
+      function publish<T>(update: (items: T) => void) {
+        return (items: T) => { if (!signal.aborted) update(items) }
+      }
+      const reads = await Promise.allSettled([
+        workbenchCall<WorkbenchGroup[]>('comparison.workbenches', { archiveFilter: 'all' }, signal).then(publish(setGroups)),
+        value<PiSessionRow[]>('api/sessions', {}, signal).then(publish(setSessions)),
+        workbenchCall<ComparisonProject[]>('comparison.projects', {}, signal).then(publish(setProjects)),
       ])
-      if (signal.aborted) return
-      if (history.status === 'fulfilled') setGroups(history.value)
-      if (rows.status === 'fulfilled') setSessions(rows.value)
-      if (projectRows.status === 'fulfilled') setProjects(projectRows.value)
-      const failure = [history, rows, projectRows].find(result => result.status === 'rejected')
-      setLoadError(failure ? failure.reason.message : '')
+      if (controller.signal.aborted) return
+      pending = undefined
+      const failure = reads.find(result => result.status === 'rejected')
+      setLoadError(failure ? deadline.aborted ? '读取工作台和会话超时。' : failure.reason?.message || '无法读取工作台和会话。' : '')
       timer = setTimeout(refresh, 3500)
     }
+    const foreground = subscribeToForeground(refresh, stopRefresh)
     window.addEventListener(WORKBENCHES_CHANGED_EVENT, refresh)
     void refresh()
     return () => {
       window.removeEventListener(WORKBENCHES_CHANGED_EVENT, refresh)
-      pending?.abort()
-      clearTimeout(timer)
+      foreground.dispose()
+      stopRefresh()
     }
   }, [])
   function openGroup(group: WorkbenchGroup) {
@@ -253,6 +261,7 @@ function App() {
         currentGroup={view === 'workbench' ? runId : undefined}
         currentSession={view === 'session' ? sessionId : undefined}
         error={actionError || loadError} status={archiveStatus} archiving={archiving}
+        onRetry={loadError && !actionError ? refreshWorkbenchLists : undefined}
         onNew={cwd => go(standalone(cwd, undefined, true, true))}
         onOpenGroup={openGroup} onOpenSession={openSession} onToggleArchive={group => void toggleGroupArchived(group)}
         onDissolve={group => deleteDialog.current?.open(group.id, 'dissolve', group.title)}

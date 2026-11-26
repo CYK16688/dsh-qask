@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react'
-import { value } from './api.js'
+import { pollWhileVisible, value } from './api.js'
 
 interface Approval {
   id: string
@@ -14,21 +14,7 @@ export function Approvals() {
   const [requests, setRequests] = useState<Approval[]>([])
   const [pending, setPending] = useState('')
   const [error, setError] = useState('')
-  useEffect(() => {
-    const controller = new AbortController()
-    let timer: ReturnType<typeof setTimeout>
-    async function poll() {
-      try {
-        const rows = await value<Approval[]>('api/approval/list', {}, controller.signal)
-        if (!controller.signal.aborted) setRequests(rows)
-      } catch { /* A disconnected workbench cannot approve requests. */ }
-      finally {
-        if (!controller.signal.aborted) timer = setTimeout(poll, 800)
-      }
-    }
-    void poll()
-    return () => { controller.abort(); clearTimeout(timer) }
-  }, [])
+  useEffect(() => pollWhileVisible(800, signal => value<Approval[]>('api/approval/list', {}, signal), setRequests), [])
   async function decide(id: string, approved: boolean) {
     setPending(id)
     setError('')

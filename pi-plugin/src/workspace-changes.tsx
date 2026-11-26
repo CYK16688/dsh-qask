@@ -1,5 +1,5 @@
 import React, { useEffect, useId, useRef, useState } from 'react'
-import { value } from './api.js'
+import { READ_TIMEOUT_MS, value } from './api.js'
 import type { PiSessionChanges } from './session-changes.js'
 
 const patchTitles = { staged: '已暂存', unstaged: '未暂存', untracked: '未跟踪' }
@@ -24,9 +24,14 @@ export function PiWorkspaceChanges({ sessionId, onClose }: { sessionId: string; 
   }, [])
   useEffect(() => {
     const controller = new AbortController()
-    void value<PiSessionChanges>('api/session/changes', { sessionId }, controller.signal).then(
-      changes => { if (!controller.signal.aborted) setResult({ sessionId, revision, changes }) },
-      error => { if (!controller.signal.aborted) setResult({ sessionId, revision, error: error.message || '无法读取工作树改动。' }) },
+    const deadline = AbortSignal.timeout(READ_TIMEOUT_MS)
+    const signal = AbortSignal.any([controller.signal, deadline])
+    void value<PiSessionChanges>('api/session/changes', { sessionId }, signal).then(
+      changes => { if (!signal.aborted) setResult({ sessionId, revision, changes }) },
+      error => {
+        if (!controller.signal.aborted) setResult({ sessionId, revision,
+          error: deadline.aborted ? '读取工作树改动超时。' : error?.message || '无法读取工作树改动。' })
+      },
     )
     return () => controller.abort()
   }, [sessionId, revision])

@@ -44,10 +44,14 @@ const GIT_REFRESH_MS = 12_000
 const REFRESH_TIMEOUT_MS = 12_000
 const UNCERTAIN_FAST_REFRESH_MS = 90_000
 
-function createVisibleRefresh(read: (signal: AbortSignal) => Promise<void>, blocked: () => boolean) {
+function createVisibleRefresh(read: (signal: AbortSignal) => Promise<void>, blocked: () => boolean,
+  intervalMs: number, fastIntervalMs = intervalMs) {
   const controller = new AbortController()
   let reading = false
   let requested = false
+  let fastUntil = 0
+  let timer: ReturnType<typeof setInterval> | undefined
+  let downgrade: ReturnType<typeof setTimeout> | undefined
 
   async function poll(): Promise<void> {
     if (controller.signal.aborted || reading || blocked() || !foreground.isActive()) return
@@ -69,11 +73,41 @@ function createVisibleRefresh(read: (signal: AbortSignal) => Promise<void>, bloc
     resume()
   }
 
-  const foreground = subscribeToForeground(request)
-  return { poll, request, resume, signal: controller.signal, dispose() {
-    controller.abort()
-    foreground.dispose()
-  } }
+  function stopTimers(): void {
+    if (timer !== undefined) G.clearInterval(timer)
+    if (downgrade !== undefined) G.clearTimeout(downgrade)
+    timer = undefined
+    downgrade = undefined
+  }
+
+  function schedule(): void {
+    stopTimers()
+    if (controller.signal.aborted || !foreground.isActive()) return
+    const remaining = fastUntil - Date.now()
+    timer = G.setInterval(poll, remaining > 0 ? fastIntervalMs : intervalMs)
+    if (remaining > 0 && Number.isFinite(remaining)) {
+      downgrade = G.setTimeout(schedule, Math.min(remaining, UNCERTAIN_FAST_REFRESH_MS))
+    }
+  }
+
+  const foreground = subscribeToForeground(() => {
+    schedule()
+    request()
+  }, stopTimers)
+  schedule()
+  return {
+    request, resume, signal: controller.signal,
+    setFastUntil(deadline: number) {
+      if (deadline === fastUntil) return
+      fastUntil = deadline
+      schedule()
+    },
+    dispose() {
+      controller.abort()
+      foreground.dispose()
+      stopTimers()
+    },
+  }
 }
 
 function workbenchFastRefreshUntil(run: ComparisonRun, unconfirmedRoutes: Map<string, number>): number {
@@ -99,6 +133,14 @@ function workbenchFastRefreshUntil(run: ComparisonRun, unconfirmedRoutes: Map<st
         if (Number.isFinite(since)) deadline = Math.max(deadline, since + UNCERTAIN_FAST_REFRESH_MS)
       } else active = true
     }
+    // A previous attempt can still be the only owner of an unconfirmed delivery.
+    for (const attempt of route.priorAttempts ?? []) {
+      for (const dispatch of attempt.dispatches ?? []) {
+        if (dispatch.result || dispatch.phase !== 'uncertain') continue
+        const since = Date.parse(dispatch.uncertainSince ?? dispatch.createdAt)
+        if (Number.isFinite(since)) deadline = Math.max(deadline, since + UNCERTAIN_FAST_REFRESH_MS)
+      }
+    }
     if (!route.detachedAt && route.phase === 'uncertain' && !hasUnconfirmedDispatch) {
       // An incomplete record gets one bounded window to recover its dispatch.
       const key = JSON.stringify([run.id, route.id, route.sessionId, route.attempt])
@@ -116,16 +158,24 @@ function workbenchFastRefreshUntil(run: ComparisonRun, unconfirmedRoutes: Map<st
 
 type IntegrationRequest = { ids: string[]; only?: string; merge?: ComparisonMergeIntegration;
   continuationResultId?: string; continueInTarget?: true; adoptionDecisionId?: string }
+type IntegrationOpening = { route?: ComparisonRoute; mainlineOnly: boolean }
 type MergedWorktreeCleanup = { removed: string[]; kept: { routeId: string; reason: string }[] }
 type IntegrationReview = IntegrationRequest & { resolver?: string; requestId?: string; preview?: IntegrationPreview;
   result?: IntegrationApplyResult; legacyReceipt?: ComparisonMergeRecord; error?: string; continuationError?: string; continuationHead?: string;
   continuationCompleted?: boolean; deleteMergedWorktrees?: boolean; cleanup?: MergedWorktreeCleanup;
   pushCopyStatus?: 'copying' | 'copied' | 'failed';
-  alternatives?: WindowCleanupReview }
+  alternatives?: WindowCleanupReview; opening?: IntegrationOpening }
 type ConflictHandoff = IntegrationRequest & { runId: string; sessionId: string; prompt?: string }
 type PaneOrderTarget = { id: string; after: boolean; inline: boolean }
 type PaneOrderGesture = { runId: string; id: string; pointerId: number; x: number; y: number; moving: boolean; windowIds: string[] }
 type PanePointerEvent = PointerEvent & { currentTarget: HTMLElement }
+
+const PREVIEW_REQUEST_TIMEOUT_MS = 35_000
+
+function withRequestDeadline(signal: AbortSignal, timeout: number): AbortSignal {
+  return typeof AbortSignal.any === 'function' && typeof AbortSignal.timeout === 'function'
+    ? AbortSignal.any([signal, AbortSignal.timeout(timeout)]) : signal
+}
 
 function paneOrderAfterDrop(windowIds: string[], source: string, target: string, after: boolean): string[] {
   const next = windowIds.filter(id => id !== source)
@@ -138,6 +188,7 @@ type CleanupReviewState = ComparisonCleanupPreview & {
   projectTarget?: WorktreeDeleteRequest
   deleteLocalBranch?: boolean
   selectedIds: string[]
+  loading?: boolean
   error?: string
 }
 type WindowCleanupReview = {
@@ -511,6 +562,8 @@ export function createComparisonWorkbench(React: ReactHost, {
     const [endReview, setEndReview] = React.useState<EndComparisonReview | null>(null)
     const [paneAdoption, setPaneAdoption] = React.useState<PaneAdoptionReview | null>(null)
     const paneAdoptionKey = React.useRef(0)
+    const adoptionAlternativesRead = React.useRef<AbortController | null>(null)
+    React.useEffect(() => () => { adoptionAlternativesRead.current?.abort() }, [runId])
     const adoptionCleanupByRun = React.useRef(new Map<string, AdoptionCleanupPlan | null>())
     const [, refreshAdoptionCleanup] = React.useState(0)
     const [closeDraftReview, setCloseDraftReview] = React.useState(false)
@@ -518,6 +571,8 @@ export function createComparisonWorkbench(React: ReactHost, {
 
     const [layoutChoiceOverride, setLayoutChoiceOverride] = React.useState<{ runId: string; layout: TaskLayoutChoice } | null>(null)
     const [integration, setIntegration] = React.useState<IntegrationReview | null>(null)
+    const [integrationReading, setIntegrationReading] = React.useState(false)
+    const integrationRead = React.useRef<AbortController | null>(null)
     const continuationCleanup = React.useRef(new Set<string>())
     const integrationHeading = React.useRef<any>(null)
     const integrationTrigger = React.useRef<any>(null)
@@ -538,7 +593,12 @@ export function createComparisonWorkbench(React: ReactHost, {
     const projectMounted = React.useRef(true)
     React.useEffect(() => {
       projectMounted.current = true
-      return () => { projectMounted.current = false }
+      return () => {
+        projectMounted.current = false
+        const previous = integrationRead.current
+        integrationRead.current = null
+        previous?.abort()
+      }
     }, [])
     const [checkingWorkspace, setCheckingWorkspace] = React.useState(false)
     const autoOpen = React.useRef(standalone && !intent.runId && !intent.cleanupOnly)
@@ -592,13 +652,22 @@ export function createComparisonWorkbench(React: ReactHost, {
     const [broadcastId, setBroadcastId] = React.useState<string | null>(intent.webReturnView?.broadcastId ?? null)
     const [broadcastHistoryOpen, setBroadcastHistoryOpen] = React.useState(false)
     const [application, setApplication] = React.useState<ApplicationReview | null>(null)
+    const applicationPreviewRead = React.useRef<AbortController | null>(null)
+    React.useEffect(() => {
+      cancelApplicationPreviewRead()
+      setApplication(null)
+    }, [runId, tab])
     const applicationDraft = React.useRef<{ runId: string; sessionId: string; text: string; verification?: boolean; conflict?: boolean; destination?: string } | null>(null)
     const [cleanup, setCleanup] = React.useState<CleanupReviewState | null>(null)
+    const cleanupPreviewRead = React.useRef<AbortController | null>(null)
+    React.useEffect(() => () => { cleanupPreviewRead.current?.abort() }, [runId])
     const [purging, setPurging] = React.useState<{ item: ComparisonCleanupItem; deleteBranch: boolean } | null>(null)
     const [resultNotice, setResultNotice] = React.useState<{ text: string; temporary?: boolean } | null>(null)
     const resultStatus = resultNotice?.text ?? ''
     const setResultStatus = (text: string) => setResultNotice(text ? { text } : null)
     const [taskAdoption, setTaskAdoption] = React.useState<TaskAdoptionReview | null>(null)
+    const taskAdoptionRead = React.useRef<AbortController | null>(null)
+    React.useEffect(() => () => { taskAdoptionRead.current?.abort() }, [runId])
     const [adopting, setAdopting] = React.useState<{ routeId: string; resultId?: string } | null>(null)
     const [gitSetup, setGitSetup] = React.useState<GitSetupReview | null>(null)
     const gitSetupVersion = React.useRef(0)
@@ -686,11 +755,7 @@ export function createComparisonWorkbench(React: ReactHost, {
     const nativeWorkbench = true
     const mainline = currentRun?.mainline
     const unconfirmedRoutes = React.useRef(new Map<string, number>())
-    const routeRefreshDeadline = currentRun ? workbenchFastRefreshUntil(currentRun, unconfirmedRoutes.current) : 0
-    const registrationDeadline = unconfirmedBroadcast?.uncertainSince === undefined ? 0
-      : unconfirmedBroadcast.uncertainSince + UNCERTAIN_FAST_REFRESH_MS
-    const fastRefreshUntil = !currentRun || broadcasting ? Infinity
-      : Math.max(registrationDeadline, routeRefreshDeadline)
+    const unconfirmedBroadcastSince = unconfirmedBroadcast?.uncertainSince
     const gitScope = currentRun && (tab === 'conversation' || currentRun.mergeTarget) ? JSON.stringify([
       currentRun.mergeTarget?.cwd, currentRun.mergeTarget?.branch, currentRun.integrations?.length,
       mainline?.sessionId, mainline?.cwd, mainline?.phase === 'unavailable', mainline?.result?.id,
@@ -828,14 +893,12 @@ export function createComparisonWorkbench(React: ReactHost, {
         } catch {
           if (!refresh.signal.aborted && version === requestVersion.current) setGitStatus(null)
         }
-      }, () => busy.current)
+      }, () => busy.current, GIT_REFRESH_MS)
       gitRefresh.current = refresh
       refresh.request()
-      const timer = G.setInterval(refresh.poll, GIT_REFRESH_MS)
       return () => {
         gitRefresh.current = null
         refresh.dispose()
-        G.clearInterval(timer)
       }
     }, [runId, gitScope, gitStatusRevision])
 
@@ -895,20 +958,28 @@ export function createComparisonWorkbench(React: ReactHost, {
       }
     }
 
-    async function mutate(operation: () => Promise<void>, onError = (failure: unknown) => setError(errorText(failure))): Promise<void> {
-      if (busy.current) return
+    async function mutate(operation: () => Promise<void>, onError = (failure: unknown) => setError(errorText(failure)),
+      signal?: AbortSignal): Promise<void> {
+      if (busy.current || signal?.aborted) return
       busy.current = true
       requestVersion.current++
       setWorking(true)
       setError('')
-      try { await operation() }
-      catch (failure) { onError(failure) }
-      finally {
+      let finished = false
+      const finish = () => {
+        if (finished) return
+        finished = true
+        signal?.removeEventListener('abort', finish)
         busy.current = false
+        if (!projectMounted.current) return
         setWorking(false)
         snapshotRefresh.current?.resume()
         gitRefresh.current?.resume()
       }
+      signal?.addEventListener('abort', finish, { once: true })
+      try { await operation() }
+      catch (failure) { if (!signal?.aborted) onError(failure) }
+      finally { finish() }
     }
 
     function invalidateGitStatus(): void {
@@ -1197,7 +1268,7 @@ export function createComparisonWorkbench(React: ReactHost, {
         } catch (failure) {
           if (!refresh.signal.aborted && version === requestVersion.current) setPollError(errorText(failure))
         }
-      }, () => busy.current)
+      }, () => busy.current, IDLE_REFRESH_MS, ACTIVE_REFRESH_MS)
       snapshotRefresh.current = refresh
       refresh.request()
       return () => {
@@ -1207,19 +1278,16 @@ export function createComparisonWorkbench(React: ReactHost, {
     }, [runId, sourceSessionId, standalone, reload])
 
     React.useEffect(() => {
-      if (!runId) return
-      const poll = () => snapshotRefresh.current?.poll()
-      const remaining = fastRefreshUntil - Date.now()
-      let timer = G.setInterval(poll, remaining > 0 ? ACTIVE_REFRESH_MS : IDLE_REFRESH_MS)
-      const downgrade = remaining > 0 && Number.isFinite(remaining) ? G.setTimeout(() => {
-        G.clearInterval(timer)
-        timer = G.setInterval(poll, IDLE_REFRESH_MS)
-      }, Math.min(remaining, UNCERTAIN_FAST_REFRESH_MS)) : undefined
-      return () => {
-        if (downgrade !== undefined) G.clearTimeout(downgrade)
-        G.clearInterval(timer)
+      if (!run || run.id !== runId) {
+        unconfirmedRoutes.current.clear()
+        snapshotRefresh.current?.setFastUntil(Infinity)
+        return
       }
-    }, [runId, fastRefreshUntil])
+      const routeDeadline = workbenchFastRefreshUntil(run, unconfirmedRoutes.current)
+      const registrationDeadline = unconfirmedBroadcastSince === undefined ? 0
+        : unconfirmedBroadcastSince + UNCERTAIN_FAST_REFRESH_MS
+      snapshotRefresh.current?.setFastUntil(broadcasting ? Infinity : Math.max(routeDeadline, registrationDeadline))
+    }, [run, runId, sourceSessionId, standalone, reload, broadcasting, unconfirmedBroadcastSince])
 
     React.useEffect(() => {
       if (tab === 'results' && lastTab.current !== 'results') {
@@ -1362,6 +1430,10 @@ export function createComparisonWorkbench(React: ReactHost, {
     }
 
     function switchRun(id: string, continueRoute = false, restorePresentation = false): void {
+      cancelIntegrationRead()
+      cancelTaskAdoptionRead()
+      adoptionAlternativesRead.current?.abort()
+      cancelCleanupPreviewRead()
       requestVersion.current++
       continueOnOpen.current = continueRoute
       launchingRunId.current = undefined
@@ -1523,15 +1595,16 @@ export function createComparisonWorkbench(React: ReactHost, {
       void (async () => {
         apply({ ...review, loading: true, error: undefined })
         try {
-          const git = await call<WorkbenchGitState>('git.inspect', { cwd: review.cwd })
+          const git = await call<WorkbenchGitState>('git.inspect', { cwd: review.cwd }, AbortSignal.timeout?.(REFRESH_TIMEOUT_MS))
+          if (gitSetupVersion.current !== version) return
           if (git.status === 'ready') {
-            if (gitSetupVersion.current !== version) return
             const ready = { ...review, git, preview: undefined, paths: undefined, loading: false, error: undefined }
             setGitSetup(ready)
             if (requireWorkbenchWorktrees && review.launch.entry !== 'prepare') resolveGitSetup(ready)
             return
           }
-          const preview = await call<InitialGitPreview>('git.initial.preview', { cwd: review.cwd })
+          const preview = await call<InitialGitPreview>('git.initial.preview', { cwd: review.cwd },
+            AbortSignal.timeout?.(PREVIEW_REQUEST_TIMEOUT_MS))
           const paths = preview.files.filter(file => review.paths ? review.paths.includes(file.path) : file.selected).map(file => file.path)
           apply({ ...review, git, preview, paths, loading: false, error: undefined })
         } catch (failure) {
@@ -2127,23 +2200,55 @@ export function createComparisonWorkbench(React: ReactHost, {
       })
     }
 
-    async function readTaskAdoptionRecovery(target: ResultTarget, error?: string): Promise<void> {
-      setTaskAdoption({ target, recovery: {} })
+    async function readTaskAdoptionRecovery(target: ResultTarget, error?: string, signal?: AbortSignal): Promise<void> {
+      setTaskAdoption({ target, recovery: {}, loading: Boolean(signal) })
       try {
-        const preview = await call<TaskAdoptionRecovery>('task.adoption.recovery.preview', { runId: target.runId })
-        setTaskAdoption({ target, recovery: { preview }, error })
-      } catch (failure) { setTaskAdoption({ target, recovery: {}, error: errorText(failure) }) }
+        const preview = await call<TaskAdoptionRecovery>('task.adoption.recovery.preview', { runId: target.runId },
+          signal && withRequestDeadline(signal, PREVIEW_REQUEST_TIMEOUT_MS))
+        if (!signal?.aborted) setTaskAdoption({ target, recovery: { preview }, error })
+      } catch (failure) {
+        if (!signal?.aborted) setTaskAdoption({ target, recovery: {}, error: errorText(failure) })
+      }
     }
 
-    async function readTaskAdoption(target: ResultTarget): Promise<void> {
+    async function readTaskAdoption(target: ResultTarget, signal: AbortSignal): Promise<void> {
       const pending = currentRun?.taskAdoption
-      if (pending && !pending.confirmedAt) return readTaskAdoptionRecovery({ runId: target.runId, routeId: pending.routeId, resultId: pending.resultId })
-      setTaskAdoption({ target })
+      if (pending && !pending.confirmedAt) {
+        return readTaskAdoptionRecovery({ runId: target.runId, routeId: pending.routeId, resultId: pending.resultId }, undefined, signal)
+      }
+      setTaskAdoption({ target, loading: true })
       try {
-        const preview = await call<TaskAdoptionPreview>('task.adoption.preview', { ...target, includeCleanup: false })
+        const preview = await call<TaskAdoptionPreview>('task.adoption.preview', { ...target, includeCleanup: false },
+          withRequestDeadline(signal, PREVIEW_REQUEST_TIMEOUT_MS))
+        if (signal.aborted) return
         if (preview.targetSessionId !== sourceSessionId) throw new Error('目标会话与原主线不一致，请重新打开工作台。')
         setTaskAdoption({ target, preview })
-      } catch (failure) { setTaskAdoption({ target, error: errorText(failure) }) }
+      } catch (failure) {
+        if (!signal.aborted) setTaskAdoption({ target, error: errorText(failure) })
+      }
+    }
+
+    function requestTaskAdoptionPreview(target: ResultTarget, recovery = false): void {
+      if (busy.current || target.runId !== runId) return
+      const controller = new AbortController()
+      taskAdoptionRead.current = controller
+      const signal = controller.signal
+      const read = () => recovery ? readTaskAdoptionRecovery(target, undefined, signal) : readTaskAdoption(target, signal)
+      void mutate(read, undefined, signal).finally(() => {
+        if (taskAdoptionRead.current === controller) taskAdoptionRead.current = null
+      })
+    }
+
+    function cancelTaskAdoptionRead(): void {
+      const pending = taskAdoptionRead.current
+      taskAdoptionRead.current = null
+      pending?.abort()
+    }
+
+    function closeTaskAdoption(): void {
+      if (busy.current && !taskAdoptionRead.current) return
+      cancelTaskAdoptionRead()
+      setTaskAdoption(null)
     }
 
     function confirmTaskAdoption(review: TaskAdoptionReview, retryCleanup = false): void {
@@ -2210,7 +2315,7 @@ export function createComparisonWorkbench(React: ReactHost, {
 
     function taskHandoffDialog(review: TaskAdoptionReview): any {
       const preview = review.recovery?.preview
-      const close = () => { if (!busy.current) setTaskAdoption(null) }
+      const close = closeTaskAdoption
       const fileState = { none: '仅交接回复', applied: '已写入主线', 'not-applied': '尚未写入', unknown: '待核对' }
       const contextState = { saved: '已保存', missing: '尚未确认保存', unknown: '待核对' }
       return h(SelectionDialog, { title: '核对交接', onClose: close }, h('div', { className: cls('dialog-frame') },
@@ -2226,9 +2331,9 @@ export function createComparisonWorkbench(React: ReactHost, {
           review.error && h('p', { role: 'alert' }, review.error),
           working && h('p', { role: 'status' }, '正在核对主线…')),
         h('footer', { className: cls('dialog-footer') },
-          h('div', { className: cls('dialog-secondary') }, dialogButton('关闭', close, working),
+          h('div', { className: cls('dialog-secondary') }, dialogButton('关闭', close, working && !review.loading),
             (!preview || !preview.canContinue || !preview.canEnd) && dialogButton('重新核对', () => {
-              void mutate(() => readTaskAdoptionRecovery(review.target))
+              requestTaskAdoptionPreview(review.target, true)
             }, working)),
           dialogButton('结束交接', () => resolveTaskHandoff(review, 'end'), working || !preview?.canEnd),
           dialogButton('继续交接', () => resolveTaskHandoff(review, 'continue'), working || !preview?.canContinue, true))))
@@ -2240,7 +2345,7 @@ export function createComparisonWorkbench(React: ReactHost, {
       if (review.recovery) return taskHandoffDialog(review)
       const preview = review.preview
       const code = preview?.kind === 'code'
-      const close = () => { if (!busy.current) setTaskAdoption(null) }
+      const close = closeTaskAdoption
       return h(SelectionDialog, { title: bringBackLabel, onClose: close, wide: code }, h('div', { className: cls('dialog-frame') },
         h('header', { className: cls('dialog-header') }, h('h2', null, bringBackLabel)),
         h('div', { className: cls('dialog-body') },
@@ -2258,8 +2363,8 @@ export function createComparisonWorkbench(React: ReactHost, {
           review.error && h('p', { role: 'alert' }, review.error),
           working && h('p', { role: 'status', className: cls('muted') }, '正在核对主线…')),
         h('footer', { className: cls('dialog-footer') },
-          h('div', { className: cls('dialog-secondary') }, dialogButton('取消', close, working),
-            (review.error || (preview && !preview.canApply)) && dialogButton('重新检查', () => { void mutate(() => readTaskAdoption(review.target)) }, working)),
+          h('div', { className: cls('dialog-secondary') }, dialogButton('取消', close, working && !review.loading),
+            (review.error || (preview && !preview.canApply)) && dialogButton('重新检查', () => requestTaskAdoptionPreview(review.target), working)),
           dialogButton('确认带回', () => confirmTaskAdoption(review), working || !preview?.canApply || !preview.fingerprint, true))))
     }
 
@@ -2268,7 +2373,7 @@ export function createComparisonWorkbench(React: ReactHost, {
       if (nativeWorkbench && currentRun.entry === 'task' && route.id !== mainlineId) {
         const result = resultId ?? route.result?.id ?? route.restoredResult?.id
         // Task adoption already returns to the mainline; merging is a standalone concern.
-        if (result) void mutate(() => readTaskAdoption({ runId, routeId: route.id, resultId: result }))
+        if (result) requestTaskAdoptionPreview({ runId, routeId: route.id, resultId: result })
         return
       }
       void mutate(async () => { await choose(route, resultId, continueCurrent) })
@@ -2290,6 +2395,7 @@ export function createComparisonWorkbench(React: ReactHost, {
 
     function openPaneAdoption(route: ComparisonRoute, resultId?: string): void {
       if (!currentRun) return
+      adoptionAlternativesRead.current?.abort()
       const review: PaneAdoptionReview = { key: ++paneAdoptionKey.current, runId, routeId: route.id, sessionId: route.sessionId,
         resultId, expectedDecisionId: implementationDecisionId ?? null, merge: false,
         alternatives: { selections: new Set(), branchSelections: new Set() } }
@@ -2311,11 +2417,18 @@ export function createComparisonWorkbench(React: ReactHost, {
     }
 
     function readAdoptionAlternatives(review: PaneAdoptionReview, previousPlan?: AdoptionCleanupPlan): void {
+      adoptionAlternativesRead.current?.abort()
+      const controller = new AbortController()
+      adoptionAlternativesRead.current = controller
+      setPaneAdoption(current => current?.key === review.key
+        ? { ...current, alternatives: { ...current.alternatives, error: undefined } } : current)
       const recovery = review.recovery
       const routeIds = recovery?.operations.map(item => item.routeId)
       const payload = { runId, routeId: review.routeId, ...(recovery && { decisionId: recovery.decisionId, routeIds,
         ...(recovery.integrationId && { integrationId: recovery.integrationId }) }) }
-      void call<{ items: ComparisonDismissCleanupItem[] }>('adoption.cleanup.preview', payload).then(({ items }) => {
+      void call<{ items: ComparisonDismissCleanupItem[] }>('adoption.cleanup.preview', payload,
+        withRequestDeadline(controller.signal, PREVIEW_REQUEST_TIMEOUT_MS)).then(({ items }) => {
+        if (controller.signal.aborted) return
         if (!Array.isArray(items) || items.some(item => item.routeId === review.routeId || (routeIds && !routeIds.includes(item.routeId))) ||
             (routeIds && routeIds.some(id => !items.some(item => item.routeId === id)))) {
           throw new Error('无法核对其他窗口的清理范围。')
@@ -2338,11 +2451,16 @@ export function createComparisonWorkbench(React: ReactHost, {
           reviewedOperations.some(operation => operation.routeId === item.routeId)).map(endCleanupItemKey))
         setPaneAdoption(current => current?.key === review.key ? { ...current, recovery: remaining,
           alternatives: { ...current.alternatives, items: visibleItems, ...(selections && { selections }) } } : current)
-      }).catch(failure => setPaneAdoption(current => current?.key === review.key
-        ? { ...current, alternatives: { ...current.alternatives, error: errorText(failure) } } : current))
+      }).catch(failure => {
+        if (!controller.signal.aborted) setPaneAdoption(current => current?.key === review.key
+          ? { ...current, alternatives: { ...current.alternatives, error: errorText(failure) } } : current)
+      }).finally(() => {
+        if (adoptionAlternativesRead.current === controller) adoptionAlternativesRead.current = null
+      })
     }
 
     function openAdoptionCleanupRecovery(route: ComparisonRoute, plan: AdoptionCleanupPlan): void {
+      adoptionAlternativesRead.current?.abort()
       const receipt = plan.afterMerge && currentRun?.integrations?.find(item =>
         item.id === plan.integrationId || item.fingerprint === plan.mergeFingerprint)
       if (receipt && receipt.continueInTarget && !receipt.continuation?.completedAt && canRecoverMergeContinuation(receipt)) {
@@ -2401,6 +2519,7 @@ export function createComparisonWorkbench(React: ReactHost, {
         setPaneAdoption({ ...review, error: '结果或采纳状态已变化，请关闭弹窗后核对最新回复。' })
         return
       }
+      adoptionAlternativesRead.current?.abort()
       let decisionId = review.decisionId
       let adoptedRun = currentRun ?? undefined
       void mutate(async () => {
@@ -2480,7 +2599,11 @@ export function createComparisonWorkbench(React: ReactHost, {
       const mergeAllowed = Boolean(target?.branch && !currentRun?.chatOnly && !route.releasedWorktree && route.id !== mainlineId &&
         (route.repoRoot ?? route.cwd) !== target.cwd)
       const mergeLabel = target?.branch ? `合入 ${target.branch}` : '合入主线'
-      const close = () => { if (!busy.current) setPaneAdoption(null) }
+      const close = () => {
+        if (busy.current) return
+        adoptionAlternativesRead.current?.abort()
+        setPaneAdoption(null)
+      }
       const { alternatives, preview } = review
       const title = review.recovery ? '核对剩余清理' : review.decisionId ? '已采纳' : '采纳窗口'
       const step = preview?.steps[0]
@@ -2562,6 +2685,8 @@ export function createComparisonWorkbench(React: ReactHost, {
             deciding && h('p', { className: cls('muted') }, '只清理勾选的目录和分支。对话和结果记录会保留。'),
             !alternatives.items && !alternatives.error && h('p', { role: 'status' }, '正在核对其他窗口的工作树…'),
             alternatives.error && h('p', { role: 'alert' }, alternatives.error),
+            alternatives.error && !review.decisionId &&
+              dialogButton('重新检查其他窗口', () => readAdoptionAlternatives(review), working),
             !review.decisionId && alternatives.items?.length === 0 && h('p', { className: cls('muted') }, '其他窗口没有待清理的工作树。'),
             choosingCleanup && cleanupSelectionList(alternatives, chooseCleanup, working,
               (keys, checked) => chooseCleanup(keys, checked, 'branch')),
@@ -2852,8 +2977,10 @@ export function createComparisonWorkbench(React: ReactHost, {
       const update = (continuationHead?: string, continuationError?: string) => {
         setIntegration({ ...review, continuationHead, continuationError })
       }
-      void mutate(async () => {
-        const current = await call<IntegrationPreview['target']>('git.continuation.preview', { runId, receiptId: receipt.id })
+      readIntegrationTask(async (signal, isCurrent) => {
+        const current = await call<IntegrationPreview['target']>('git.continuation.preview', { runId, receiptId: receipt.id },
+          withRequestDeadline(signal, PREVIEW_REQUEST_TIMEOUT_MS))
+        if (!isCurrent()) return
         if (current.cwd !== receipt.target.cwd || current.branch !== receipt.target.branch || !current.head) {
           throw new Error('无法核对回执中的目标分支。')
         }
@@ -3029,7 +3156,13 @@ export function createComparisonWorkbench(React: ReactHost, {
       const review = integration
       if (!review) return null
       const preview = review.preview
-      const close = () => { if (!busy.current) { setIntegration(null); integrationTrigger.current?.focus?.({ preventScroll: true }) } }
+      const close = () => {
+        if (busy.current && !integrationRead.current) return
+        cancelIntegrationRead()
+        setIntegration(null)
+        integrationTrigger.current?.focus?.({ preventScroll: true })
+      }
+      const closeDisabled = working && !integrationReading
       const merged = review.result?.applied
       const mainlineOnly = directWorktreeCleanupOnly && Boolean(review.only)
       const alternatives = review.alternatives
@@ -3052,7 +3185,7 @@ export function createComparisonWorkbench(React: ReactHost, {
       const available = review.merge && review.merge.targetCwd !== currentRun?.mergeTarget?.cwd
         ? singleMergeRoutes.filter(route => (route.repoRoot ?? route.cwd) !== review.merge!.targetCwd) : mergeableRoutes
       const candidates = (currentRun?.routes ?? []).filter(route => review.ids.includes(route.id) ||
-        (!merged && !review.only && available.includes(route)))
+        (!review.opening && !merged && !review.only && available.includes(route)))
       const conflictStep = preview?.steps.find(step => step.status === 'conflict')
       const resolvers = conflictStep && preview ? candidates.filter(route => {
         const source = preview.steps.find(item => item.ref === route.id)
@@ -3120,7 +3253,7 @@ export function createComparisonWorkbench(React: ReactHost, {
         dialogButton(mainlineOnly ? '重新检查' : '重新预检', () => {
           if (mainlineOnly) integrationHeading.current?.focus?.({ preventScroll: true })
           readIntegration(review)
-        }, working || !review.ids.length, retryIsNext)
+        }, working || (!review.opening && !review.ids.length), retryIsNext)
       const offersMergeOptions = mainlineOnly && !merged && (offerContinuation || offerCleanup || (!review.continueInTarget && alternatives)) &&
         (preview?.canApply || (offerContinuation && review.continuationResultId) || review.deleteMergedWorktrees || cleanAlternatives)
       const selectedOptions = Number(offerContinuation && Boolean(review.continuationResultId)) + Number(Boolean(review.deleteMergedWorktrees)) +
@@ -3206,7 +3339,7 @@ export function createComparisonWorkbench(React: ReactHost, {
               const step = preview?.steps.find(item => item.ref === route.id)
               return h('li', { key: route.id },
                 h('label', null,
-                  !review.only && !merged && h('input', { type: 'checkbox', checked, disabled: working,
+                  !review.only && !merged && h('input', { type: 'checkbox', checked, disabled: working || Boolean(review.opening),
                     'aria-label': '合入 ' + route.title,
                     onChange: () => toggleIntegrationRoute(route.id) }),
                   h('span', null, route.title),
@@ -3284,7 +3417,7 @@ export function createComparisonWorkbench(React: ReactHost, {
           !mainlineOnly && !review.result && review.deleteMergedWorktrees && h('p', { className: cls('muted') }, deleteMergedWorktreesHint)),
         h('footer', { className: cls('dialog-footer') },
           h('div', { className: cls('dialog-secondary') },
-            !mainlineOnly && dialogButton(merged ? '完成' : '取消', close, working),
+            !mainlineOnly && dialogButton(merged ? '完成' : '取消', close, closeDisabled),
             ...(!mainlineOnly ? options : []),
             showHeadCheck && dialogButton('核对当前目标提交', () => checkContinuationHead(review), working),
             !reviewIsNext && reviewAction,
@@ -3302,7 +3435,7 @@ export function createComparisonWorkbench(React: ReactHost, {
               }, failure => setIntegration({ ...review, error: errorText(failure) }))
             }, working),
             !retryIsNext && retryAction),
-          mainlineOnly && dialogButton(merged ? '完成' : '取消', close, working, Boolean(merged && !continuationIsNext), true),
+          mainlineOnly && dialogButton(merged ? '完成' : '取消', close, closeDisabled, Boolean(merged && !continuationIsNext), true),
           retryIsNext && retryAction,
           reviewIsNext && reviewAction,
           continueTarget && dialogButton(review.continuationHead ? '确认在此提交接续' : review.continuationError ? '重试接续对话' : '接续到目标目录',
@@ -3354,7 +3487,8 @@ export function createComparisonWorkbench(React: ReactHost, {
       }
       setEndReview(review)
       if (supportsEndCleanup) {
-        void call<{items: ComparisonDismissCleanupItem[]}>('dismiss.preview', { runId }).then(({ items }) => {
+        void call<{items: ComparisonDismissCleanupItem[]}>('dismiss.preview', { runId },
+          AbortSignal.timeout?.(PREVIEW_REQUEST_TIMEOUT_MS)).then(({ items }) => {
           setEndReview(previous => previous === review ? { ...review, items } : previous)
         }).catch(failure => {
           setEndReview(previous => previous === review ? { ...review, error: errorText(failure) } : previous)
@@ -3564,25 +3698,34 @@ export function createComparisonWorkbench(React: ReactHost, {
       })
     }
 
-    function previewApplication(target: ResultTarget): void {
+    function previewApplication(target: ResultTarget, preserveTrigger = false): void {
       const destination = applicationDestination
-      if (!destination || currentRun?.id !== target.runId || currentRun.dismissedAt) return
-      applicationTrigger.current = G.document?.activeElement
+      if (busy.current || !destination || currentRun?.id !== target.runId || currentRun.dismissedAt) return
+      if (!preserveTrigger) applicationTrigger.current = G.document?.activeElement
+      const controller = new AbortController()
+      applicationPreviewRead.current = controller
+      const review: ApplicationReview = { target, targetSessionId: destination.sessionId, loading: true }
+      const show = (update: Pick<ApplicationReview, 'preview' | 'error'>) => {
+        if (!controller.signal.aborted) setApplication(current => current === review ? { ...review, loading: false, ...update } : current)
+      }
       void mutate(async () => {
-        setApplication(null)
+        setApplication(review)
         setResultStatus('')
-        const preview = await call<ApplicationPreview>('application.preview', { ...target, toMainline: true })
+        const preview = await call<ApplicationPreview>('application.preview', { ...target, toMainline: true },
+          withRequestDeadline(controller.signal, PREVIEW_REQUEST_TIMEOUT_MS))
         if (preview.targetSessionId && preview.targetSessionId !== destination.sessionId) {
           throw new Error('目标会话已变化，请重新预览。')
         }
-        setApplication({ target, targetSessionId: destination.sessionId, preview })
+        show({ preview })
+      }, failure => show({ error: errorText(failure) }), controller.signal).finally(() => {
+        if (applicationPreviewRead.current === controller) applicationPreviewRead.current = null
       })
     }
 
     function applyApplication(review: ApplicationReview): void {
       const { target, preview } = review
       const destination = applicationDestination
-      if (review !== application || !preview.canApply || !preview.fingerprint || currentRun?.id !== target.runId
+      if (review !== application || !preview?.canApply || !preview.fingerprint || currentRun?.id !== target.runId
         || currentRun.dismissedAt || !destination || destination.sessionId !== review.targetSessionId) return
       void mutate(async () => {
         // A fresh preview is required after any attempted write, including a lost response.
@@ -3699,13 +3842,17 @@ export function createComparisonWorkbench(React: ReactHost, {
         }, { disabled: working }))
     }
 
-    async function readCleanup(routeIds?: string[], error?: string): Promise<void> {
-      const preview = await call<ComparisonCleanupPreview>('cleanup.delete.preview', { runId, ...(routeIds ? { routeIds } : {}) })
+    async function readCleanup(routeIds?: string[], error?: string, signal?: AbortSignal): Promise<void> {
+      const preview = await call<ComparisonCleanupPreview>('cleanup.delete.preview', { runId, ...(routeIds ? { routeIds } : {}) },
+        signal && withRequestDeadline(signal, PREVIEW_REQUEST_TIMEOUT_MS))
+      if (signal?.aborted) return
       setCleanup({ ...preview, items: preview.items.filter(item => !item.purgedAt), routeIds, selectedIds: [], error })
     }
 
-    async function readProjectCleanup(cwd: string, target?: WorktreeDeleteRequest, error?: string): Promise<void> {
-      const {items} = await call<ProjectCleanupPreview>('cleanup.project.delete.preview', { cwd, ...(target ? { id: target.id } : {}) })
+    async function readProjectCleanup(cwd: string, target?: WorktreeDeleteRequest, error?: string, signal?: AbortSignal): Promise<void> {
+      const {items} = await call<ProjectCleanupPreview>('cleanup.project.delete.preview', { cwd, ...(target ? { id: target.id } : {}) },
+        signal && withRequestDeadline(signal, PREVIEW_REQUEST_TIMEOUT_MS))
+      if (signal?.aborted) return
       if (!error && target && !target.pauseList()) return
       const match = target && items.find(item => item.id === target.id && item.path === target.path &&
         (item.state === 'detached' || item.state === 'retained' || item.state === 'git'))
@@ -3715,12 +3862,38 @@ export function createComparisonWorkbench(React: ReactHost, {
         error: error ?? (target && !match ? '这棵工作树的状态已变化，请重新打开列表。' : undefined) })
     }
 
+    function cancelCleanupPreviewRead(): void {
+      const pending = cleanupPreviewRead.current
+      cleanupPreviewRead.current = null
+      pending?.abort()
+    }
+
+    async function openCleanupPreview(projectCwd?: string, routeIds?: string[]): Promise<void> {
+      if (busy.current) return
+      const controller = new AbortController()
+      cleanupPreviewRead.current = controller
+      const initial: CleanupReviewState = { fingerprint: '', items: [], selectedIds: [], projectCwd, routeIds }
+      await mutate(async () => {
+        setPurging(null)
+        setResultStatus('')
+        setCleanup({ ...initial, loading: true })
+        if (projectCwd) await readProjectCleanup(projectCwd, undefined, undefined, controller.signal)
+        else await readCleanup(routeIds, undefined, controller.signal)
+      }, failure => setCleanup({ ...initial, error: errorText(failure) }), controller.signal)
+      if (cleanupPreviewRead.current === controller) cleanupPreviewRead.current = null
+    }
+
     function previewProjectCleanup(cwd: string, target?: WorktreeDeleteRequest): Promise<void> {
+      if (!target) return openCleanupPreview(cwd)
+      const controller = new AbortController()
+      cleanupPreviewRead.current = controller
       return mutate(async () => {
         setPurging(null)
         setResultStatus('')
-        await readProjectCleanup(cwd, target)
-      }, target ? failure => { throw failure } : undefined)
+        await readProjectCleanup(cwd, target, undefined, controller.signal)
+      }, failure => { throw failure }, controller.signal).finally(() => {
+        if (cleanupPreviewRead.current === controller) cleanupPreviewRead.current = null
+      })
     }
 
     async function previewWorktreeDeletion(target: WorktreeDeleteRequest): Promise<void> {
@@ -3788,8 +3961,8 @@ export function createComparisonWorkbench(React: ReactHost, {
     }
 
     async function loadIntegration({ ids, only, merge, continuationResultId, continueInTarget, deleteMergedWorktrees,
-      alternatives: previousAlternatives, preview: previousPreview }: IntegrationReview, snapshot: ComparisonRun,
-      isCurrent: () => boolean): Promise<void> {
+      alternatives: previousAlternatives, preview: previousPreview, opening }: IntegrationReview, snapshot: ComparisonRun,
+      signal: AbortSignal, isCurrent: () => boolean): Promise<void> {
       const checkAlternatives = supportsWorkbenchCleanup && only && snapshot.selection?.routeId === only && snapshot.nativeWorkbench &&
         snapshot.routes.some(route => route.id !== only && route.id !== mainlineId && !route.purgedAt && route.cwd)
       const alternatives: WindowCleanupReview | undefined = checkAlternatives ? { selections: new Set(),
@@ -3797,10 +3970,12 @@ export function createComparisonWorkbench(React: ReactHost, {
       const review = { ids, only, merge, continuationResultId, continueInTarget, deleteMergedWorktrees, alternatives }
       // Keep the expanded options mounted while refreshing a ready mainline preview.
       const showingOptions = directWorktreeCleanupOnly && only && previousPreview?.canApply
-      setIntegration(showingOptions ? { ...review, preview: previousPreview, alternatives: previousAlternatives ?? alternatives } : review)
+      setIntegration(showingOptions ? { ...review, preview: previousPreview, alternatives: previousAlternatives ?? alternatives }
+        : { ...review, opening })
       if (!ids.length) return
       const preview = await call<IntegrationPreview>('git.integration.preview', { runId: snapshot.id, routeIds: ids, ...(merge ? { merge } : {}),
-        ...(continuationResultId ? { continuationResultId } : {}), ...(continueInTarget ? { continueInTarget } : {}) })
+        ...(continuationResultId ? { continuationResultId } : {}), ...(continueInTarget ? { continueInTarget } : {}) },
+        withRequestDeadline(signal, PREVIEW_REQUEST_TIMEOUT_MS))
       if (!isCurrent()) return
       if (!alternatives || !only) {
         setIntegration({ ...review, preview })
@@ -3813,7 +3988,7 @@ export function createComparisonWorkbench(React: ReactHost, {
       setIntegration({ ...review, preview })
       try {
         const { items } = await call<{ items: ComparisonDismissCleanupItem[] }>('git.integration.alternatives.preview',
-          { runId: snapshot.id, routeId: only, targetHead: preview.target.head })
+          { runId: snapshot.id, routeId: only, targetHead: preview.target.head }, withRequestDeadline(signal, PREVIEW_REQUEST_TIMEOUT_MS))
         if (!isCurrent()) return
         if (!Array.isArray(items) || items.some(item => item.routeId === only)) {
           throw new Error('宿主未返回有效的其他窗口清单。')
@@ -3833,59 +4008,83 @@ export function createComparisonWorkbench(React: ReactHost, {
       }
     }
 
-    function readIntegration(request: IntegrationReview, opening?: { route?: ComparisonRoute; mainlineOnly: boolean }): void {
-      if (busy.current || !currentRun) return
-      if (opening) setIntegration(request)
+    function cancelIntegrationRead(): void {
+      const controller = integrationRead.current
+      if (!controller) return
+      integrationRead.current = null
+      controller.abort()
+      setIntegrationReading(false)
+    }
+
+    function readIntegrationTask(operation: (signal: AbortSignal, isCurrent: () => boolean) => Promise<void>,
+      onError: (failure: unknown) => void): void {
+      if (busy.current) return
+      const controller = new AbortController()
+      integrationRead.current = controller
+      setIntegrationReading(true)
       void mutate(async () => {
         const version = requestVersion.current
-        const isCurrent = () => projectMounted.current && version === requestVersion.current
-        let snapshot = currentRun
-        let review = request
-        try {
-          if (opening) {
-            const updated = await call<ComparisonRun>('get', { runId }, AbortSignal.timeout?.(REFRESH_TIMEOUT_MS))
-            if (!isCurrent()) return
-            if (updated.id !== runId || (standalone ? updated.entry !== 'standalone' : updated.sourceSessionId !== sourceSessionId)) {
-              throw new Error('宿主返回了不同的对比记录。')
-            }
-            const sessions = await call<Record<string, ComparisonGitStatus>>('git.status', { runId }, AbortSignal.timeout?.(REFRESH_TIMEOUT_MS))
-            if (!isCurrent()) return
-            setRun(updated)
-            setGitStatus({ runId, sessions })
-            snapshot = updated
-            const readGit = (id?: string) => id ? sessions[id] : undefined
-            const candidates = integrationCandidates(snapshot, readGit)
-            const route = opening.route
-            if (route) {
-              const source = candidates.find(candidate => candidate.id === route.id)
-              const selectedResult = (route.result ?? route.restoredResult)?.id
-              if (!source || source.sessionId !== route.sessionId || source.attempt !== route.attempt ||
-                  source.cwd !== route.cwd || source.repoRoot !== route.repoRoot ||
-                  (source.result ?? source.restoredResult)?.id !== selectedResult) {
-                throw new Error('所选窗口已变化，请重新核对。')
-              }
-              if (opening.mainlineOnly && canContinueAdoptedIntegration(source, snapshot)) {
-                review = { ...review, continueInTarget: true, continuationResultId: integrationContinuationResult(review, snapshot, candidates) }
-              }
-            } else {
-              const ids = uniqueIntegrationIds(pendingIntegrationRoutes(snapshot, candidates, readGit))
-              if (!ids.length) throw new Error('暂时无法合入。')
-              review = { ...review, ids }
-            }
+        const isCurrent = () => !controller.signal.aborted && projectMounted.current && version === requestVersion.current
+        try { await operation(controller.signal, isCurrent) }
+        catch (failure) { if (isCurrent()) onError(failure) }
+        finally {
+          if (integrationRead.current === controller) {
+            integrationRead.current = null
+            setIntegrationReading(false)
           }
-          await loadIntegration(review, snapshot, isCurrent)
-        } catch (failure) {
-          if (isCurrent()) setIntegration({ ...review, preview: undefined, alternatives: undefined, error: errorText(failure) })
         }
-      })
+      }, undefined, controller.signal)
+    }
+
+    function readIntegration(request: IntegrationReview): void {
+      if (busy.current || !currentRun) return
+      const opening = request.opening
+      let review: IntegrationReview = { ...request, error: undefined,
+        ...(opening && { continueInTarget: undefined, continuationResultId: undefined }) }
+      if (opening) setIntegration(review)
+      readIntegrationTask(async (signal, isCurrent) => {
+        let snapshot = currentRun
+        if (opening) {
+          const updated = await call<ComparisonRun>('get', { runId }, withRequestDeadline(signal, REFRESH_TIMEOUT_MS))
+          if (!isCurrent()) return
+          if (updated.id !== runId || (standalone ? updated.entry !== 'standalone' : updated.sourceSessionId !== sourceSessionId)) {
+            throw new Error('宿主返回了不同的对比记录。')
+          }
+          const sessions = await call<Record<string, ComparisonGitStatus>>('git.status', { runId }, withRequestDeadline(signal, REFRESH_TIMEOUT_MS))
+          if (!isCurrent()) return
+          setRun(updated)
+          setGitStatus({ runId, sessions })
+          snapshot = updated
+          const readGit = (id?: string) => id ? sessions[id] : undefined
+          const candidates = integrationCandidates(snapshot, readGit)
+          const route = opening.route
+          if (route) {
+            const source = candidates.find(candidate => candidate.id === route.id)
+            const selectedResult = (route.result ?? route.restoredResult)?.id
+            if (!source || source.sessionId !== route.sessionId || source.attempt !== route.attempt ||
+                source.cwd !== route.cwd || source.repoRoot !== route.repoRoot ||
+                (source.result ?? source.restoredResult)?.id !== selectedResult) {
+              throw new Error('所选窗口已变化，请重新核对。')
+            }
+            if (opening.mainlineOnly && canContinueAdoptedIntegration(source, snapshot)) {
+              review = { ...review, continueInTarget: true, continuationResultId: integrationContinuationResult(review, snapshot, candidates) }
+            }
+          } else {
+            const ids = uniqueIntegrationIds(pendingIntegrationRoutes(snapshot, candidates, readGit))
+            if (!ids.length) throw new Error('暂时无法合入。')
+            // The candidate list is ready. A preview failure should still let the user adjust it.
+            review = { ...review, ids, opening: undefined }
+          }
+        }
+        await loadIntegration(review, snapshot, signal, isCurrent)
+      }, failure => setIntegration({ ...review, preview: undefined, error: errorText(failure) }))
     }
 
     function openIntegration(route?: ComparisonRoute, mainlineOnly = false): void {
       if (busy.current) return
       integrationTrigger.current = G.document?.activeElement
-      const request: IntegrationRequest = { ids: route ? [route.id] : [],
-        only: !directWorktreeCleanupOnly || mainlineOnly ? route?.id : undefined }
-      readIntegration(request, { route, mainlineOnly })
+      readIntegration({ ids: route ? [route.id] : [], only: !directWorktreeCleanupOnly || mainlineOnly ? route?.id : undefined,
+        opening: { route, mainlineOnly } })
     }
 
     function windowMenuButton(label: string, action: () => void, props: Record<string, unknown> = {}): any {
@@ -4066,12 +4265,7 @@ export function createComparisonWorkbench(React: ReactHost, {
     }
 
     function previewCleanup(): void {
-      void mutate(async () => {
-        setCleanup(null)
-        setPurging(null)
-        setResultStatus('')
-        await readCleanup()
-      })
+      void openCleanupPreview()
     }
 
     function projectBranchDeletionFingerprint(preview: CleanupReviewState, item?: ComparisonCleanupItem): string | undefined {
@@ -4182,7 +4376,8 @@ export function createComparisonWorkbench(React: ReactHost, {
       const removable = cleanup.items.filter(item => item.canRemove && item.fingerprint)
       const selectedForCleanup = removable.filter(item => cleanup.selectedIds.includes(cleanupItemId(item)))
       const close = () => {
-        if (busy.current) return
+        if (busy.current && !cleanupPreviewRead.current) return
+        cancelCleanupPreviewRead()
         setCleanup(null)
         setPurging(null)
         cleanup.projectTarget?.restoreList(false)
@@ -4238,7 +4433,8 @@ export function createComparisonWorkbench(React: ReactHost, {
         h('header', { className: cls('dialog-header') }, h('h2', { ref: cleanupHeading, tabIndex: -1 }, title)),
         h('div', { className: cls('dialog-body') },
         removable.length > 0 && h('p', { className: cls('muted') }, '勾选要永久删除的工作树。聊天记录、Git 分支和原项目目录保留。'),
-        entries.length ? h('ul', { className: cls('cleanup-list') }, ...entries.map(({ item, routeTitle }) => {
+        cleanup.loading ? h('p', { role: 'status' }, '正在核对工作树…')
+          : entries.length ? h('ul', { className: cls('cleanup-list') }, ...entries.map(({ item, routeTitle }) => {
           const duplicateTitle = (titleCounts.get(routeTitle) ?? 0) > 1
           const directory = directWorktreeCleanupOnly ? item.quarantinePath ?? item.path : item.path
           const actionTitle = item.worktreeId || duplicateTitle ? `${routeTitle} · ${item.path}` : routeTitle
@@ -4291,11 +4487,13 @@ export function createComparisonWorkbench(React: ReactHost, {
               h('div', { className: mp('actions') },
                 button('取消', () => setPurging(null), { disabled: working }),
                 dangerButton('确认永久删除', () => changeRecycledRoute(item, true), working))))
-        })) : h('p', { className: cls('muted') }, cleanup.projectCwd ? '此项目暂无待清理的工作树。' : '此工作台没有可清理的工作树。'),
+        })) : !cleanup.error && h('p', { className: cls('muted') }, cleanup.projectCwd ? '此项目暂无待清理的工作树。' : '此工作台没有可清理的工作树。'),
         !cleanup.error && resultStatus && h('p', { className: cls('cleanup-summary'), role: 'status' }, resultStatus),
         cleanup.error && h('p', { role: 'alert', className: mp('alert') }, cleanup.error)),
         h('footer', { className: cls('dialog-footer') },
-          dialogButton('关闭清理预览', close, working),
+          dialogButton('关闭清理预览', close, working && !cleanup.loading),
+          cleanup.error && !cleanup.projectTarget &&
+            dialogButton('重新核对', () => { void openCleanupPreview(cleanup.projectCwd, cleanup.routeIds) }, working),
           removable.length > 0 && dangerButton(selectedForCleanup.length
             ? `永久删除 ${selectedForCleanup.length} 棵工作树 · ${directorySize(bytes)}` : '永久删除所选工作树',
             () => deleteSelectedWorktrees(cleanup), working || selectedForCleanup.length === 0)),
@@ -4829,7 +5027,15 @@ export function createComparisonWorkbench(React: ReactHost, {
           h('footer', { className: cls('dialog-footer') }, button('关闭', close))))
     }
 
+    function cancelApplicationPreviewRead(): void {
+      const controller = applicationPreviewRead.current
+      applicationPreviewRead.current = null
+      controller?.abort()
+    }
+
     function closeApplicationReview(): void {
+      if (busy.current && !applicationPreviewRead.current) return
+      cancelApplicationPreviewRead()
       setApplication(null)
       applicationTrigger.current?.focus?.({ preventScroll: true })
     }
@@ -4839,30 +5045,35 @@ export function createComparisonWorkbench(React: ReactHost, {
       if (!review || review.target.runId !== currentRun?.id) return null
       const route = currentRun.routes.find(item => item.id === review.target.routeId)
       if (!route) return null
+      const preview = review.preview
+      const closeDisabled = working && !review.loading
       const targetChanged = applicationDestination?.sessionId !== review.targetSessionId
       return h('section', { className: cls('application-review'), 'aria-label': '应用预览',
-        onKeyDown: (event: any) => { if (event.key === 'Escape' && !working) { event.stopPropagation(); closeApplicationReview() } } },
+        onKeyDown: (event: any) => { if (event.key === 'Escape' && !closeDisabled) { event.stopPropagation(); closeApplicationReview() } } },
               h('header', { className: cls('application-heading') },
                 h('h3', { ref: applicationHeading, tabIndex: -1 }, standalone ? `带回${applicationLabel}的预览` : '带回主线预览'),
-                iconButton('关闭预览', closeApplicationReview, toolIcon('M6 6l12 12M18 6L6 18'), { disabled: working })),
-              h('div', { className: cls('application-meta') },
+                iconButton('关闭预览', closeApplicationReview, toolIcon('M6 6l12 12M18 6L6 18'), { disabled: closeDisabled })),
+              review.loading && h('p', { role: 'status' }, '正在检查 Git 改动…'),
+              review.error && h('p', { role: 'alert' }, review.error),
+              preview && h('div', { className: cls('application-meta') },
                 h('span', null, route.title, ` → ${applicationLabel}`),
-                review.preview.targetBranch && h('span', null, '分支 ', h('code', null, review.preview.targetBranch)),
-                h('code', { title: standalone ? `${applicationLabel}的目录` : '主线目录' }, review.preview.targetCwd)),
-              review.preview.files.length > 0 && h('ul', null,
-                ...review.preview.files.map((path) => h('li', { key: path }, h('code', null, path)))),
-              review.preview.patch && h('pre', { tabIndex: 0, 'aria-label': '将应用的文件差异' }, review.preview.patch),
-              review.preview.truncated && h('p', null, '差异预览已截断。'),
-              (targetChanged || review.preview.reason) && h('p', { role: 'status' },
-                targetChanged ? '目标会话或目录已变化，请重新预览。' : review.preview.reason),
-              !targetChanged && review.preview.canApply && h('p', { className: cls('muted') },
+                preview.targetBranch && h('span', null, '分支 ', h('code', null, preview.targetBranch)),
+                h('code', { title: standalone ? `${applicationLabel}的目录` : '主线目录' }, preview.targetCwd)),
+              preview && preview.files.length > 0 && h('ul', null,
+                ...preview.files.map((path) => h('li', { key: path }, h('code', null, path)))),
+              preview?.patch && h('pre', { tabIndex: 0, 'aria-label': '将应用的文件差异' }, preview.patch),
+              preview?.truncated && h('p', null, '差异预览已截断。'),
+              (targetChanged || preview?.reason) && h('p', { role: 'status' },
+                targetChanged ? '目标会话或目录已变化，请重新预览。' : preview?.reason),
+              !targetChanged && preview?.canApply && h('p', { className: cls('muted') },
                 `确认后写入这些文件，回${applicationLabel}重新测试。暂存和提交由你决定。`),
               h('div', { className: mp('actions') },
-                button(`确认带回${applicationLabel}`, () => applyApplication(review), {
+                review.error && button('重试', () => previewApplication(review.target, true), { disabled: working || !applicationDestination }),
+                preview && button(`确认带回${applicationLabel}`, () => applyApplication(review), {
                   className: mp('button') + ' ' + mp('button--primary'),
-                  disabled: working || targetChanged || !review.preview.canApply || !review.preview.fingerprint,
+                  disabled: working || targetChanged || !preview.canApply || !preview.fingerprint,
                 }),
-                button('取消', closeApplicationReview, { disabled: working })))
+                button('取消', closeApplicationReview, { disabled: closeDisabled })))
     }
 
     function focusLayoutConfirm(): void {
@@ -5106,6 +5317,7 @@ export function createComparisonWorkbench(React: ReactHost, {
           button(`显示其他 ${otherPaneCount} 个窗口`, () => restoreWindowLayout(true),
             { 'aria-expanded': false, disabled: working }),
         currentRun && tab === 'results' && button('返回对话', () => {
+          if (applicationPreviewRead.current) closeApplicationReview()
           setTab('conversation')
           workbenchHeading.current?.focus({ preventScroll: true })
         }),
@@ -5235,7 +5447,7 @@ export function createComparisonWorkbench(React: ReactHost, {
       h('span', { role: 'status' }, '有一次带回主线的交接待核对。'),
       button('核对交接', () => {
         const pending = currentRun.taskAdoption!
-        void mutate(() => readTaskAdoptionRecovery({runId, routeId: pending.routeId, resultId: pending.resultId}))
+        requestTaskAdoptionPreview({runId, routeId: pending.routeId, resultId: pending.resultId}, true)
       }, { disabled: working })),
     currentRun && batchNotice && !currentRun.gitSetupRequired
       && h('div', { className: cls('batch-line') },

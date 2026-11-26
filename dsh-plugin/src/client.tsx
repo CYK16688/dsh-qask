@@ -630,7 +630,9 @@ export function apply(ctx: any): void {
       const controller = new G.AbortController()
       const cursors = new Map<string, string>()
       let activeRead: AbortController | undefined
+      let activeReadSource: string | undefined
       let requested = false
+      let requestedSource: string | undefined
       let wakeScheduled = false
       let visible: string | undefined
       let lastVisibleSource: string | undefined
@@ -690,7 +692,9 @@ export function apply(ctx: any): void {
           G.clearTimeout(unknownTimer)
           unknownTimer = undefined
           requested = false
+          requestedSource = undefined
           activeRead?.abort()
+          activeReadSource = undefined
         }
         const previous = observation
         observation = new Map()
@@ -708,7 +712,7 @@ export function apply(ctx: any): void {
           }
         }
         schedulePoll()
-        return changedSource || (sameSource && [...observation].some(([id, status]) => {
+        return !sameSource || changedSource || (sameSource && [...observation].some(([id, status]) => {
           const before = previous.get(id)
           return Boolean(before && ((before.running === true && status.running === false) ||
             (!before.completionUnread && status.completionUnread)))
@@ -717,12 +721,20 @@ export function apply(ctx: any): void {
 
       function requestPoll(): void {
         if (!visible || !foreground.isActive() || controller.signal.aborted) return
+        if (activeRead && activeReadSource === visible) return
         requested = true
+        requestedSource = visible
         if (wakeScheduled || activeRead) return
         wakeScheduled = true
         void Promise.resolve().then(() => {
           wakeScheduled = false
-          if (requested) return pollNotifications()
+          if (!requested) return
+          if (requestedSource !== visible) {
+            requested = false
+            requestedSource = undefined
+            return
+          }
+          return pollNotifications()
         })
       }
 
@@ -732,12 +744,14 @@ export function apply(ctx: any): void {
         const sourceSessionId = visible
         if (!sourceSessionId) return
         requested = false
+        requestedSource = undefined
         const since = visibleSince
         const version = visibilityVersion
         const panel = panelInfo.getSnapshot().activePanelId
         const priorIntentKey = workbenchIntent?.key
         const read = new G.AbortController()
         activeRead = read
+        activeReadSource = sourceSessionId
         try {
           const signal = G.AbortSignal?.any
             ? G.AbortSignal.any([read.signal, G.AbortSignal.timeout(10_000)]) : read.signal
@@ -760,6 +774,7 @@ export function apply(ctx: any): void {
           if (canOpen) openComparison(sourceSessionId, notice.id, false, true)
         } finally {
           activeRead = undefined
+          activeReadSource = undefined
           if (requested) requestPoll()
         }
       }
@@ -770,12 +785,15 @@ export function apply(ctx: any): void {
       }, () => {
         visibilityVersion++
         requested = false
+        requestedSource = undefined
         activeRead?.abort()
+        activeReadSource = undefined
         trackVisibility()
       })
       updateVisibility = () => { if (trackVisibility()) requestPoll() }
       const unsubscribeSessions = sessionList.subscribe?.(updateVisibility)
       trackVisibility()
+      void pollNotifications()
       return () => {
         controller.abort()
         activeRead?.abort()

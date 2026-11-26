@@ -200,7 +200,9 @@ export interface ApplicationPreview {
   reason?: string
   truncated?: boolean
 }
-export interface ApplicationReview { target: ResultTarget; targetSessionId: string; preview: ApplicationPreview }
+export interface ApplicationReview {
+  target: ResultTarget; targetSessionId: string; preview?: ApplicationPreview; loading?: boolean; error?: string
+}
 export interface TaskAdoptionPreview {
   notice?: string
   kind: 'text' | 'code'
@@ -223,7 +225,7 @@ export interface TaskAdoptionRecovery {
   reason?: string
   endReason?: string
 }
-export interface TaskAdoptionReview { target: ResultTarget; preview?: TaskAdoptionPreview; error?: string;
+export interface TaskAdoptionReview { target: ResultTarget; preview?: TaskAdoptionPreview; error?: string; loading?: boolean;
   recovery?: {preview?: TaskAdoptionRecovery} }
 export interface SelectionReply {
   run: ComparisonRun

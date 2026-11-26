@@ -37,7 +37,7 @@ function organizeProjects(projects: ComparisonProject[], groups: WorkbenchGroup[
 
 export function PiProjectSidebar({
   groups, projects, sessions, currentGroup, currentSession, error, status, archiving,
-  onNew, onOpenGroup, onOpenSession, onToggleArchive, onDissolve, onDelete,
+  onNew, onOpenGroup, onOpenSession, onToggleArchive, onDissolve, onDelete, onRetry,
 }: {
   groups: WorkbenchGroup[]
   projects: ComparisonProject[]
@@ -53,6 +53,7 @@ export function PiProjectSidebar({
   onToggleArchive(group: WorkbenchGroup): void
   onDissolve(group: WorkbenchGroup): void
   onDelete(group: WorkbenchGroup): void
+  onRetry?(): void
 }) {
   const [archiveFilter, setArchiveFilter] = useState<WorkbenchArchiveFilter>('active')
   const archiveSelect = useRef<HTMLSelectElement>(null)
@@ -75,6 +76,7 @@ export function PiProjectSidebar({
       <option value="all">全部</option>
     </select>
     {error && <p role="alert">{error}</p>}
+    {onRetry && <button type="button" onClick={onRetry}>重试</button>}
     {status && <p role="status">{status}</p>}
     {archiveFilter === 'archived' && !visibleProjects.length && !error && <p>暂无归档</p>}
     {visibleProjects.map(project => <details className="pi-sidebar-project" key={project.path}

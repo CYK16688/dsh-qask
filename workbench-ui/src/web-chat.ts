@@ -69,15 +69,25 @@ export function mountWebChatGuest(bridge: BrowserBridge, viewport: GuestViewport
   let lease: string | undefined
   let guest: GuestElement | undefined
   let unsubscribe: (() => void) | undefined
+  let attached = false
   let navigation = 0
   let status: GuestState = 'loading'
-  const timeout = setTimeout(() => {
-    close()
-    updateStatus('failed')
-  }, 15_000)
+  let timeout: ReturnType<typeof setTimeout> | undefined
+
+  function clearLoadingTimeout(): void {
+    if (timeout === undefined) return
+    clearTimeout(timeout)
+    timeout = undefined
+  }
 
   function updateStatus(value: GuestState): void {
     status = value
+    if (value === 'loading') {
+      timeout ??= setTimeout(() => {
+        if (!attached) close()
+        updateStatus('failed')
+      }, 15_000)
+    } else clearLoadingTimeout()
     setState(value)
   }
 
@@ -88,7 +98,7 @@ export function mountWebChatGuest(bridge: BrowserBridge, viewport: GuestViewport
   function close(): void {
     if (closed) return
     closed = true
-    clearTimeout(timeout)
+    clearLoadingTimeout()
     bindDispatch?.()
     unsubscribe?.()
     guest?.remove()
@@ -156,7 +166,6 @@ export function mountWebChatGuest(bridge: BrowserBridge, viewport: GuestViewport
       const next = browserLink(target)
       if (next) navigate(next)
     })
-    let attached = false
     element.addEventListener('dom-ready', () => {
       if (closed) return
       if (attached) {
@@ -164,7 +173,8 @@ export function mountWebChatGuest(bridge: BrowserBridge, viewport: GuestViewport
         return
       }
       attached = true
-      clearTimeout(timeout)
+      // The blank bootstrap page is ready. Give the actual page its own deadline.
+      clearLoadingTimeout()
       navigate(url)
     })
     element.addEventListener('did-fail-load', (event) => {

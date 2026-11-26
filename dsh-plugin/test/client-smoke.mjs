@@ -163,6 +163,8 @@ if (process.argv[1] === new URL(import.meta.url).pathname) {
     sessions: {list: {getSnapshot: () => ({current: 'source'})}},
     effect(callback, label) { if (label === 'multipane: comparison notifications') callback() },
   })
+  await new Promise(setImmediate)
+  notices.length = 0
   await poll()
   assert.equal(noticePanel, null, 'waiting for source settlement does not interrupt the source panel')
   phase = 'waiting_layout'
@@ -581,11 +583,20 @@ if (process.argv[1] === new URL(import.meta.url).pathname) {
   groupListBehavior = 'error'
   workspaceChanged()
   await flushSidebar()
-  assert.equal(retryGroupList(), undefined, 'a background failure does not show first-load feedback')
-  assert.equal(findAction(section, '打开工作台 归档组合'), archiveGroupRow)
+  assert.match(section.textContent, /工作台列表未更新/)
+  assert.doesNotMatch(section.textContent, /无法加载工作台/)
+  assert.ok(findAction(section, '打开工作台 归档组合'), 'already loaded workbenches are still available')
   assert.equal(nativeRows[0].getAttribute('data-dsh-workbench-grouped-session'), '')
   assert.deepEqual(archiveNotices, [], 'a background failure does not show a toast')
+  groupListBehavior = 'pending'
+  retryGroupList().click()
+  await flushSidebar()
+  assert.equal(retryGroupList().getAttribute('aria-disabled'), 'true')
+  assert.ok(findAction(section, '打开工作台 归档组合'))
   groupListBehavior = 'ready'
+  groupListRead.respond(groupFixtures)
+  await new Promise(setImmediate)
+  assert.equal(retryGroupList(), undefined)
   const groupTime = () => findElement(findAction(section, '打开工作台 归档组合'), node => node.tagName === 'TIME')
   const groupStatus = () => findAction(section, '打开工作台 归档组合').getAttribute('data-dsh-workbench-status')
   assert.equal(groupStatus(), undefined, 'idle does not display a status')

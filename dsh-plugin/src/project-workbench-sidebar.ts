@@ -1,4 +1,5 @@
 import type { WorkbenchGroup } from './comparison-types.js'
+import { translateMessage } from './locale.js'
 import { bindWorkbenchSidebarNavigation } from './project-workbench-sidebar-navigation.js'
 
 type MenuPoint = { x: number; y: number }
@@ -46,14 +47,17 @@ interface SidebarActions {
 
 type SidebarMember = WorkbenchGroup['members'][number] & SessionActivity & { activityAt?: number }
 type SidebarGroup = Omit<WorkbenchGroup, 'members'> & { members: SidebarMember[]; activityAt?: number }
-type LoadFeedback = 'failed' | 'retrying'
+type LoadFeedback = 'failed' | 'stale' | 'retrying'
 
 const G: any = globalThis
 const containerClass = 'dsh-project-workbenches'
 const workspaceRow = '[role="treeitem"][data-row-key^="workspace:"]'
 const sessionRow = '[role="treeitem"][data-row-key^="session:"]'
 const groupedSession = 'data-dsh-workbench-grouped-session'
-const retryLabel = () => '重试加载工作台'
+const retryLabel = () => translateMessage('重试加载工作台')
+const loadMessages: Record<LoadFeedback, string> = {
+  failed: '无法加载工作台', stale: '工作台列表未更新', retrying: '正在重新加载工作台…',
+}
 const GROUP_LIST_TIMEOUT_MS = 12_000
 
 function timestamp(value: string | number | undefined): number | undefined {
@@ -135,7 +139,7 @@ export function mountProjectWorkbenchSidebar(actions: SidebarActions): {
   let tree: any
   let unbindNavigation: (() => void) | undefined
   let editing: { id: string; value: string; saving: boolean; error?: string } | undefined
-  let loadState: 'initial' | 'ready' | 'failed' = 'initial'
+  let loadState: 'initial' | 'ready' | 'failed' | 'stale' = 'initial'
   let activeRead: AbortController | undefined
   let requested = false
   let scheduled = false
@@ -326,8 +330,8 @@ export function mountProjectWorkbenchSidebar(actions: SidebarActions): {
       feedback.className = containerClass + '__load-feedback'
       const message = document.createElement('span')
       message.setAttribute('role', 'status')
-      message.textContent = loadFeedback === 'retrying' ? '正在重新加载工作台…' : '无法加载工作台'
-      const retry = button('重试', retryLabel(), () => {
+      message.textContent = translateMessage(loadMessages[loadFeedback])
+      const retry = button(translateMessage('重试'), retryLabel(), () => {
         if (!activeRead && !timer) refresh()
       })
       retry.className = containerClass + '__retry'
@@ -534,7 +538,7 @@ export function mountProjectWorkbenchSidebar(actions: SidebarActions): {
     const canOpenGroupMenu = actions.canOpenGroupMenu?.() ?? false
     const activeRunId = actions.activeRunId?.()
     const activeSessionId = actions.activeSessionId?.()
-    const loadFeedback = loadState === 'failed' ? (activeRead ? 'retrying' : 'failed') : undefined
+    const loadFeedback = loadState === 'failed' || loadState === 'stale' ? (activeRead ? 'retrying' : loadState) : undefined
     const sourceSessions = new Set(groups.map(group => group.sourceSessionId))
     const memberCounts = new Map<string, number>()
     for (const group of groups) {
@@ -649,7 +653,7 @@ export function mountProjectWorkbenchSidebar(actions: SidebarActions): {
     const cancelled = new Promise<never>((_, reject) => {
       controller.signal.addEventListener('abort', () => reject(controller.signal.reason), { once: true })
     })
-    let redraw = loadState === 'failed'
+    let redraw = loadState === 'failed' || loadState === 'stale'
     if (redraw) scheduleDraw()
     try {
       const value = await Promise.race([actions.loadGroups(controller.signal), cancelled])
@@ -658,8 +662,8 @@ export function mountProjectWorkbenchSidebar(actions: SidebarActions): {
       loadState = 'ready'
       redraw = true
     } catch {
-      if (lifetime.signal.aborted || revision !== mutationRevision || loadState === 'ready') return
-      loadState = 'failed'
+      if (lifetime.signal.aborted || revision !== mutationRevision) return
+      loadState = loadState === 'ready' || loadState === 'stale' ? 'stale' : 'failed'
       redraw = true
     } finally {
       clearTimeout(timeout)

@@ -23,20 +23,18 @@
 ## 三种分发方式
 
 ### A. npm registry（推荐）
-```sh
-cd dsh-plugin
-npm publish            # prepack 先跑 npm run verify
-# 用户：dsh plugin --profile <name> add dsh-qask
-```
+
+1. 按下节更新独立发布仓的 `main` 分支。
+2. 打开 [Publish to npm](https://github.com/CYK16688/dsh-qask/actions/workflows/publish-npm.yml)，点 **Run workflow**，选择 `main` 并输入与 `package.json` 一致的版本。
+3. 勾选 **Publish this version to the npm latest tag** 后运行。GitHub Actions 使用 npm 可信发布。未勾选时，工作流验证打包产物和 OIDC 授权。
+
+用户安装命令为 `dsh plugin --profile desktop add dsh-qask`。
 
 ### B. 独立 GitHub 发布仓（git 安装）
-```sh
-cd dsh-plugin && npm run release
-cd dist-pkg && git init && git add . && git commit -m "dsh-qask 0.1.1"
-git remote add origin https://github.com/CYK16688/dsh-qask.git && git push -u origin main
-# 用户：dsh plugin --profile <name> add github:CYK16688/dsh-qask
-```
-lib/ 已随仓提交，用户机器无需再构建。
+
+在源码的 `dsh-plugin/` 运行 `npm run release`。把生成的 `dist-pkg/` 产物更新到独立发布仓的 `main`，保留发布仓维护的 `.github/`。编译结果 `lib/` 随仓提交。
+
+用户也可以用 `dsh plugin --profile desktop add github:CYK16688/dsh-qask` 安装。
 
 ### C. tarball 离线
 ```sh

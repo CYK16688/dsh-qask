@@ -1,0 +1,58 @@
+.dsh-web-chat__grid { reading-flow: grid-rows; }
+
+.dsh-web-chat__settings {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-inline-size: 0;
+  min-block-size: 0;
+}
+
+.dsh-web-chat__settings-toolbar,
+.dsh-web-chat__site-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+}
+
+.dsh-web-chat__sites {
+  display: grid;
+  gap: 6px;
+  margin: 12px 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.dsh-web-chat__site {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 6px 8px;
+  padding: 7px 8px;
+  border: 1px solid var(--qask-line);
+  border-radius: var(--qask-radius);
+}
+
+.dsh-web-chat__site > label {
+  display: grid;
+  flex: 1 1 96px;
+  gap: 2px;
+  min-inline-size: 0;
+  color: var(--qask-muted);
+  font-size: 12px;
+}
+
+.dsh-web-chat__site > label:nth-child(2) { flex-basis: 180px; }
+.dsh-web-chat__site-controls { margin-inline-start: auto; }
+.dsh-web-chat__site-controls > small { color: var(--qask-muted); }
+
+.dsh-web-chat__pane-status {
+  margin-inline-start: auto;
+  min-inline-size: 0;
+  overflow: hidden;
+  color: var(--qask-muted);
+  font-size: 12px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}

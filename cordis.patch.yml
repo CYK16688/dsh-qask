@@ -1,0 +1,6 @@
+# dsh-qask profile patch: mounts the multi-pane workspace as a normal
+# Loader row. The host half owns sessions / working directories / worktrees;
+# the browser half renders one conversation per pane and a shared composer.
+- insert:
+    - id: multipane
+      name: 'dsh-qask'

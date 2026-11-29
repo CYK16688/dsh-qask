@@ -1,8 +1,8 @@
 {
   "name": "dsh-qask",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "type": "module",
-  "description": "保留主线，邀请多个智能体并行给出方案，对比后选一路继续。",
+  "description": "DeepSeek Harness Desktop 插件。并排打开原生会话，对比同题的回复与改动，或用独立 Git 工作树分工并合入多路提交。也支持 AI 网页多开。",
   "icon": "./icon.svg",
   "license": "AGPL-3.0-or-later",
   "engines": {
@@ -18,7 +18,9 @@
     "NOTICE",
     "COMMERCIAL-LICENSE.md",
     "release-source/",
-    "media/"
+    "media/",
+    "docs/user-guide.md",
+    "docs/release.md"
   ],
   "exports": {
     ".": "./lib/index.js",

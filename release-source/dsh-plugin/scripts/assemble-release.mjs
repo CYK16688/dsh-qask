@@ -6,7 +6,7 @@ const repository = join(root, '..')
 const notices = ['LICENSE', 'NOTICE', 'COMMERCIAL-LICENSE.md']
 const source = join(root, 'release-source')
 const inputs = {
-  'dsh-plugin': ['package.json', 'package-lock.json', 'tsconfig.json', 'cordis.patch.yml', 'icon.svg', 'README.md', 'locale', 'src', 'scripts', 'test'],
+  'dsh-plugin': ['package.json', 'package-lock.json', 'tsconfig.json', 'cordis.patch.yml', 'icon.svg', 'README.md', 'docs/user-guide.md', 'docs/release.md', 'locale', 'src', 'scripts', 'test'],
   'workbench-core': ['package.json', 'src', 'test'],
   'workbench-ui': ['package.json', 'src'],
 }
@@ -31,7 +31,7 @@ await rm(out, { recursive: true, force: true })
 await mkdir(out, { recursive: true })
 const { scripts, ...manifest } = JSON.parse(await readFile(join(root, 'package.json'), 'utf8'))
 await writeFile(join(out, 'package.json'), JSON.stringify(manifest, null, 2) + '\n')
-for (const name of ['cordis.patch.yml', 'icon.svg', 'README.md', ...notices, 'lib', 'locale', 'media', 'release-source']) {
+for (const name of ['cordis.patch.yml', 'icon.svg', 'README.md', 'docs/user-guide.md', 'docs/release.md', ...notices, 'lib', 'locale', 'media', 'release-source']) {
   await cp(join(root, name), join(out, name), { recursive: true })
 }
 console.log('dist-pkg ready (standalone package root)')

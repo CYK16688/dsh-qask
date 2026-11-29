@@ -1,8 +1,8 @@
 {
   "name": "dsh-qask",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "type": "module",
-  "description": "DeepSeek Harness Desktop 插件。并排打开原生会话，对比同题的回复与改动，或用独立 Git 工作树分工并合入多路提交。也支持 AI 网页多开。",
+  "description": "「请外援」是 DeepSeek Harness Desktop 的多模型工作台，可以把同一项目的不同模块分给多个模型并行开发，完成后按需合入提交，也可以把同一个问题交给不同模型，比较各自的方案后更快选定做法，还能同屏使用多个 AI 网站，一次输入、对照回答。",
   "icon": "./icon.svg",
   "license": "AGPL-3.0-or-later",
   "engines": {
@@ -68,7 +68,7 @@
   ],
   "scripts": {
     "test": "npm run build && node scripts/test-isolated.mjs test/*.mjs",
-    "build": "tsc -p tsconfig.json && node scripts/build.mjs",
+    "build": "npm run sync:metadata && tsc -p tsconfig.json && node scripts/build.mjs",
     "install:desktop": "npm run build && node scripts/install-desktop.mjs",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test:portability": "node --test ../workbench-core/test/portability-guard.mjs",
@@ -76,7 +76,8 @@
     "pack": "npm pack",
     "prepack": "npm run verify && node scripts/assemble-release.mjs --prepare",
     "dist:check": "npm run build && node -e \"const fs=require('fs');const need=['lib/index.js','lib/dsh-client.js','cordis.patch.yml','icon.svg'];const miss=need.filter(f=>!fs.existsSync(f));if(miss.length){console.error('missing',miss);process.exit(1)}console.log('dist OK: '+need.length+' required files present');\"",
-    "release": "npm run verify && node scripts/assemble-release.mjs"
+    "release": "npm run verify && node scripts/assemble-release.mjs",
+    "sync:metadata": "node scripts/sync-metadata.mjs"
   },
   "devDependencies": {
     "@types/node": "18.19.130",

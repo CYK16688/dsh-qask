@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "Qask",
-    "description": "Invite agents to work in parallel, compare results, and choose how to continue."
+    "description": "Qask lets multiple AI models work in parallel in DeepSeek Harness Desktop. Assign different parts of the same project and merge the commits you need, ask several models the same question to compare approaches, or open AI sites side by side to ask once and compare answers."
   },
   "messages": {
     "\n\n（后续内容见结果卡原始回复）": "\n\n(For follow-up, see original response to the outcome card)",

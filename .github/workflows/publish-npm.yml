@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: Version in package.json (for example, 0.1.1)
+        description: Version in package.json
         required: true
         type: string
       publish:
@@ -54,6 +54,7 @@ jobs:
           test -f cordis.patch.yml
           test -f LICENSE
           test -f release-source/dsh-plugin/package.json
+          node release-source/dsh-plugin/scripts/sync-metadata.mjs --check-distribution .
           node --check lib/dsh-client.js
           node --input-type=module <<'JS'
           import assert from 'node:assert/strict';

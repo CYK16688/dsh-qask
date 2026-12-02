@@ -16,6 +16,13 @@ type Session = {
   connection?: 'connected' | 'disconnected'
   teamMember?: boolean
 }
+type SessionRead = Omit<Session, 'events'> & { historyRevision: string; events?: Session['events'] }
+
+const TranscriptHistory = React.memo(function TranscriptHistory({ events }: { events?: Session['events'] }) {
+  return events?.map(({ seq, role, text }) => <div key={seq} className={'message ' + role}>
+    {role === 'tool' ? <details><summary>工具结果</summary>{text}</details> : text}
+  </div>)
+})
 
 function modelKey(model?: Model) {
   return model ? JSON.stringify([model.provider, model.model]) : ''
@@ -44,15 +51,32 @@ function Conversation({ sessionId, onReady, layoutManaged, taskModelManaged }: {
   const [error, setError] = useState('')
   const [readError, setReadError] = useState('')
   const end = useRef<HTMLDivElement>(null)
+  const readSequence = useRef(0)
+  const acceptedSequence = useRef(0)
+  const history = useRef<{ revision: string; events: Session['events'] } | undefined>(undefined)
   const loaded = session !== undefined
-  const refresh = () => value<Session>('api/session/get', { sessionId })
+  const read = useCallback(async (signal?: AbortSignal) => {
+    const sequence = ++readSequence.current
+    const snapshot = await value<SessionRead>('api/session/get', { sessionId, historyRevision: history.current?.revision }, signal)
+    return { sequence, snapshot }
+  }, [sessionId])
+  const publish = useCallback(({ sequence, snapshot }: Awaited<ReturnType<typeof read>>) => {
+    if (sequence < acceptedSequence.current) return
+    const { historyRevision, events, ...state } = snapshot
+    if (events) history.current = { revision: historyRevision, events }
+    const transcript = history.current
+    // An overlapping read may have advanced the history since this request started.
+    if (!transcript || transcript.revision !== historyRevision) return
+    acceptedSequence.current = sequence
+    setSession({ ...state, events: transcript.events })
+    setReadError('')
+  }, [])
   useEffect(() => {
     if (loaded) onReady?.()
   }, [loaded, onReady])
   useEffect(() => {
     const controller = new AbortController()
-    const stopPoll = pollWhileVisible(700, signal => value<Session>('api/session/get', { sessionId }, signal),
-      next => { setSession(next); setReadError('') },
+    const stopPoll = pollWhileVisible(700, read, publish,
       failure => setReadError(failure instanceof Error && failure.name !== 'TimeoutError'
         ? failure.message : '暂时无法刷新会话。'))
     void loadModels().then((rows) => { if (!controller.signal.aborted) setModels(rows) })
@@ -61,7 +85,7 @@ function Conversation({ sessionId, onReady, layoutManaged, taskModelManaged }: {
       controller.abort()
       stopPoll()
     }
-  }, [sessionId])
+  }, [read, publish])
   useEffect(() => {
     const scroller = end.current?.parentElement
     if (scroller && scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 160) {
@@ -74,7 +98,7 @@ function Conversation({ sessionId, onReady, layoutManaged, taskModelManaged }: {
     setError('')
     try {
       await action()
-      setSession(await refresh())
+      publish(await read())
     } catch (error) { setError(error.message) }
     finally { setPending(false) }
   }
@@ -111,9 +135,7 @@ function Conversation({ sessionId, onReady, layoutManaged, taskModelManaged }: {
       {running && <button aria-label="停止生成" onClick={() => void value('api/session/stop', { sessionId }).catch((error) => setError(error.message))}>停止生成</button>}
     </div>
     <div className="transcript" aria-label="消息记录">
-      {session?.events.map(({ seq, role, text }) => <div key={seq} className={'message ' + role}>
-        {role === 'tool' ? <details><summary>工具结果</summary>{text}</details> : text}
-      </div>)}
+      <TranscriptHistory events={session?.events} />
       {session?.streaming && <div className="message assistant">{session.streaming}</div>}
       <div ref={end} />
     </div>

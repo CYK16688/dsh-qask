@@ -228,11 +228,27 @@ function treeEntries(data: Buffer): Map<string, { mode: FileMode; oid: string }>
   return entries
 }
 
-export async function readComparisonRepositoryIdentity(cwd: string): Promise<string> {
-  const directory = await realpath(await gitLine(cwd, ['rev-parse', '--path-format=absolute', '--git-common-dir']))
+async function commonDirectoryIdentity(path: string): Promise<string> {
+  const directory = await realpath(path)
   const info = await lstat(directory, { bigint: true })
   if (!info.isDirectory()) throw new Error('无法确认 Git 公共目录')
   return createHash('sha256').update(JSON.stringify([directory, String(info.dev), String(info.ino)])).digest('hex')
+}
+
+export async function readComparisonRepositoryIdentity(cwd: string): Promise<string> {
+  return commonDirectoryIdentity(await gitLine(cwd, ['rev-parse', '--path-format=absolute', '--git-common-dir']))
+}
+
+async function snapshotRepository(root: string, ref: string): Promise<{head: string; format: ObjectFormat; repositoryIdentity: string}> {
+  const [format, shallow, ...details] = (await gitLine(root, ['rev-parse', '--show-object-format',
+    '--is-shallow-repository', '--path-format=absolute', '--git-common-dir',
+    '--verify', '--end-of-options', ref + '^{commit}'])).split('\n')
+  if (format !== 'sha1' && format !== 'sha256') throw new Error('Unsupported Git object format: ' + format)
+  if (shallow === 'true') throw new Error('Shallow repositories are unsupported in comparison snapshots')
+  const head = details.pop()
+  if (!head || !isOid(head, format)) throw new Error('无法确认 Git 提交')
+  const repositoryIdentity = await commonDirectoryIdentity(details.join('\n'))
+  return {head, format, repositoryIdentity}
 }
 
 async function sourceDirectory(cwd: string): Promise<{ repoRoot: string; cwdRelative: string }> {
@@ -246,17 +262,12 @@ async function sourceDirectory(cwd: string): Promise<{ repoRoot: string; cwdRela
 
 async function sourceInventory(cwd: string): Promise<SourceInventory> {
   const { repoRoot, cwdRelative } = await sourceDirectory(cwd)
-  const [head, branch, format, shallow, index, others, repositoryIdentity] = await Promise.all([
-    gitLine(repoRoot, ['rev-parse', '--verify', 'HEAD^{commit}']),
+  const [{head, format, repositoryIdentity}, branch, index, others] = await Promise.all([
+    snapshotRepository(repoRoot, 'HEAD'),
     gitLine(repoRoot, ['rev-parse', '--symbolic-full-name', 'HEAD']),
-    gitLine(repoRoot, ['rev-parse', '--show-object-format']),
-    gitLine(repoRoot, ['rev-parse', '--is-shallow-repository']),
     git(repoRoot, ['ls-files', '-v', '--stage', '-z']),
     git(repoRoot, ['ls-files', '--others', '--exclude-standard', '-z'], { includeUserConfig: true }),
-    readComparisonRepositoryIdentity(repoRoot),
   ])
-  if (format !== 'sha1' && format !== 'sha256') throw new Error('Unsupported Git object format: ' + format)
-  if (shallow === 'true') throw new Error('Shallow repositories are unsupported in comparison snapshots')
   const base = treeEntries((await git(repoRoot, ['ls-tree', '-r', '-z', head])).output)
   const tracked = gitRecords(index.output).map((record) => {
     const match = /^([A-Z]) (\d+) [a-f0-9]+ ([0-3])\t([\s\S]+)$/i.exec(record)
@@ -310,7 +321,7 @@ async function safeSymlink(root: string, file: string, data: Buffer): Promise<st
   return target
 }
 
-async function readSourceFile(root: string, path: string): Promise<{ mode: FileMode; data: Buffer } | undefined> {
+async function locateSourceFile(root: string, path: string): Promise<{absolute: string; stat: Stats} | undefined> {
   const components = path.split('/')
   const absolute = join(root, path)
   let directory = root
@@ -321,18 +332,25 @@ async function readSourceFile(root: string, path: string): Promise<{ mode: FileM
     if (!parent?.isDirectory()) return undefined
   }
 
-  const before = await existingStat(absolute)
-  if (before === undefined || before.isDirectory()) return undefined
-  if (before.size > comparisonSnapshotLimits.fileBytes) {
+  const stat = await existingStat(absolute)
+  if (stat === undefined || stat.isDirectory()) return undefined
+  if (stat.size > comparisonSnapshotLimits.fileBytes) {
     throw new Error('File exceeds the comparison snapshot size limit: ' + path)
   }
+  if (!stat.isFile() && !stat.isSymbolicLink()) throw new Error('Unsupported file type in comparison snapshot: ' + path)
+  return {absolute, stat}
+}
+
+async function readSourceFile(root: string, path: string, {absolute, stat: before}: {absolute: string; stat: Stats}):
+  Promise<{ mode: FileMode; data: Buffer }> {
   if (before.isSymbolicLink()) {
     const data = await readlink(absolute, { encoding: 'buffer' })
     await safeSymlink(root, absolute, data)
-    if (!sameStat(before, await lstat(absolute))) throw changedWhileReading(path)
+    if (!sameStat(before, await lstat(absolute)) || !contains(root, await realpath(dirname(absolute)))) {
+      throw changedWhileReading(path)
+    }
     return { mode: '120000', data }
   }
-  if (!before.isFile()) throw new Error('Unsupported file type in comparison snapshot: ' + path)
   const file = await open(absolute, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
   try {
     if (!sameStat(before, await file.stat())) throw changedWhileReading(path)
@@ -350,6 +368,31 @@ async function readSourceFile(root: string, path: string): Promise<{ mode: FileM
     return { mode: before.mode & 0o100 ? '100755' : '100644', data: data.subarray(0, count) }
   } finally {
     await file.close()
+  }
+}
+
+async function* readSourceFiles(root: string, paths: readonly string[]) {
+  // Keep one large file's worth of buffers, even when several windows inspect snapshots.
+  const readBatchSize = 4
+  const byteBudget = comparisonSnapshotLimits.fileBytes + 1
+  for (let offset = 0; offset < paths.length; offset += readBatchSize) {
+    const batch = await Promise.all(paths.slice(offset, offset + readBatchSize).map(async path =>
+      ({path, file: await locateSourceFile(root, path)})))
+    const read = ({path, file}: typeof batch[number]) => file
+      ? readSourceFile(root, path, file).then(contents => ({path, contents}))
+      : {path, contents: undefined}
+    let start = 0
+    let bytes = 0
+    for (let end = 0; end < batch.length; end++) {
+      const size = (batch[end].file?.stat.size ?? 0) + 1
+      if (bytes + size > byteBudget) {
+        yield* await Promise.all(batch.slice(start, end).map(read))
+        start = end
+        bytes = 0
+      }
+      bytes += size
+    }
+    yield* await Promise.all(batch.slice(start).map(read))
   }
 }
 
@@ -386,8 +429,7 @@ async function scanSource(source: SourceInventory, selection: readonly string[] 
   const files: SnapshotFile[] = []
   const normalized = new Map<string, SnapshotFile>()
   let total = 0
-  for (const path of paths) {
-    const contents = await readSourceFile(source.repoRoot, path)
+  for await (const {path, contents} of readSourceFiles(source.repoRoot, paths)) {
     if (!contents) {
       if (selected.has(path)) throw new Error('Selected path is not a supported untracked file: ' + path)
       continue
@@ -681,10 +723,7 @@ async function committedWorkbenchFiles(repoRoot: string, cwdRelative: string, he
 /** Check the same committed inventory used by preparation without pinning or writing a snapshot. */
 export async function assertCommittedWorkbenchCompatibility(repoRoot: string, cwdRelative: string, head: string): Promise<void> {
   try {
-    const [format, shallow] = await Promise.all([
-      gitLine(repoRoot, ['rev-parse', '--show-object-format']),
-      gitLine(repoRoot, ['rev-parse', '--is-shallow-repository']),
-    ])
+    const [format, shallow] = (await gitLine(repoRoot, ['rev-parse', '--show-object-format', '--is-shallow-repository'])).split('\n')
     if (format !== 'sha1' && format !== 'sha256') throw new Error('Unsupported Git object format')
     if (shallow === 'true') {
       throw new ComparisonError('workspace-git-shallow', '这个项目是浅克隆。请先补齐 Git 历史（git fetch --unshallow），再打开工作台。')
@@ -705,15 +744,7 @@ export async function assertCommittedWorkbenchCompatibility(repoRoot: string, cw
 export async function captureCommittedComparisonSnapshot(cwd: string, {id, ref = 'HEAD'}: {id?: string; ref?: string} = {}): Promise<ComparisonSnapshot> {
   if (id !== undefined) validateId(id)
   const { repoRoot, cwdRelative } = await sourceDirectory(cwd)
-  const revision = ['rev-parse', '--verify', '--end-of-options', ref + '^{commit}']
-  const [head, format, shallow, repositoryIdentity] = await Promise.all([
-    gitLine(repoRoot, revision),
-    gitLine(repoRoot, ['rev-parse', '--show-object-format']),
-    gitLine(repoRoot, ['rev-parse', '--is-shallow-repository']),
-    readComparisonRepositoryIdentity(repoRoot),
-  ])
-  if (format !== 'sha1' && format !== 'sha256') throw new Error('Unsupported Git object format: ' + format)
-  if (shallow === 'true') throw new Error('Shallow repositories are unsupported in comparison snapshots')
+  const {head, format, repositoryIdentity} = await snapshotRepository(repoRoot, ref)
   await assertCommittedWorkbenchDirectory(repoRoot, cwdRelative, head)
   const digest = createHash('sha256').update(JSON.stringify([repoRoot, repositoryIdentity, cwdRelative, head, format])).digest('hex')
   const snapshotId = id ?? `committed-${digest}`
@@ -722,7 +753,8 @@ export async function captureCommittedComparisonSnapshot(cwd: string, {id, ref =
     const archive = await vault(store, format)
     try { await git(archive, ['cat-file', '-e', head + '^{commit}']) }
     catch { await fetchCommit(archive, repoRoot, head) }
-    if (await gitLine(repoRoot, revision) !== head || await readComparisonRepositoryIdentity(repoRoot) !== repositoryIdentity) {
+    const current = await snapshotRepository(repoRoot, ref)
+    if (current.head !== head || current.repositoryIdentity !== repositoryIdentity) {
       throw new Error('固定共同起点期间，主线提交或仓库发生变化。')
     }
     await git(archive, ['update-ref', 'refs/dsh-comparison/commits/' + head, head])

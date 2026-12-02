@@ -121,7 +121,6 @@
 .dsh-comparison__project-popover .dsh-comparison__workspace input { width: 100%; box-sizing: border-box; }
 
 .dsh-comparison__options,
-.dsh-comparison__route-switch,
 .dsh-comparison__batch-line,
 .dsh-comparison__workspace,
 .dsh-comparison__results-toolbar,
@@ -133,14 +132,12 @@
   min-width: 0;
 }
 
-.dsh-comparison__route-switch [aria-pressed='true'],
 .dsh-comparison__history [aria-current='true'] {
   color: var(--qask-accent);
   background: var(--qask-hover);
 }
 
 .dsh-comparison__batch-line,
-.dsh-comparison__route-switch,
 .dsh-comparison__history {
   flex: none;
   padding: 4px 12px;
@@ -814,6 +811,8 @@ dialog.dsh-comparison__settings-modal::backdrop { background: var(--qask-backdro
   width: 100%;
   padding-inline: 10px;
   font-size: 13px;
+  text-align: start;
+  white-space: normal;
 }
 .dsh-comparison__settings-navigation [aria-current='page'] {
   color: var(--qask-text);
@@ -832,11 +831,12 @@ dialog.dsh-comparison__settings-modal::backdrop { background: var(--qask-backdro
   padding: 18px 22px;
   scrollbar-gutter: stable;
 }
-.dsh-comparison__settings-section + .dsh-comparison__settings-section {
+.dsh-comparison__settings-section + :is(.dsh-comparison__settings-section, .dsh-comparison__settings-preset-section) {
   margin-block-start: 18px;
   padding-block-start: 16px;
   border-block-start: 1px solid var(--qask-line);
 }
+.dsh-comparison__settings-preset-section { scroll-margin-block-start: 12px; }
 .dsh-comparison__settings-section-title {
   margin: 0 0 10px;
   color: var(--qask-text);
@@ -844,8 +844,16 @@ dialog.dsh-comparison__settings-modal::backdrop { background: var(--qask-backdro
   font-weight: 600;
   line-height: 1.4;
 }
-.dsh-comparison__settings-note,
-.dsh-comparison__settings-preset-summary {
+.dsh-comparison__settings-section-heading {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  margin-block-end: 10px;
+}
+.dsh-comparison__settings-section-heading > h3 { margin: 0; }
+.dsh-comparison__settings-note {
   margin: 0;
   color: var(--qask-muted);
   font-size: 12px;
@@ -855,7 +863,7 @@ dialog.dsh-comparison__settings-modal::backdrop { background: var(--qask-backdro
 .dsh-comparison__settings-group,
 .dsh-comparison__settings-preset {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-columns: minmax(0, 1fr);
   align-items: start;
   gap: 12px;
 }
@@ -869,6 +877,21 @@ dialog.dsh-comparison__settings-modal::backdrop { background: var(--qask-backdro
 .dsh-comparison__settings-section .dsh-comparison__settings-group label:not(.dsh-comparison__check) {
   color: var(--qask-text);
 }
+.dsh-comparison__settings-row {
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  align-items: center;
+  min-height: 32px;
+}
+.dsh-comparison__settings-row .dsh-comparison__settings-note { display: block; margin-top: 4px; }
+.dsh-comparison__settings-linked {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  color: var(--qask-muted);
+  font-size: 12px;
+}
 .dsh-comparison__settings-group .dsh-multipane__field { width: 100%; font-size: 13px; }
 .dsh-comparison__settings-preset-toolbar,
 .dsh-comparison__settings-preset,
@@ -876,7 +899,6 @@ dialog.dsh-comparison__settings-modal::backdrop { background: var(--qask-backdro
 .dsh-comparison__settings-wide,
 .dsh-comparison__settings-model-controls,
 .dsh-comparison__settings-checks,
-.dsh-comparison__settings-preset-summary,
 .dsh-comparison__settings-group > .dsh-comparison__check,
 .dsh-comparison__settings-preset > fieldset,
 .dsh-comparison__slot-note { grid-column: 1 / -1; }
@@ -901,7 +923,6 @@ dialog.dsh-comparison__settings-modal::backdrop { background: var(--qask-backdro
   overflow: visible;
 }
 .dsh-comparison__settings-preset {
-  grid-template-columns: repeat(3, minmax(0, 1fr));
   padding-top: 12px;
   border-top: 1px solid var(--qask-line);
 }
@@ -915,7 +936,6 @@ dialog.dsh-comparison__settings-modal::backdrop { background: var(--qask-backdro
   font-size: 12px;
   font-weight: 600;
 }
-.dsh-comparison__settings-preset > label:last-child { grid-column: 1 / -1; }
 .dsh-comparison__settings-actions,
 .dsh-comparison__settings-preset-toolbar {
   display: flex;
@@ -966,14 +986,13 @@ dialog.dsh-comparison__settings-modal::backdrop { background: var(--qask-backdro
   .dsh-comparison__settings-navigation > button { width: auto; flex: none; padding-inline: 8px; }
   .dsh-comparison__settings-fields,
   .dsh-comparison__settings-body > .dsh-comparison__settings-fields { padding: 12px; }
-  .dsh-comparison__settings-section + .dsh-comparison__settings-section {
+  .dsh-comparison__settings-section + :is(.dsh-comparison__settings-section, .dsh-comparison__settings-preset-section) {
     margin-block-start: 14px;
     padding-block-start: 12px;
   }
 }
 @media (max-width: 480px) {
-  .dsh-comparison__settings-group,
-  .dsh-comparison__settings-preset { grid-template-columns: minmax(0, 1fr); }
+  .dsh-comparison__settings-row { grid-template-columns: minmax(0, 1fr); }
 }
 
 .dsh-comparison__question {
@@ -1067,11 +1086,6 @@ dialog.dsh-comparison__settings-modal::backdrop { background: var(--qask-backdro
   min-height: 0;
   display: flex;
   flex-direction: column;
-}
-
-.dsh-comparison__route-switch {
-  overflow-x: auto;
-  flex-wrap: nowrap;
 }
 
 .dsh-comparison__workspace label {
@@ -1805,12 +1819,6 @@ dialog.dsh-comparison__selection-dialog::backdrop { background: var(--qask-backd
 .dsh-comparison__merge-receipt strong { color: var(--qask-text); font-weight: 500; }
 .dsh-comparison__merge-receipt code { overflow-wrap: anywhere; }
 .dsh-comparison__merge-receipt [data-status='failed'] { color: var(--qask-danger); }
-.dsh-comparison__settings-fields > details > summary {
-  padding-block: 10px;
-  cursor: pointer;
-  font-weight: 500;
-}
-
 .dsh-comparison__retained-preparations { padding: 8px 12px; font: var(--qask-font-small); }
 .dsh-comparison__retained-preparations summary { cursor: pointer; }
 .dsh-comparison__retained-preparations > div { display: flex; align-items: center; gap: 8px; padding-block-start: 6px; }

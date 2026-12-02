@@ -10,7 +10,7 @@ import { ownsSession, workbenchMembers, workbenchGroup, workbenchTitleLine, work
 import type { ComparisonNative } from './host.js'
 
 export interface ReadModelContext {
-  store: { read(): Promise<ComparisonDatabase> }
+  store: { readMetadata(): Promise<ComparisonDatabase> }
   native: Pick<ComparisonNative, 'readOwnEvents' | 'allowComparisonSource'>
   /** Archived session ids, from the host registry. */
   archivedSessionIds(): ReadonlySet<string>
@@ -36,7 +36,7 @@ export async function listWorkbenches(ctx: ReadModelContext, sourceSessionId: st
   runs: ComparisonListEntry[]; continuationSessionId?: string; continuationRunId?: string
 }> {
   if (!includeDrafts) await ctx.conversationSettled()
-  const db = await ctx.store.read()
+  const db = await ctx.store.readMetadata()
   const parent = db.runs.find(r => r.routes.some(c => ownsSession(c, sourceSessionId)))
   const taskId = parent?.taskId ?? sourceSessionId
   const related = db.runs.filter(r => !r.archivedAt && (entry === 'standalone' ? r.entry === 'standalone' :
@@ -71,7 +71,7 @@ export async function listWorkbenchGroups(ctx: ReadModelContext, cwd?: string, s
   const projects = await ctx.workspaceProjects()
   const workspaceIds = new Map<string, string | undefined>()
   const groups: WorkbenchGroup[] = []
-  const db = await ctx.store.read()
+  const db = await ctx.store.readMetadata()
   for (const run of db.runs) {
     if (archiveFilter !== 'all' && Boolean(run.archivedAt) !== (archiveFilter === 'archived')) continue
     if (directory && run.sourceCwd !== directory && run.sourceCwd !== canonicalDirectory &&

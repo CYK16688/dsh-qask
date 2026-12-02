@@ -110,13 +110,29 @@ test('the DSH bundle follows the active locale for startup and diagnostics and p
     assert.deepEqual(structuredClone(parseReply(contentReply, 200)), {
       ok: true, value: { ...userContent, notice: 'Window not found.' },
     })
+    const mergedNotice = parseReply(JSON.stringify({ok: true, value: {
+      notice: 'Git 已合入，暂时无法确认对话接续。请核对合入回执。',
+    }}), 200).value.notice
+    assert.equal(mergedNotice, 'Changes were merged. Could not confirm whether the conversation resumed. Check the merge record.')
+    const userTitles = ['窗口 1', '主线', '原主线', '自定义 · 恢复', '2 窗口工作台']
     const generated = structuredClone(parseReply(JSON.stringify({ ok: true, value: {
-      title: '窗口 1',
-      mainline: { title: '原主线' },
+      title: '2 窗口工作台', generatedTitle: true,
+      mainline: { title: '原主线', generatedTitle: true },
+      windows: [
+        { title: '窗口 1', generatedTitle: true },
+        { title: '窗口 1 · 恢复', generatedTitle: { suffix: 'restored', base: true } },
+        { title: '主线 · 恢复', generatedTitle: { suffix: 'restored' } },
+        { title: '窗口 1 · 旧工作树', generatedTitle: { suffix: 'old-worktree' } },
+      ],
+      custom: userTitles.map(title => ({ title })),
       note: '主线上下文尚未保存，请重新核对。其他窗口已保留。',
     } }), 200)).value
-    assert.equal(generated.title, 'Window 1')
+    assert.equal(generated.title, '2-window workbench')
     assert.equal(generated.mainline.title, 'Original mainline')
+    assert.deepEqual(generated.windows.map(({title}) => title),
+      ['Window 1', 'Window 1 · Restore', '主线 · Restore', '窗口 1 old worktree'])
+    assert.deepEqual(generated.custom.map(({title}) => title), userTitles,
+      'custom and legacy titles without title provenance stay unchanged')
     assert.equal(generated.note, 'The mainline context has not yet been saved. Please recheck. Other windows are saved.')
     const project = visibleNodes(english).find(node => node.type === 'button' && node.props.className?.includes('dsh-comparison__project-trigger'))
     assert.ok(project)

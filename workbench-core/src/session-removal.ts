@@ -62,8 +62,9 @@ export function workbenchDeletionScope(db: ComparisonDatabase, run: ComparisonRu
   const managedBranches = [...new Set([...run.routes.filter(route => !route.purgedBranchRemoved).map(route => route.allocatedWorktree),
     ...run.retainedWorktrees?.filter(worktree => !worktree.purgedBranchRemoved).map(worktree => worktree.allocation) ?? []].flatMap(allocation =>
       allocation?.linked?.ready && allocation.createdBranch === allocation.branch ? [allocation.branch] : []))].sort()
+  const {title, generatedTitle} = workbenchGroup(run, workbenchMembers(run, new Set()))
   return {
-    title: workbenchGroup(run, workbenchMembers(run, new Set())).title,
+    title, generatedTitle,
     sessionIds: [...exclusive].sort(), preservedSessionIds: [...preserved], directories: [...directories].filter(Boolean),
     confirmedSessions: run.workbenchDeletion ?? [], managedBranches,
     isShared,

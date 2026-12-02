@@ -2,17 +2,18 @@ import { createHash } from 'node:crypto'
 import { lstat, readFile, readdir, realpath } from 'node:fs/promises'
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { withTargetWorktreeLock } from './comparison-apply.js'
-import { assertManagedRouteUnused } from './comparison-cleanup.js'
+import { assertManagedRouteUnused, readCleanupEntries } from './comparison-cleanup.js'
 import { ComparisonError } from './comparison-helpers.js'
 import { liveCheckoutOptions, withoutCheckoutFilters } from './git-checkout.js'
 import { runGit, runGitText } from './safe-git.js'
-import { gitWorktreeRoot } from './worktree.js'
+import { gitWorktreeRoot, type WorktreeInfo } from './worktree.js'
 import { durableWorktreeDirectoryIdentity } from './worktree-identity.js'
 
 interface RegisteredCheckout {
   path: string
   head?: string
   ref?: string
+  bare: boolean
   locked: boolean
   prunable: boolean
 }
@@ -60,7 +61,7 @@ async function readLocalGitHeads(gitDir: string): Promise<string[]> {
   return reads.flat()
 }
 
-async function registeredCheckouts(root: string): Promise<RegisteredCheckout[]> {
+export async function registeredCheckouts(root: string): Promise<RegisteredCheckout[]> {
   const raw = await runGit(root, ['worktree', 'list', '--porcelain', '-z'], liveCheckoutOptions)
   const decoded = new TextDecoder('utf-8', {fatal: true}).decode(raw)
   return decoded.split('\0\0').flatMap(entry => {
@@ -68,7 +69,7 @@ async function registeredCheckouts(root: string): Promise<RegisteredCheckout[]> 
     const field = (prefix: string) => fields.find(value => value.startsWith(prefix))?.slice(prefix.length)
     const path = field('worktree ')
     if (path === undefined) return []
-    return [{path, head: field('HEAD '), ref: field('branch '),
+    return [{path, head: field('HEAD '), ref: field('branch '), bare: fields.includes('bare'),
       locked: fields.some(value => value === 'locked' || value.startsWith('locked ')),
       prunable: fields.some(value => value === 'prunable' || value.startsWith('prunable '))}]
   })
@@ -79,17 +80,54 @@ function independentCheckout(path: string, primary: string, project: string): bo
     !path.split(sep).includes('.qask-recycle')
 }
 
-/** List Git's linked directories without using workspace ownership records. */
-export async function gitWorktreeRemovalTargets(projectDirectory: string, matches = (_path: string) => true):
-  Promise<Array<{path: string; branch?: string}>> {
+/** Read display entries and deletion candidates from the same live Git listing. */
+export async function gitWorktreeChooserEntries(project: string): Promise<{worktrees: WorktreeInfo[]; removalPaths: Set<string>}> {
+  const entries = await registeredCheckouts(project)
+  const paths = await Promise.all(entries.map(tree => realpath(tree.path).catch(() => undefined)))
+  const primary = paths[0] ?? entries[0]?.path
+  const worktrees: WorktreeInfo[] = []
+  const removalPaths = new Set<string>()
+  for (const [index, tree] of entries.entries()) {
+    const path = paths[index]
+    if (!path) continue
+    if (!tree.bare && !tree.prunable && !path.split(sep).includes('.qask-recycle')) {
+      const branch = tree.ref?.startsWith('refs/heads/') ? tree.ref.slice('refs/heads/'.length) : ''
+      worktrees.push({path, branch})
+    }
+    if (index > 0 && primary && path === tree.path && independentCheckout(path, primary, project)) {
+      removalPaths.add(path)
+    }
+  }
+  return {worktrees, removalPaths}
+}
+
+async function readCheckoutGroup(projectDirectory: string) {
   const project = await gitWorktreeRoot(projectDirectory)
-  const [primary, ...trees] = await registeredCheckouts(project)
-  if (!primary) return []
-  const primaryPath = await realpath(primary.path).catch(() => primary.path)
-  const targets = await Promise.all(trees.filter(tree => matches(tree.path)).map(async tree => independentCheckout(tree.path, primaryPath, project) &&
-    await realpath(tree.path).catch(() => undefined) === tree.path
-    ? {path: tree.path, branch: tree.ref?.slice('refs/heads/'.length)} : undefined))
-  return targets.filter((target): target is NonNullable<typeof target> => target !== undefined)
+  const registered = await registeredCheckouts(project)
+  const [primary, ...trees] = registered
+  const primaryPath = primary && await realpath(primary.path).catch(() => primary.path)
+  return {project, primaryPath, trees, registered}
+}
+
+type CheckoutGroup = Awaited<ReturnType<typeof readCheckoutGroup>>
+
+/** Find removal candidates from one Git registration listing for the current preview. */
+export function createGitWorktreeRemovalLookup(projectDirectory: string) {
+  let registrations: Promise<CheckoutGroup> | undefined
+  const group = () => registrations ??= readCheckoutGroup(projectDirectory)
+  async function find(matches: (path: string) => boolean) {
+    const observed = await group()
+    const {project, primaryPath, trees} = observed
+    if (!primaryPath) return []
+    const targets = await Promise.all(trees.filter(tree => matches(tree.path)).map(async tree =>
+      independentCheckout(tree.path, primaryPath, project) &&
+      await realpath(tree.path).catch(() => undefined) === tree.path
+        ? {path: tree.path, branch: tree.ref?.slice('refs/heads/'.length),
+          inspect: () => inspectRemovalCandidate(projectDirectory, tree.path, observed)} : undefined))
+    return targets.filter((target): target is NonNullable<typeof target> => target !== undefined)
+  }
+  return {find, registrations: async () => (await group()).registered,
+    inspect: async (path: string) => inspectRemovalCandidate(projectDirectory, path, await group())}
 }
 
 async function directory(path: string, allowSticky = false) {
@@ -119,10 +157,8 @@ async function inventory(root: string, device: bigint) {
       (names.includes('HEAD') && names.includes('objects') && (names.includes('refs') || names.includes('reftable'))))) {
       throw new Error('工作树中包含另一个 Git 仓库。')
     }
-    for (const name of names) {
-      if (path === root && name === '.git') continue
-      const entry = join(path, name)
-      const stat = await lstat(entry, {bigint: true})
+    const candidates = path === root ? names.filter(name => name !== '.git') : names
+    for await (const {path: entry, stat} of readCleanupEntries(path, candidates)) {
       if (++entries > 200_000) throw new Error('工作树文件太多，暂无法核对删除范围。')
       if (stat.dev !== device) throw new Error('工作树中有其他文件系统挂载。')
       if (!stat.isDirectory() && !stat.isSymbolicLink() && (!stat.isFile() || stat.nlink !== 1n)) {
@@ -138,10 +174,8 @@ async function inventory(root: string, device: bigint) {
   return {bytes, files, inventoryHash: digest.digest('hex')}
 }
 
-async function inspectCheckoutGitState(projectDirectory: string, path: string) {
-  const project = await gitWorktreeRoot(projectDirectory)
-  const [primary, ...trees] = await registeredCheckouts(project)
-  const primaryPath = primary && await realpath(primary.path).catch(() => primary.path)
+async function inspectCheckoutGitState(projectDirectory: string, path: string, observed?: CheckoutGroup) {
+  const {project, primaryPath, trees} = observed ?? await readCheckoutGroup(projectDirectory)
   const found = trees.filter(tree => tree.path === path)
   if (!primaryPath || !independentCheckout(path, primaryPath, project) || found.length !== 1) {
     throw new Error('此目录不是可删除的独立 Git 工作树。')
@@ -151,16 +185,26 @@ async function inspectCheckoutGitState(projectDirectory: string, path: string) {
   if (tree.prunable) throw new Error('Git 的工作树登记与目录不一致，请先修复。')
   if (!tree.head || !commitId.test(tree.head)) throw new Error('无法核对工作树的 Git 提交。')
 
-  const [stat, parent, gitFile, commonPath, checkoutCommonPath, gitDir, head] = await Promise.all([
+  const [stat, parent, gitFile, commonPath, checkoutCommonAndHead, gitDir, checkoutRoot, sourceRoot, symbolicHead] = await Promise.all([
     directory(path), directory(dirname(path), true), lstat(join(path, '.git')),
     runGitText(project, ['rev-parse', '--path-format=absolute', '--git-common-dir']),
-    runGitText(path, ['rev-parse', '--path-format=absolute', '--git-common-dir']),
+    runGitText(path, ['rev-parse', '--path-format=absolute', '--git-common-dir', '--verify', '--end-of-options', 'HEAD^{commit}']),
     runGitText(path, ['rev-parse', '--absolute-git-dir']),
-    runGitText(path, ['rev-parse', '--verify', 'HEAD^{commit}']),
+    gitWorktreeRoot(path),
+    observed ? gitWorktreeRoot(projectDirectory) : project,
+    runGitText(path, ['symbolic-ref', '--quiet', '--no-recurse', 'HEAD']).catch(error => {
+      if (error.code === 1) return undefined
+      throw error
+    }),
   ])
-  const common = await realpath(commonPath)
-  if (!gitFile.isFile() || gitDir !== await realpath(gitDir) || await realpath(checkoutCommonPath) !== common ||
-    dirname(gitDir) !== join(common, 'worktrees') || contains(path, common) || await gitWorktreeRoot(path) !== path || head !== tree.head) {
+  const checkoutState = checkoutCommonAndHead.split('\n')
+  const head = checkoutState.pop()!
+  const [common, checkoutCommon, canonicalGitDir] = await Promise.all([
+    realpath(commonPath), realpath(checkoutState.join('\n')), realpath(gitDir),
+  ])
+  if (!gitFile.isFile() || gitDir !== canonicalGitDir || checkoutCommon !== common ||
+    dirname(gitDir) !== join(common, 'worktrees') || contains(path, common) || checkoutRoot !== path ||
+    sourceRoot !== project || head !== tree.head || symbolicHead !== tree.ref) {
     throw new Error('Git 工作树、目录或提交已变化，请重新核对。')
   }
   const [commonStat, gitStat, backlink, markers, localRefs, indexProof, filters, index, headLog, localHeads] = await Promise.all([
@@ -183,8 +227,7 @@ async function inspectCheckoutGitState(projectDirectory: string, path: string) {
 
   if (tree.ref) {
     const ref = await runGitText(path, ['for-each-ref', '--format=%(refname)%00%(objectname)%00%(symref)', '--', tree.ref])
-    if (!tree.ref.startsWith('refs/heads/') || !ref.split('\n').includes(`${tree.ref}\0${head}\0`) ||
-      await runGitText(path, ['symbolic-ref', '--quiet', '--no-recurse', 'HEAD']) !== tree.ref) {
+    if (!tree.ref.startsWith('refs/heads/') || !ref.split('\n').includes(`${tree.ref}\0${head}\0`)) {
       throw new Error('无法核对保留工作树提交的本地分支。')
     }
   }
@@ -207,10 +250,13 @@ function localCheckoutFiles(path: string) {
   return runGit(path, ['ls-files', '--others', '--directory', '-z'])
 }
 
-async function inspectCheckout(projectDirectory: string, path: string) {
-  const checkout = await inspectCheckoutGitState(projectDirectory, path)
-  if ((await localCheckoutFiles(path)).length || (await runGit(path,
-    [...checkout.gitOptions, 'status', '--porcelain=v1', '-z', '--untracked-files=no', '--ignore-submodules=none'], liveCheckoutOptions)).length) {
+async function inspectCheckout(projectDirectory: string, path: string, observed?: CheckoutGroup) {
+  const checkout = await inspectCheckoutGitState(projectDirectory, path, observed)
+  const [localFiles, status] = await Promise.all([
+    localCheckoutFiles(path),
+    runGit(path, [...checkout.gitOptions, 'status', '--porcelain=v1', '-z', '--untracked-files=no', '--ignore-submodules=none'], liveCheckoutOptions),
+  ])
+  if (localFiles.length || status.length) {
     throw new ComparisonError('worktree-dirty', '工作树有未提交改动或未跟踪、被忽略的文件。')
   }
   const {bytes, files, inventoryHash} = await inventory(path, checkout.device)
@@ -221,10 +267,14 @@ async function inspectCheckout(projectDirectory: string, path: string) {
 type GitWorktreeRemovalProof = Pick<Awaited<ReturnType<typeof inspectCheckout>>,
   'path' | 'repository' | 'branch' | 'commit' | 'directoryIdentity' | 'durableDirectoryIdentity' | 'bytes' | 'files' | 'fingerprint'>
 
-export async function inspectGitWorktreeRemoval(projectDirectory: string, path: string): Promise<GitWorktreeRemovalProof> {
-  const {repository, branch, commit, directoryIdentity, durableDirectoryIdentity, bytes, files, fingerprint} = await inspectCheckout(projectDirectory, path)
+async function inspectRemovalCandidate(projectDirectory: string, path: string, observed?: CheckoutGroup): Promise<GitWorktreeRemovalProof> {
+  const {repository, branch, commit, directoryIdentity, durableDirectoryIdentity, bytes, files, fingerprint} = await inspectCheckout(projectDirectory, path, observed)
   await assertManagedRouteUnused(path)
   return {repository, path, branch, commit, directoryIdentity, durableDirectoryIdentity, bytes, files, fingerprint}
+}
+
+export function inspectGitWorktreeRemoval(projectDirectory: string, path: string): Promise<GitWorktreeRemovalProof> {
+  return inspectRemovalCandidate(projectDirectory, path)
 }
 
 export async function removeGitWorktree(projectDirectory: string, path: string,
@@ -240,7 +290,8 @@ export async function removeGitWorktree(projectDirectory: string, path: string,
       throw new ComparisonError('stale-preview', '工作树的 Git 状态已变化，目录会保留。')
     }
     await runGit(current.project, [...current.gitOptions, 'worktree', 'remove', '--', path], liveCheckoutOptions)
-    if (await statIfPresent(path) || (await registeredCheckouts(current.project)).some(tree => tree.path === path)) {
+    const [remaining, registered] = await Promise.all([statIfPresent(path), registeredCheckouts(current.project)])
+    if (remaining || registered.some(tree => tree.path === path)) {
       throw new Error('Git 未确认已移除工作树。')
     }
   })

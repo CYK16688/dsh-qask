@@ -46,6 +46,7 @@ interface WorktreeProps {
   selection?: ComparisonWorkspaceChoice
   options?: ComparisonWorktreeOptions
   readOptions?(signal: AbortSignal): Promise<ComparisonWorktreeOptions>
+  readGitStatus?(signal: AbortSignal): Promise<boolean>
   readOptionsScope?: string
   projectDirectory?: string
   worktreeDirectory?: string
@@ -99,15 +100,18 @@ export function createComparisonWorktreeControl(React: ReactHost, { directWorktr
   const branchIcon = () => icon('M6 4a2 2 0 1 0 0 4 2 2 0 0 0 0-4Zm0 12a2 2 0 1 0 0 4 2 2 0 0 0 0-4ZM18 4a2 2 0 1 0 0 4 2 2 0 0 0 0-4ZM6 8v8m12-8c0 6-12 1-12 8')
 
   return function ComparisonWorktreeControl({
-    id, title, cwd, branch, gitStatus, kind, historical, unconfirmed, cleanedAt, purgedAt, released, pending,
-    selection, options, readOptions, readOptionsScope, projectDirectory, worktreeDirectory, currentAllowed, currentReadOnly = true,
+    id, title, cwd, branch, gitStatus: status, kind, historical, unconfirmed, cleanedAt, purgedAt, released, pending,
+    selection, options, readOptions, readGitStatus, readOptionsScope, projectDirectory, worktreeDirectory, currentAllowed, currentReadOnly = true,
     busy, onChoose, onBranch, retry, onCancelSwitch, observedDirectory, onCreate, onDelete, onWorkspace, onSettings, taskControls,
   }: WorktreeProps): any {
+    const gitStatus = status?.unavailable ? undefined : status
+    const gitUnavailable = status?.unavailable === true
     const [open, setOpen] = React.useState(false)
     const [revision, setRevision] = React.useState(0)
     const [createView, setCreateView] = React.useState<ListKey | undefined>(undefined)
     const [fields, setFields] = React.useState(emptyFields)
     const [read, setRead] = React.useState<ListResult | undefined>(undefined)
+    const [gitCheck, setGitCheck] = React.useState<{ key: ListKey; checked: boolean } | undefined>(undefined)
     const [localWorktrees, setLocalWorktrees] = React.useState<{ key: ListKey; items: ComparisonWorktreeChoice[] } | undefined>(undefined)
     const [changing, setChanging] = React.useState(false)
     const [checkingDelete, setCheckingDelete] = React.useState(false)
@@ -119,12 +123,15 @@ export function createComparisonWorktreeControl(React: ReactHost, { directWorktr
     const listRestore = React.useRef<{ scope: string; scrollTop: number; path: string } | null>(null)
     const mounted = React.useRef(false)
     const shouldLoad = Boolean(readOptions)
-    const scope = JSON.stringify([shouldLoad, readOptionsScope, projectDirectory])
+    const shouldReadGit = Boolean(readGitStatus)
+    const scope = JSON.stringify([shouldLoad, shouldReadGit, readOptionsScope, projectDirectory])
     const currentList = React.useRef({ scope, revision })
     if (currentList.current.scope !== scope || currentList.current.revision !== revision) currentList.current = { scope, revision }
     const key = currentList.current
     const result = read?.key === key ? read : undefined
     const loading = open && shouldLoad && !result
+    const checkingGit = shouldReadGit && gitCheck?.key !== key
+    const branchStatusUnavailable = shouldReadGit && gitCheck?.key === key && (!gitCheck.checked || !gitStatus)
     const loadError = result && 'error' in result ? result.error : undefined
     const view = createView === key ? 'create' : 'menu'
     const actionFeedback = feedback?.key === key ? feedback : undefined
@@ -134,14 +141,17 @@ export function createComparisonWorktreeControl(React: ReactHost, { directWorktr
     const choices = shouldLoad ? result && 'options' in result ? result.options : undefined : options
     const projectTree = choices?.projectWorktree ?? projectDirectory
     const selectionPath = selection?.mode === 'existing' ? selection.path : undefined
-    const selectedTree = choices?.worktrees.find(tree => tree.path === selectionPath)
+    const selectedTree = selectionPath ? choices?.worktrees.find(tree => tree.path === selectionPath) : undefined
     const directory = pending && selectionPath ? selectionPath : cwd
     const directoryParts = directory?.split(/[\\/]/).filter(Boolean) ?? []
     const directoryLabel = directoryParts.length > 2 ? '…/' + directoryParts.slice(-2).join('/') : directory
     const current = pending ? selection?.mode === 'current' || (kind === 'shared' && !selection)
       : Boolean(cwd && cwd === projectDirectory)
-    const byPath = new Map(created.map(tree => [tree.path, tree]))
-    for (const tree of choices?.worktrees ?? []) byPath.set(tree.path, tree)
+    const byPath = new Map<string, ComparisonWorktreeChoice>()
+    if (open) {
+      for (const tree of created) byPath.set(tree.path, tree)
+      for (const tree of choices?.worktrees ?? []) byPath.set(tree.path, tree)
+    }
     const worktrees = [...byPath.values()]
     const selectedDirectory = pending ? current ? projectTree : selectionPath : worktreeDirectory ?? cwd
     const activeTree = cleanedAt || purgedAt || released ? undefined : !pending && worktreeDirectory
@@ -159,13 +169,14 @@ export function createComparisonWorktreeControl(React: ReactHost, { directWorktr
           : pending && !directory ? '待选择项目目录'
             : pending ? selection?.mode === 'existing' ? '已有工作树' : '开始时新建工作树'
               : kind === 'isolated' ? '独立工作树' : directory ? '工作目录' : '尚未分配工作目录'
-    const displayBranch = pending && !current
+    const selectedBranch = pending && !current
       ? selection?.mode === 'create' ? selection.branch : selectedTree?.branch
-      : gitStatus ? gitStatus.branch ?? gitStatus.commit : branch
+      : gitStatus ? gitStatus.branch : branch
+    const displayBranch = selectedBranch ?? (pending && !current ? undefined : gitStatus?.commit?.slice(0, 8))
     const checkedOutBranches = new Set(worktrees.map(tree => tree.branch))
-    const freeBranches = onBranch ? (choices?.branches ?? []).filter(item => item !== displayBranch && !checkedOutBranches.has(item)) : []
-    const resumableBranches = new Set(choices?.resumableBranches)
-    const changeLabel = gitStatus && (gitStatus.conflicts ? `${gitStatus.conflicts} 个冲突`
+    const freeBranches = open && onBranch ? (choices?.branches ?? []).filter(item => item !== selectedBranch && !checkedOutBranches.has(item)) : []
+    const resumableBranches = new Set(open ? choices?.resumableBranches : undefined)
+    const changeLabel = gitUnavailable ? 'Git 状态暂不可用' : gitStatus && (gitStatus.conflicts ? `${gitStatus.conflicts} 个冲突`
       : gitStatus.changed ? `${gitStatus.changed} 个改动` : '工作区干净')
     const gitSummary = gitStatus?.shared ? `共享目录 · ${changeLabel}` : changeLabel
     const name = pending && selection?.mode === 'create'
@@ -219,6 +230,16 @@ export function createComparisonWorktreeControl(React: ReactHost, { directWorktr
       }).finally(() => clearTimeout(timeout))
       return () => { clearTimeout(timeout); controller.abort() }
     }, [open, key])
+
+    React.useEffect(() => {
+      if (!open || !readGitStatus) return
+      const controller = new AbortController()
+      const finish = (checked: boolean) => {
+        if (!controller.signal.aborted && currentList.current === key) setGitCheck({ key, checked })
+      }
+      void readGitStatus(controller.signal).then(finish, () => finish(false))
+      return () => controller.abort()
+    }, [open, key, shouldReadGit])
 
     React.useEffect(() => {
       const restore = listRestore.current
@@ -352,10 +373,10 @@ export function createComparisonWorktreeControl(React: ReactHost, { directWorktr
           setRevision(previous => previous + 1)
           setOpen((previous) => !previous)
         } }, branchIcon(), h('span', null, name),
-        Boolean(gitStatus?.changed || gitStatus?.shared) && h('span', { className: 'dsh-comparison__git-count',
+        (gitUnavailable || Boolean(gitStatus?.changed || gitStatus?.shared)) && h('span', { className: 'dsh-comparison__git-count',
           'aria-hidden': true, 'data-conflict': gitStatus?.conflicts ? 'true' : undefined },
           h('span', { className: 'dsh-comparison__git-count-text' }, gitStatus?.shared && '共享',
-            gitStatus?.shared && gitStatus.changed > 0 && ' · ', gitStatus?.changed ? changeLabel : undefined)),
+            gitStatus?.shared && gitStatus.changed > 0 && ' · ', gitUnavailable || gitStatus?.changed ? changeLabel : undefined)),
         h('span', { className: 'dsh-comparison__worktree-chevron' }, icon('m7 10 5 5 5-5'))),
       open && h('div', { id: popupId, ref: popup, popover: 'auto', role: 'dialog',
         className: 'dsh-pane-worktree__menu dsh-comparison__worktree-menu',
@@ -411,12 +432,16 @@ export function createComparisonWorktreeControl(React: ReactHost, { directWorktr
                   option(reserved ? h('span', { className: 'dsh-comparison__worktree-entry' },
                     h('span', {title: branch}, branch), h('small', null, '续聊保留')) : branch,
                   () => { void changeWorkspace(() => onBranch(branch)) }, {
-                    disabled: reserved || loading || changing || checkingDelete || busy || Boolean(gitStatus?.changed),
+                    disabled: reserved || loading || changing || checkingDelete || busy || checkingGit || branchStatusUnavailable || Boolean(gitStatus?.changed),
                     title: hint, 'aria-label': reserved ? branch : undefined, 'aria-description': reserved ? hint : undefined,
                   }))
               })),
-            Boolean(gitStatus?.changed) && h('p', { className: 'dsh-comparison__worktree-feedback' },
+            checkingGit && h('p', { className: 'dsh-comparison__worktree-feedback', role: 'status' }, '正在检查 Git 改动…'),
+            branchStatusUnavailable && !gitUnavailable &&
+              h('p', { className: 'dsh-comparison__worktree-feedback', role: 'status' }, 'Git 状态暂不可用'),
+            !checkingGit && !branchStatusUnavailable && Boolean(gitStatus?.changed) && h('p', { className: 'dsh-comparison__worktree-feedback' },
               '当前工作树有未提交改动，处理改动后可切换分支。')),
+          gitUnavailable && h('p', { className: 'dsh-comparison__worktree-feedback', role: 'status' }, changeLabel),
           gitStatus && Boolean(gitStatus.shared || gitStatus.changed || gitStatus.conflicts || gitStatus.ahead || gitStatus.behind || gitStatus.files.length) &&
             h('div', { className: 'dsh-comparison__git-details' },
             h('div', null, gitStatus.shared && '共享目录 · ', changeLabel,

@@ -51,6 +51,12 @@ export function normalizeWebChatSites(sites: readonly WebChatSite[]): WebChatSit
   })
 }
 
+export function saveWebChatSites(sites: readonly WebChatSite[]): WebChatSettings {
+  const normalized = normalizeWebChatSites(sites)
+  try { return saveWebChatSettings({ sites: normalized }) }
+  catch { throw new Error('网页设置未能保存，请重试。') }
+}
+
 interface ReactHost {
   createElement(type: any, props: any, ...children: any[]): any
   useState<T>(initial: T | (() => T)): [T, (value: T | ((previous: T) => T)) => void]
@@ -95,12 +101,9 @@ export function createWebChatSitesEditor(React: ReactHost) {
     }
     function save(event: { preventDefault(): void }): void {
       event.preventDefault()
-      let normalized: WebChatSite[]
-      try { normalized = normalizeWebChatSites(sites) }
-      catch (failure) { setError((failure as Error).message); return }
       let settings: WebChatSettings
-      try { settings = saveWebChatSettings({ sites: normalized }) }
-      catch { setError('网页设置未能保存，请重试。'); return }
+      try { settings = saveWebChatSites(sites) }
+      catch (failure) { setError((failure as Error).message); return }
       onSave?.(settings)
     }
 
@@ -141,6 +144,6 @@ export function createWebChatSitesEditor(React: ReactHost) {
         discard && h('span', { role: 'alert' }, '有未保存的修改。'),
         h('button', { type: 'button', className: button, onClick: discard?.onDiscard ?? onCancel }, discard ? '放弃修改' : '取消'),
         discard && h('button', { type: 'button', className: button, onClick: discard.onKeepEditing }, '继续编辑'),
-        h('button', { type: 'submit', className: button + ' dsh-multipane__button--primary' }, '保存设置')))
+        h('button', { type: 'submit', className: button + ' dsh-multipane__button--primary' }, '保存网站')))
   }
 }

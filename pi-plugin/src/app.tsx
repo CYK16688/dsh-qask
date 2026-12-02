@@ -72,7 +72,6 @@ function App() {
     },
     workbenchArchiving: true,
     workbenchCleanupActions: true,
-    separateAdoptionActions: true,
     canReviewWorkspaceChanges: () => true,
     reviewWorkspaceChanges: id => { setReviewedSessionId(id); return true },
     dissolveGroup: group => deleteDialog.current?.open(group.id, 'dissolve', group.title),

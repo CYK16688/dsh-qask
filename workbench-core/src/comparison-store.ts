@@ -3,10 +3,10 @@ import { lstat, mkdir, open, readdir, readFile, realpath, rename, rm, stat } fro
 import { join, resolve } from 'node:path'
 import { realpathSync, type BigIntStats } from 'node:fs'
 import { randomUUID } from 'node:crypto'
-import { comparisonStorageRoot, isCommittedSnapshotId, readComparisonSnapshot } from './comparison-snapshot.js'
+import { comparisonStorageRoot, isCommittedSnapshotId, readComparisonSnapshot, type ComparisonSnapshot } from './comparison-snapshot.js'
 import { collectReleasedSnapshots, snapshotReferences } from './comparison-snapshot-cleanup.js'
 import { normalizeStoredComparisonSettings } from './comparison-settings.js'
-import type { ComparisonRoute, ComparisonRun, ComparisonSettings, ProjectComparisonWorktree } from './comparison-types.js'
+import type { ComparisonDispatch, ComparisonResult, ComparisonRoute, ComparisonRun, ComparisonSettings, ProjectComparisonWorktree } from './comparison-types.js'
 import type { LayoutPresetId } from './layout.js'
 
 export interface ComparisonLayoutModelRevision { time: number; sessionId?: string; seq?: number }
@@ -23,7 +23,7 @@ export interface ReleasedGitCheckout {
   fingerprint: string
   pending?: true
   dismissal?: {runId: string; routeId: string}
-  branchDeletion?: {fingerprint: string; status: 'pending' | 'deleted' | 'retained'}
+  branchDeletion?: NonNullable<ComparisonRoute['releasedWorktree']>['branchDeletion']
 }
 
 type LegacyWorktreeRelease = NonNullable<ComparisonRoute['releasedWorktree']>
@@ -73,10 +73,16 @@ function mergeTestTargets(db: ComparisonDatabase) {
 }
 
 function revisionOf(stat: BigIntStats) {
-  return [stat.dev, stat.ino, stat.size, stat.mtimeNs].join(':')
+  return [stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join(':')
 }
 
 const snapshotFields = new Set(['snapshot', 'workspaceSnapshot', 'workspaceBaseline'])
+const workbenchRootCacheLimit = 64
+type WorkbenchSnapshotRoots = Pick<ComparisonSnapshot, 'projectRoot' | 'repoRoot'>
+
+export class ComparisonSnapshotUnavailableError extends Error {
+  constructor() { super('工作台共同起点无法读取，原记录已保留。') }
+}
 
 function storeSnapshotReference(key: string, value: unknown): unknown {
   if (!snapshotFields.has(key) || !value || typeof value !== 'object' || !('id' in value) || !isCommittedSnapshotId(value.id) ||
@@ -84,31 +90,78 @@ function storeSnapshotReference(key: string, value: unknown): unknown {
   return {committedSnapshotRef: value.id}
 }
 
-async function readComparisonState(raw: string): Promise<ComparisonDatabase> {
-  const references = new Map<string, Array<{committedSnapshotRef?: string}>>()
-  const db = JSON.parse(raw, (key, value) => {
-    if (snapshotFields.has(key) && isCommittedSnapshotId(value?.committedSnapshotRef) && Object.keys(value).length === 1) {
-      const id = value.committedSnapshotRef
-      const matches = references.get(id) ?? []
-      matches.push(value)
-      references.set(id, matches)
-    }
-    return value
-  }) as ComparisonDatabase
+function readComparisonState(raw: string): ComparisonDatabase {
+  const db = JSON.parse(raw) as ComparisonDatabase
   if (!db || db.version !== 1 || !Array.isArray(db.runs) || !Array.isArray(db.settings?.presets) || !db.continuations) {
     throw new Error('方案对比记录格式无法读取，原文件已保留。')
   }
   db.settings = normalizeStoredComparisonSettings(db.settings)
-  // Store the inventory once in its immutable manifest, regardless of how many windows refer to it.
+  return db
+}
+
+export function storedSnapshotId(value: unknown): string | undefined {
+  if (!value || typeof value !== 'object') return
+  if ('id' in value && typeof value.id === 'string') return value.id
+  if ('committedSnapshotRef' in value && isCommittedSnapshotId(value.committedSnapshotRef)) return value.committedSnapshotRef
+}
+
+export async function readSnapshotReference(value: unknown): Promise<ComparisonSnapshot | undefined> {
+  if (!value) return
+  if (typeof value !== 'object' || !('committedSnapshotRef' in value)) return value as ComparisonSnapshot
+  const id = value.committedSnapshotRef
+  const snapshot = isCommittedSnapshotId(id) && await readComparisonSnapshot(id).catch(() => undefined)
+  if (!snapshot) throw new ComparisonSnapshotUnavailableError()
+  return snapshot
+}
+
+function displayResult(result?: ComparisonResult): ComparisonResult | undefined {
+  if (!result) return
+  const {snapshot, workspaceBaseline, ...display} = result
+  return display
+}
+
+function displayDispatch(dispatch: ComparisonDispatch): ComparisonDispatch {
+  return {...dispatch, result: displayResult(dispatch.result)}
+}
+
+function displayAttempt<T extends Pick<ComparisonRoute, 'workspaceSnapshot' | 'result' | 'restoredResult'> &
+  {dispatches?: ComparisonDispatch[]}>(attempt: T): T {
+  return {...attempt, workspaceSnapshot: attempt.workspaceSnapshot ? {id: storedSnapshotId(attempt.workspaceSnapshot)} : undefined,
+    result: displayResult(attempt.result), restoredResult: displayResult(attempt.restoredResult),
+    dispatches: attempt.dispatches?.map(displayDispatch)}
+}
+
+function displayPreparation(preparation: NonNullable<ComparisonRoute['implementationPreparation']>) {
+  const {snapshot, ...display} = preparation
+  return {...display, snapshot: undefined}
+}
+
+async function hydrateSnapshots(value: unknown, requireAvailable: boolean): Promise<void> {
+  const references = new Map<string, Array<{committedSnapshotRef?: string}>>()
+  const collect = (current: unknown) => {
+    if (!current || typeof current !== 'object') return
+    for (const [key, entry] of Object.entries(current)) {
+      if (key === 'files' || key === 'checkoutFiles') continue
+      const id = snapshotFields.has(key) && entry?.committedSnapshotRef
+      if (isCommittedSnapshotId(id) && Object.keys(entry).length === 1) {
+        const matches = references.get(id) ?? []
+        matches.push(entry)
+        references.set(id, matches)
+      } else collect(entry)
+    }
+  }
+  collect(value)
   for (const [id, matches] of references) {
-    const snapshot = await readComparisonSnapshot(id)
-    if (!snapshot) throw new Error('工作台共同起点无法读取，原记录已保留。')
+    const snapshot = await readComparisonSnapshot(id).catch(() => undefined)
+    if (!snapshot) {
+      if (requireAvailable) throw new ComparisonSnapshotUnavailableError()
+      continue
+    }
     for (const match of matches) {
       delete match.committedSnapshotRef
       Object.assign(match, snapshot)
     }
   }
-  return db
 }
 
 function comparisonToolAccess(db: ComparisonDatabase): ComparisonToolAccess {
@@ -144,6 +197,8 @@ export class ComparisonStore {
   private testTargets?: {revision: string; targets: ReturnType<typeof mergeTestTargets>}
   private toolAccess?: {revision: string; access: Promise<ComparisonToolAccess>}
   private worktreeReleases?: {revision: string; releases: ReadonlyMap<string, WorktreeRelease>}
+  private metadata?: {revision: string; value: ComparisonDatabase}
+  private readonly workbenchSnapshotRoots = new Map<string, WorkbenchSnapshotRoots>()
   readonly directory: string
   constructor(directory = comparisonDataRoot()) {
     try { this.directory = realpathSync.native(directory) } catch { this.directory = resolve(directory) }
@@ -180,7 +235,7 @@ export class ComparisonStore {
         await this.maintenance()
         await this.removeAbandonedCaptureDirectories()
       }
-      const db = await this.readCurrent()
+      const db = structuredClone(await this.readCurrent())
       if (!db.releasedSnapshots?.length) { this.maintenanceRevision = revision; return }
       const queue = [...new Set(db.releasedSnapshots)]
       const verify = async () => {
@@ -202,8 +257,83 @@ export class ComparisonStore {
   private maintenanceRevision?: string
 
   async read(): Promise<ComparisonDatabase> {
+    const db = await this.readMetadata()
+    await hydrateSnapshots(db, false)
+    return db
+  }
+
+  /** Lists and indexes need references and bindings, not snapshot file inventories. */
+  async readMetadata(): Promise<ComparisonDatabase> {
     await writes.get(this.directory)?.catch(() => undefined)
-    return this.readCurrent()
+    return structuredClone(await this.readCurrent())
+  }
+
+  async readSettings(): Promise<ComparisonSettings> {
+    await writes.get(this.directory)?.catch(() => undefined)
+    return structuredClone((await this.readCurrent()).settings)
+  }
+
+  private async findRun(id: string, db?: ComparisonDatabase): Promise<ComparisonRun | undefined> {
+    if (!db) {
+      await writes.get(this.directory)?.catch(() => undefined)
+      db = await this.readCurrent()
+    }
+    return db.runs.find(candidate => candidate.id === id)
+  }
+
+  async readRunMetadata(id: string, db?: ComparisonDatabase): Promise<ComparisonRun | undefined> {
+    return structuredClone(await this.findRun(id, db))
+  }
+
+  async readRun(id: string, db?: ComparisonDatabase, requireSnapshots = true): Promise<ComparisonRun | undefined> {
+    const run = await this.readRunMetadata(id, db)
+    if (run) await hydrateSnapshots(run, requireSnapshots)
+    return run
+  }
+
+  async readWorkbenchView(id: string): Promise<ComparisonRun | undefined> {
+    const run = await this.findRun(id)
+    if (!run) return
+    const snapshot = await this.displaySnapshotRoots(run.snapshot)
+    const {mainline} = run
+    return structuredClone({
+      ...run,
+      snapshot,
+      routes: run.routes.map(route => ({
+        ...displayAttempt(route),
+        implementationPreparation: route.implementationPreparation && displayPreparation(route.implementationPreparation),
+        implementationPreparationHistory: route.implementationPreparationHistory?.map(displayPreparation),
+        priorAttempts: route.priorAttempts?.map(displayAttempt),
+      })),
+      mainline: mainline && {...mainline, result: displayResult(mainline.result),
+        results: mainline.results?.map(result => displayResult(result)!)},
+    })
+  }
+
+  private async displaySnapshotRoots(value: unknown): Promise<WorkbenchSnapshotRoots | undefined> {
+    if (!value) return
+    if (typeof value === 'object' && 'committedSnapshotRef' in value && isCommittedSnapshotId(value.committedSnapshotRef)) {
+      // Only the workbench header needs these immutable strings. Operational
+      // reads still open and validate the complete manifest each time.
+      const key = join(comparisonStorageRoot(), value.committedSnapshotRef)
+      const cached = this.workbenchSnapshotRoots.get(key)
+      if (cached) {
+        this.workbenchSnapshotRoots.delete(key)
+        this.workbenchSnapshotRoots.set(key, cached)
+        return cached
+      }
+      const snapshot = await readSnapshotReference(value).catch(() => undefined)
+      if (!snapshot) return
+      const roots = {projectRoot: snapshot.projectRoot, repoRoot: snapshot.repoRoot}
+      this.workbenchSnapshotRoots.set(key, roots)
+      if (this.workbenchSnapshotRoots.size > workbenchRootCacheLimit) {
+        const oldest = this.workbenchSnapshotRoots.keys().next()
+        if (!oldest.done) this.workbenchSnapshotRoots.delete(oldest.value)
+      }
+      return roots
+    }
+    const {projectRoot, repoRoot} = value as ComparisonSnapshot
+    return {projectRoot, repoRoot}
   }
 
   /** Only a small path/command index crosses into the host's frequent shell dispatches. */
@@ -232,8 +362,7 @@ export class ComparisonStore {
     await writes.get(this.directory)?.catch(() => undefined)
     const revision = await this.stateRevision()
     if (this.worktreeReleases?.revision === revision) return this.worktreeReleases.releases
-    const raw = await this.readStateText()
-    const db = raw === undefined ? emptyComparisons() : JSON.parse(raw) as ComparisonDatabase
+    const db = structuredClone(await this.readCurrent())
     const releases = new Map<string, WorktreeRelease>()
     for (const run of db.runs) {
       for (const route of run.routes) {
@@ -262,9 +391,10 @@ export class ComparisonStore {
   }
 
   private async readCurrent(): Promise<ComparisonDatabase> {
+    const revision = await this.stateRevision()
+    if (this.metadata?.revision === revision) return this.metadata.value
     const raw = await this.readStateText()
-    if (raw === undefined) return emptyComparisons()
-    const value = await readComparisonState(raw)
+    const value = raw === undefined ? emptyComparisons() : readComparisonState(raw)
     // Old receipts inferred a target result from the checkout seen when the UI refreshed.
     for (const run of value.runs) {
       for (const record of [...run.merges ?? [], ...run.integrations ?? []]) {
@@ -276,6 +406,7 @@ export class ComparisonStore {
         }
       }
     }
+    if (revision === await this.stateRevision()) this.metadata = {revision, value}
     return value
   }
 
@@ -318,9 +449,13 @@ export class ComparisonStore {
     } catch { /* An absent or unavailable vault has no known scratch files to remove. */ }
   }
 
-  update<T>(change: (db: ComparisonDatabase) => T, releaseSnapshots = false): Promise<T> {
+  /** A run scope requires its snapshots. Metadata-only edits leave snapshot references opaque. */
+  update<T>(change: (db: ComparisonDatabase) => T, releaseSnapshots = false, snapshotScope?: string | false): Promise<T> {
     return this.enqueue(async () => {
-      const db = await this.readCurrent()
+      const db = structuredClone(await this.readCurrent())
+      if (snapshotScope !== false) {
+        await hydrateSnapshots(snapshotScope === undefined ? db : db.runs.find(run => run.id === snapshotScope), snapshotScope !== undefined)
+      }
       const before = releaseSnapshots ? snapshotReferences(db) : undefined
       const result = change(db)
       if (before?.size) {
@@ -347,10 +482,9 @@ export class ComparisonStore {
     try {
       await file.writeFile(JSON.stringify(db, storeSnapshotReference) + '\n')
       await file.sync()
-      const revision = this.testTargets && revisionOf(await file.stat({bigint: true}))
       await file.close()
       await rename(temporary, join(this.directory, 'state.json'))
-      if (revision) this.testTargets = {revision, targets: mergeTestTargets(db)}
+      this.metadata = undefined
     } finally {
       await file.close().catch(() => undefined)
       await rm(temporary, { force: true })

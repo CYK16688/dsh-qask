@@ -34,7 +34,9 @@ const output = join(root, 'dist')
 const web = join(output, 'web')
 await mkdir(web, { recursive: true })
 await mkdir(directory, {recursive: true})
-for (const name of ['package.json', 'extension.mjs', 'README.md']) await copyFile(join(root, name), join(directory, name))
+const { scripts, ...manifest } = JSON.parse(await readFile(join(root, 'package.json'), 'utf8'))
+await writeFile(join(directory, 'package.json'), JSON.stringify(manifest, null, 2) + '\n')
+for (const name of ['extension.mjs', 'README.md']) await copyFile(join(root, name), join(directory, name))
 await Promise.all([
   build({
     absWorkingDir: root, entryPoints: ['src/server.ts'], outfile: join(output, 'server.mjs'),

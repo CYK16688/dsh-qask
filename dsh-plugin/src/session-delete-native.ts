@@ -13,7 +13,7 @@ export { NativeSessionDeleteError, type NativeSessionDeletionPreview } from '../
 
 const logFilename = /^session(?:\.v([1-9]\d*))?\.jsonl(?:\.zstd)?$/
 const busyText = '此会话或其子任务仍在运行，或有待处理消息。请先结束再删除。'
-const restartText = 'DSH 仍持有此会话的写入锁。请完全退出并重新打开 DSH 后重试。'
+const occupiedText = 'DSH 仍在使用此会话，请稍后重试。'
 const storageText = '当前 DSH 无法安全确认此会话的记录位置。'
 
 function absolutePath(value: unknown): value is string {
@@ -141,7 +141,7 @@ export function createNativeSessionDeletion(ctx: any, lifecycle: NativeSessionDe
   async function assertCold(id: string) {
     const blocked = await activity(id)
     if (blocked) throw new NativeSessionDeleteError('busy', blocked)
-    if (live(id)) throw new NativeSessionDeleteError('busy', restartText)
+    if (live(id)) throw new NativeSessionDeleteError('busy', occupiedText)
   }
 
   async function removeIndex(id: string, registry: any) {
@@ -193,6 +193,10 @@ export function createNativeSessionDeletion(ctx: any, lifecycle: NativeSessionDe
     async preview(sessionId: string, options: NativeSessionDeletionOptions = {}) {
       validSessionId(sessionId)
       workspace()
+      const agent = service('agents')?.get?.(sessionId)
+      const sessions = service('sessions')
+      if (agent?.status === 'idle' && !agent.inbox?.hasPending && lifecycle.canReleaseIdle?.(sessionId) &&
+          typeof sessions?.flush === 'function') await sessions.flush(agent.session)
       return inspect(sessionId, undefined, options.parentSessionId)
     },
     async archive(sessionId: string, options: NativeSessionDeletionOptions = {}) {
@@ -238,7 +242,7 @@ export function createNativeSessionDeletion(ctx: any, lifecycle: NativeSessionDe
           }
           lease = await store.acquireLease(sessionId, first.info.header.cwd, first.recordDirectory)
         } catch (error) {
-          if ((error as Error)?.name === 'SessionAlreadyOwnedError') throw new NativeSessionDeleteError('busy', restartText)
+          if ((error as Error)?.name === 'SessionAlreadyOwnedError') throw new NativeSessionDeleteError('busy', occupiedText)
           throw error
         }
         try {

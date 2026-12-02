@@ -11,7 +11,8 @@ import { hasWorkbenchConversation, type WorkbenchGroup } from './comparison-type
 import { BRAND_ICON_URL } from './brand.js'
 import { createNativeConversation, NATIVE_SLOT_CHILDREN, type NativeConversationKit } from './native-conversation.js'
 import { createNativeConversationDrafts } from './native-conversation-drafts.js'
-import { createNativeWorkspaceClient, installNativeWorkbenchInput } from './native-workbench-client.js'
+import { createNativeSidebarLink } from './native-sidebar-link.js'
+import { createNativeWorkspaceClient, installNativeWorkbenchInput, nativeSidebarLinkOpening } from './native-workbench-client.js'
 import { mountProjectWorkbenchSidebar, type PendingSessionInteraction } from './project-workbench-sidebar.js'
 import { createSessionDeleteDialog } from './session-delete-dialog.js'
 import { createWebChatWorkbench } from './web-chat.js'
@@ -35,7 +36,7 @@ const workbenchMutationMethods = new Set([
   'comparison.cleanup.purge', 'comparison.cleanup.project.purge',
   'comparison.worktree.set', 'comparison.worktree.branch', 'comparison.worktree.cancel', 'comparison.worktree.resume',
   'comparison.task.adoption.recovery.resolve',
-  'comparison.implementation.start',
+  'comparison.implementation.prepare',
   'comparison.git.merge.continue',
   'comparison.git.integration.continue',
   'comparison.git.integration.cleanup',
@@ -153,15 +154,35 @@ export function apply(ctx: any): void {
     if (!reply.ok) throw Object.assign(new Error(reply.error.message), { code: reply.error.code })
     return reply.value
   }
+  const opensWebInSidebar = () => nativeSidebarLinkOpening(ctx)
+  const nativeLinks = createNativeSidebarLink(ctx, selectSessionForSidebar)
   const NativeConversation = createNativeConversation(React, ctx.sessions, {
     directoryFor: (sessionId) => ctx.get?.('modelDirectories')?.directoryFor(sessionId),
     selectModel: (sessionId, selection) => pickerRequest('comparison.layout.model.select', { sessionId, selection }),
     readTaskModel: (sessionId) => pickerRequest('comparison.task.model.get', { sessionId }),
     selectTaskModel: (sessionId, selection) => pickerRequest('comparison.task.model.select', { sessionId, selection }),
-  })
+  }, { opensWebInSidebar, select: selectSessionForSidebar, afterSelection: nativeLinks.afterSelection })
   let primitives: any = {}
   try { primitives = require('@deepseek-ai/dsh-client-ui-primitives') } catch { /* Older hosts keep the local fallbacks. */ }
-  const { MarkdownText, Modal, Button, MenuItemButton } = primitives
+  const { MarkdownText, MarkdownDelegateProvider, Modal, Button, MenuItemButton } = primitives
+  // Result cards render Markdown outside the host ChatView, so they need the same
+  // delegate provider the native conversation uses for HTTP(S) links.
+  function openExternalLink(value: string): void {
+    let url: URL
+    try { url = new URL(value) } catch { return }
+    if (url.protocol !== 'http:' && url.protocol !== 'https:') return
+    const sidebar = ctx.get?.('sidebarRight')
+    const tabs = ctx.get?.('sidebarRightTabs')
+    if (opensWebInSidebar() && tabs?.get?.('browser') !== undefined && typeof sidebar?.openTab === 'function') {
+      try { sidebar.openTab('browser', { params: { url: url.href } }); return } catch { /* Fall through to the host browser. */ }
+    }
+    G.open?.(url.href, '_blank', 'noopener,noreferrer')
+  }
+  const ResultMarkdownText = MarkdownText
+    ? (props: any) => MarkdownDelegateProvider
+      ? h(MarkdownDelegateProvider, { openExternalLink }, h(MarkdownText, props))
+      : h(MarkdownText, props)
+    : undefined
   async function prepareNativeWorktree(sessionId: string, signal: AbortSignal): Promise<boolean> {
     const reply = await callHost('native.worktree.prepare', {sessionId}, signal)
     return reply.ok && reply.value?.restored === true
@@ -171,6 +192,7 @@ export function apply(ctx: any): void {
   const BroadcastComposer = createBroadcastComposer(React, createBroadcastSuggestions(catalogs, primitives), BroadcastVoiceInput)
   const WebChatWorkbench = createWebChatWorkbench(React, Modal, () => 'DSH 会话', () => G.dshDesktop?.browser, translateDiagnostic)
   let projectWorkbenchSidebar: ReturnType<typeof mountProjectWorkbenchSidebar> | undefined
+  let workbenchCompletionForeground: ReturnType<typeof subscribeToForeground> | undefined
   let sessionStatus: SessionStatusStore | undefined
   const viewedWorkbenchCompletions = new Set<string>()
   let workbenchMenu: { group: WorkbenchGroup; actions?: WorkbenchGroupMenuActions } | undefined
@@ -220,14 +242,18 @@ export function apply(ctx: any): void {
   }
   const ComparisonWorkbench = createComparisonWorkbench(React, { request: requestComparison, NativeConversation, BroadcastComposer,
     localizeLabel: translateMessage,
-    requireWorkbenchWorktrees: true, workbenchArchiving: true, directWorktreeCleanupOnly: true,
+    requireWorkbenchWorktrees: true, workbenchArchiving: true, directWorktreeCleanupOnly: true, explicitWorkbenchActions: true,
     openSessionMenu, canOpenGroupMenu, openGroupMenu, openPaneMenu, dissolveGroup: sessionDelete ? openDissolveGroup : undefined,
     onWorkbenchArchived: notifyWorkbenchArchived,
-    MarkdownText, Modal, Button, fileUpload: ctx.fileUpload, ...nativeDraftActions, ...nativeWorkspaceActions })
+    MarkdownText: ResultMarkdownText, Modal, Button, fileUpload: ctx.fileUpload, ...nativeDraftActions, ...nativeWorkspaceActions })
   let workbenchIntent: ComparisonOpenIntent | undefined
   let intentId = 0
   let webReturn: ComparisonOpenIntent | undefined
   let explicitWorkbenchSelection = false
+  let releaseNativeMain: (() => void) | undefined
+  let nativeMainOrigin: string | undefined
+  let stopNavigationWatch: (() => void) | undefined
+  let internalNativeNavigation = false
   let visibleWorkbenchSession: string | undefined
   const visibleRuns = new Map<number, string>()
   let updateVisibility = () => {}
@@ -236,11 +262,83 @@ export function apply(ctx: any): void {
   installStyles(ctx)
 
   function setWorkbenchIntent(intent?: ComparisonOpenIntent): void {
+    if (workbenchIntent === intent) return
+    nativeLinks.cancel()
     workbenchIntent = intent
     visibleWorkbenchSession = undefined
     for (const listener of workbenchListeners) listener(intent)
     updateVisibility()
     projectWorkbenchSidebar?.refreshSessionPresentation()
+  }
+
+  // The stock sidebar is available only beside the `conversation` main cell.
+  // Keep one root-scoped Workbench there so selecting a child never remounts its panes.
+  function isWorkbenchVisible(panel = ctx.layout.panelInfo?.getSnapshot()?.activePanelId): boolean {
+    return panel === PANEL_ID || (panel === null && Boolean(releaseNativeMain))
+  }
+
+  function releaseNativeWorkbench(): string | undefined {
+    stopNavigationWatch?.()
+    stopNavigationWatch = undefined
+    const release = releaseNativeMain
+    releaseNativeMain = undefined
+    const origin = nativeMainOrigin
+    nativeMainOrigin = undefined
+    nativeLinks.cancel()
+    release?.()
+    return origin
+  }
+
+  function watchNativeNavigation(): void {
+    stopNavigationWatch?.()
+    const signal: AbortSignal = ctx.layout.beginNavigation()
+    const onNavigation = () => {
+      if (internalNativeNavigation) return
+      // Native navigation can move to the same Session without changing panelInfo.
+      const release = releaseNativeMain
+      queueMicrotask(() => {
+        if (releaseNativeMain !== release || stopNavigationWatch !== stop) return
+        releaseNativeWorkbench()
+        setWorkbenchIntent()
+      })
+    }
+    const stop = () => signal.removeEventListener('abort', onNavigation)
+    stopNavigationWatch = stop
+    signal.addEventListener('abort', onNavigation, { once: true })
+  }
+
+  function selectSessionForSidebar(sessionId: string): boolean {
+    if (!releaseNativeMain || !isWorkbenchVisible()) return false
+    if (ctx.get?.('sidebarRight')?.mounted?.getSnapshot() === sessionId) return true
+    internalNativeNavigation = true
+    try {
+      const opened = openNativeSession(sessionId)
+      watchNativeNavigation()
+      return opened
+    }
+    finally {
+      internalNativeNavigation = false
+    }
+  }
+
+  function mountNativeWorkbench(): boolean {
+    if (releaseNativeMain) return true
+    const sidebar = ctx.get?.('sidebarRight')
+    if (typeof ctx.layout?.beginNavigation !== 'function' || !ctx.layout.panelInfo?.getSnapshot ||
+        !sidebar?.mounted || !canOpenSession() ||
+        typeof ctx.slots?.entriesOfSlot !== 'function') return false
+    const priority = -100
+    let release: (() => void) | undefined
+    try {
+      release = ctx.slots.inject(SLOT, () => ctx.slots.register({ name: SLOT, key: 'conversation', priority,
+        children: { 'multipane.native-session-anchor': { kind: 'single', scope: 'session' } },
+      }, Workbench))
+      const entry = ctx.slots.entriesOfSlot(SLOT).find((candidate: any) => candidate.options?.key === 'conversation')
+      if (typeof release !== 'function' || entry?.options?.priority !== priority) { release?.(); return false }
+    } catch { release?.(); return false }
+    releaseNativeMain = release
+    nativeMainOrigin = activeSession(ctx.sessions?.list?.getSnapshot())
+    return true
   }
 
   function setVisibleComparisonSession(key: number, sessionId?: string): void {
@@ -257,8 +355,8 @@ export function apply(ctx: any): void {
     }
     // Embedded panes do not have the host's mainView retention. Acknowledge
     // only the current completion when its conversation is being viewed here.
-    if (visibleWorkbenchSession && ctx.layout.panelInfo?.getSnapshot()?.activePanelId === PANEL_ID &&
-        G.document?.visibilityState !== 'hidden' && statuses?.get(visibleWorkbenchSession)?.completionUnread) {
+    if (visibleWorkbenchSession && isWorkbenchVisible() &&
+        workbenchCompletionForeground?.isActive() && statuses?.get(visibleWorkbenchSession)?.completionUnread) {
       viewedWorkbenchCompletions.add(visibleWorkbenchSession)
     }
     projectWorkbenchSidebar?.refreshSessionPresentation()
@@ -270,18 +368,20 @@ export function apply(ctx: any): void {
     if (workbenchIntent?.key === key) projectWorkbenchSidebar?.refreshSessionPresentation()
   }
 
-  function closeNativeWorkbench(): void {
+  function closeNativeWorkbench(restoreOrigin = true): void {
+    const origin = releaseNativeWorkbench()
     ctx.layout.selectPanel(null)
     if (workbenchIntent) setWorkbenchIntent()
+    if (restoreOrigin && origin && origin !== activeSession(ctx.sessions?.list?.getSnapshot())) openNativeSession(origin)
   }
 
   function exitTaskWorkbench(sourceSessionId: string): void {
-    closeNativeWorkbench()
+    closeNativeWorkbench(false)
     openNativeSession(sourceSessionId)
   }
 
   function closeDeletedWorkbench(runId: string): void {
-    const intent = ctx.layout.panelInfo?.getSnapshot()?.activePanelId === PANEL_ID ? workbenchIntent : undefined
+    const intent = isWorkbenchVisible() ? workbenchIntent : undefined
     if (!intent || visibleRuns.get(intent.key) !== runId) return
     if (intent.entry === 'task') exitTaskWorkbench(intent.sourceSessionId)
     else closeNativeWorkbench()
@@ -295,8 +395,14 @@ export function apply(ctx: any): void {
   function openNativeWorkbench(intent: ComparisonOpenIntent): void {
     setWorkbenchIntent(intent)
     explicitWorkbenchSelection = true
-    try { ctx.layout.selectPanel(PANEL_ID) }
+    try {
+      if (mountNativeWorkbench()) {
+        if (ctx.layout.panelInfo.getSnapshot().activePanelId !== null) ctx.layout.selectPanel(null)
+        watchNativeNavigation()
+      } else ctx.layout.selectPanel(PANEL_ID)
+    }
     finally { explicitWorkbenchSelection = false }
+    refreshWorkbenchCompletionStatus()
   }
 
   function openStandalone(cwd: string, fresh = false): void {
@@ -534,11 +640,11 @@ export function apply(ctx: any): void {
         translateTime: locale?.bind?.('workspace'),
         language: activeLanguage,
         activeRunId() {
-          if (panelInfo?.getSnapshot()?.activePanelId === PANEL_ID && workbenchIntent) {
+          if (isWorkbenchVisible() && workbenchIntent) {
             return visibleRuns.get(workbenchIntent.key)
           }
         },
-        activeSessionId: () => panelInfo?.getSnapshot()?.activePanelId === null
+        activeSessionId: () => !isWorkbenchVisible() && panelInfo?.getSnapshot()?.activePanelId === null
           ? activeSession(sessionList?.getSnapshot()) : undefined,
         sessionPresentation(sessionId) {
           const list: SessionList | undefined = sessionList?.getSnapshot()
@@ -583,24 +689,43 @@ export function apply(ctx: any): void {
       projectWorkbenchSidebar = sidebar
       const refresh = () => sidebar.refresh()
       G.addEventListener?.(WORKBENCHES_CHANGED_EVENT, refresh)
-      G.document.addEventListener?.('visibilitychange', refreshWorkbenchCompletionStatus)
+      const foreground = subscribeToForeground(refreshWorkbenchCompletionStatus)
+      workbenchCompletionForeground = foreground
+      const sessionStructure = () => new Map(Object.entries((sessionList?.getSnapshot() as SessionList | undefined)?.byId ?? {})
+        .map(([id, session]) => [id, { blank: session.blank, title: session.displayTitle || session.title }]))
+      let sessions = sessionStructure()
       const unsubscribeSessions = sessionList?.subscribe?.(() => {
         sidebar.refreshSessionPresentation()
-        refresh()
+        const next = sessionStructure()
+        const changed = next.size !== sessions.size || [...next].some(([id, session]) => {
+          const before = sessions.get(id)
+          return !before || before.blank !== session.blank || before.title !== session.title
+        })
+        sessions = next
+        if (changed) refresh()
       })
       const unsubscribeLanguage = locale?.subscribe?.(sidebar.refreshSessionPresentation)
-      const readArchived = () => new Set<string>(workspaceList?.getSnapshot()?.archivedSessionIds)
-      let archived = readArchived()
+      const workspaceStructure = () => {
+        const snapshot = workspaceList?.getSnapshot()
+        return {
+          archived: new Set<string>(snapshot?.archivedSessionIds),
+          paths: new Map<string, string>(Array.isArray(snapshot?.items)
+            ? snapshot.items.map(({workspaceId, path}: {workspaceId: string; path: string}) => [workspaceId, path]) : []),
+        }
+      }
+      let workspaces = workspaceStructure()
       const unsubscribeWorkspaces = workspaceList?.subscribe?.(() => {
-        const next = readArchived()
-        const changed = next.size !== archived.size || [...next].some(id => !archived.has(id))
-        archived = next
+        sidebar.refreshSessionPresentation()
+        const next = workspaceStructure()
+        const changed = next.archived.size !== workspaces.archived.size || [...next.archived].some(id => !workspaces.archived.has(id)) ||
+          next.paths.size !== workspaces.paths.size || [...next.paths].some(([id, path]) => workspaces.paths.get(id) !== path)
+        workspaces = next
         if (changed) G.dispatchEvent?.(new G.Event(WORKBENCHES_CHANGED_EVENT))
-        refresh()
       })
       return () => {
         G.removeEventListener?.(WORKBENCHES_CHANGED_EVENT, refresh)
-        G.document.removeEventListener?.('visibilitychange', refreshWorkbenchCompletionStatus)
+        foreground.dispose()
+        if (workbenchCompletionForeground === foreground) workbenchCompletionForeground = undefined
         unsubscribeSessions?.()
         unsubscribeLanguage?.()
         unsubscribeWorkspaces?.()
@@ -612,15 +737,21 @@ export function apply(ctx: any): void {
   if (panelInfo?.subscribe && typeof ctx.effect === 'function') {
     ctx.effect(() => {
       let previousPanel = panelInfo.getSnapshot().activePanelId
-      return panelInfo.subscribe(() => {
+      const unsubscribe = panelInfo.subscribe(() => {
         const panel = panelInfo.getSnapshot().activePanelId
-        if (previousPanel === WEB_PANEL_ID && panel !== WEB_PANEL_ID) webReturn = undefined
-        if (panel === PANEL_ID && previousPanel !== PANEL_ID && !explicitWorkbenchSelection) setWorkbenchIntent(defaultWorkbenchIntent())
-        else if (previousPanel === PANEL_ID && panel !== PANEL_ID) setWorkbenchIntent()
+        const previous = previousPanel
         previousPanel = panel
+        if (previous === WEB_PANEL_ID && panel !== WEB_PANEL_ID) webReturn = undefined
+        if (panel === PANEL_ID && previous !== PANEL_ID && !explicitWorkbenchSelection) {
+          openNativeWorkbench(releaseNativeMain && workbenchIntent ? workbenchIntent : defaultWorkbenchIntent())
+        } else if (panel !== null && panel !== PANEL_ID && releaseNativeMain) {
+          releaseNativeWorkbench()
+          setWorkbenchIntent()
+        } else if (previous === PANEL_ID && panel !== PANEL_ID && !releaseNativeMain) setWorkbenchIntent()
         updateVisibility()
         refreshWorkbenchCompletionStatus()
       })
+      return () => { unsubscribe(); releaseNativeWorkbench() }
     }, 'multipane: panel selection')
   }
 
@@ -631,11 +762,11 @@ export function apply(ctx: any): void {
       const cursors = new Map<string, string>()
       let activeRead: AbortController | undefined
       let activeReadSource: string | undefined
+      let openingNotice: { source: string; runId: string } | undefined
       let requested = false
       let requestedSource: string | undefined
       let wakeScheduled = false
       let visible: string | undefined
-      let lastVisibleSource: string | undefined
       let visibleSince = Date.now()
       let visibilityVersion = 0
       let waitingForSource = false
@@ -648,8 +779,8 @@ export function apply(ctx: any): void {
       function visibleSource(): string | undefined {
         if (G.document?.visibilityState === 'hidden') return undefined
         const panel = panelInfo.getSnapshot().activePanelId
+        if (isWorkbenchVisible(panel)) return visibleWorkbenchSession
         if (panel === null) return activeSession(sessionList.getSnapshot())
-        if (panel === PANEL_ID) return visibleWorkbenchSession
       }
 
       function schedulePoll(): void {
@@ -680,9 +811,9 @@ export function apply(ctx: any): void {
       function trackVisibility(): boolean {
         const source = visibleSource()
         const sameSource = source === visible
-        // The current source can briefly disappear as its workbench opens.
-        const changedSource = Boolean(source && source !== lastVisibleSource)
-        if (source) lastVisibleSource = source
+        const followsNotice = !sameSource && openingNotice && openingNotice.source === source &&
+          isWorkbenchVisible() && workbenchIntent?.runId === openingNotice.runId
+        if (!sameSource && source) openingNotice = undefined
         if (!sameSource) {
           visible = source
           visibleSince = Date.now()
@@ -712,16 +843,16 @@ export function apply(ctx: any): void {
           }
         }
         schedulePoll()
-        return !sameSource || changedSource || (sameSource && [...observation].some(([id, status]) => {
+        return (!sameSource && !followsNotice) || [...observation].some(([id, status]) => {
           const before = previous.get(id)
           return Boolean(before && ((before.running === true && status.running === false) ||
             (!before.completionUnread && status.completionUnread)))
-        }))
+        })
       }
 
-      function requestPoll(): void {
+      function requestPoll(queueAfterRead = false): void {
         if (!visible || !foreground.isActive() || controller.signal.aborted) return
-        if (activeRead && activeReadSource === visible) return
+        if (!queueAfterRead && activeRead && activeReadSource === visible) return
         requested = true
         requestedSource = visible
         if (wakeScheduled || activeRead) return
@@ -755,7 +886,7 @@ export function apply(ctx: any): void {
         try {
           const signal = G.AbortSignal?.any
             ? G.AbortSignal.any([read.signal, G.AbortSignal.timeout(10_000)]) : read.signal
-          const reply = await callHost('comparison.notifications', { sourceSessionId, since: cursors.get(sourceSessionId) }, signal)
+          const reply = await callHost('comparison.notifications', { sourceSessionId, since: cursors.get(sourceSessionId), summaryOnly: true }, signal)
           const stillVisible = foreground.isActive() && visibleSource() === sourceSessionId && visibilityVersion === version &&
             panelInfo.getSnapshot().activePanelId === panel && workbenchIntent?.key === priorIntentKey
           if (!reply.ok || signal.aborted || !stillVisible) return
@@ -771,7 +902,11 @@ export function apply(ctx: any): void {
           schedulePoll()
           if (waitsForBoundary) return
           if (typeof reply.value?.cursor === 'string') cursors.set(sourceSessionId, reply.value.cursor)
-          if (canOpen) openComparison(sourceSessionId, notice.id, false, true)
+          if (canOpen) {
+            // The source can briefly disappear as this same conversation mounts in the workbench.
+            openingNotice = { source: sourceSessionId, runId: notice.id }
+            openComparison(sourceSessionId, notice.id, false, true)
+          }
         } finally {
           activeRead = undefined
           activeReadSource = undefined
@@ -780,17 +915,17 @@ export function apply(ctx: any): void {
       }
 
       const foreground = subscribeToForeground(() => {
-        trackVisibility()
-        requestPoll()
+        requestPoll(trackVisibility())
       }, () => {
         visibilityVersion++
+        openingNotice = undefined
         requested = false
         requestedSource = undefined
         activeRead?.abort()
         activeReadSource = undefined
         trackVisibility()
       })
-      updateVisibility = () => { if (trackVisibility()) requestPoll() }
+      updateVisibility = () => { if (trackVisibility()) requestPoll(true) }
       const unsubscribeSessions = sessionList.subscribe?.(updateVisibility)
       trackVisibility()
       void pollNotifications()
@@ -836,6 +971,7 @@ export function apply(ctx: any): void {
   function renderWorkbench(props: NativeConversationKit, intent: ComparisonOpenIntent, sourceTitle?: string): any {
     return h(ComparisonWorkbench, {
       key: intent.key, intent,
+      nativeLinkSidebar: Boolean(releaseNativeMain),
       SessionProvider: props.SessionProvider, renderFactorySlot: props.renderFactorySlot,
       renderToolsTrigger: (actions: ToolsMenuAction[], label: string, fallback: any) => {
         if (!nativeToolsMenu) return undefined

@@ -9,7 +9,7 @@ export const PRESETS = [
   { id: 'hexa', label: '六格', count: 6, columns: 'repeat(3, var(--qask-pane-track))', rows: 'repeat(2, minmax(180px, 1fr))' },
 ] as const
 
-/** Layouts offered when starting a comparison or configuring its models. */
+/** Layouts offered by the web chat panel. */
 export const MULTI_WINDOW_PRESETS = PRESETS.filter(preset => preset.id !== 'single')
 
 export function layoutForPaneCount(layout: PaneLayout | undefined, paneCount: number): typeof PRESETS[number] {

@@ -7,45 +7,10 @@ import { comparisonStorageGit, readComparisonRepositoryIdentity } from './compar
 import { liveCheckoutOptions as gitOptions } from './git-checkout.js'
 import { platformName } from './platform.js'
 import { runGit, runGitWithCode } from './safe-git.js'
-import { listWorktrees } from './worktree.js'
-
-export interface WorkbenchMergeTarget {
-  cwd: string
-  branch?: string
-  repositoryIdentity: string
-}
-
-export interface WorkbenchMergeSource {
-  cwd: string
-  branch?: string
-}
-
-type MergeCheckout = { cwd: string; branch?: string; head?: string }
-type MergeStatus = 'ready' | 'source-dirty' | 'target-dirty' | 'source-busy' | 'target-busy' | 'diverged' | 'already-merged' | 'target-unavailable' | 'source-unavailable'
-
-export interface WorkbenchMergePreview {
-  source: MergeCheckout
-  target: MergeCheckout
-  targets: Array<{cwd: string; branch: string}>
-  commits: Array<{id: string; subject: string}>
-  files: string[]
-  truncated: boolean
-  canApply: boolean
-  status: MergeStatus
-  uncommitted?: { files: string[]; truncated: boolean }
-  reason?: string
-  fingerprint: string
-  /** A ready-to-copy command to publish the branch, when a remote exists. */
-  pushHint?: string
-}
-
-export interface WorkbenchMergeResult extends WorkbenchMergePreview {
-  applied: boolean
-  warning?: string
-}
 
 const maxCommits = 100
 const maxFiles = 300
+const sourceInspectionConcurrency = 2
 
 function git(cwd: string, args: string[]): Promise<string> {
   return comparisonStorageGit(cwd, args, gitOptions)
@@ -74,15 +39,18 @@ async function worktreeRoot(cwd: string): Promise<string> {
 
 async function inspectCheckout(root: string, repositoryIdentity: string) {
   if (await readComparisonRepositoryIdentity(root) !== repositoryIdentity) throw new Error('工作目录所属的 Git 仓库已变化。')
-  const [head, ref, metadata, stat, changes, index] = await Promise.all([
-    git(root, ['rev-parse', '--verify', 'HEAD^{commit}']),
-    git(root, ['rev-parse', '--symbolic-full-name', 'HEAD']),
-    git(root, ['rev-parse', '--absolute-git-dir']),
+  const [revision, stat, changes, index] = await Promise.all([
+    git(root, ['rev-parse', '--absolute-git-dir', 'HEAD^{commit}', '--symbolic-full-name', 'HEAD']),
     lstat(root, { bigint: true }),
     git(root, ['-c', 'core.ignoreStat=false', 'status', '--porcelain=v1', '-z', '--untracked-files=all', '--ignore-submodules=none']),
     git(root, ['ls-files', '-v', '-z']),
   ])
-  if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(head)) throw new Error('无法核对当前提交。')
+  // Revision names cannot contain LF. Read from the end so a directory path can.
+  const fields = revision.split('\n')
+  const ref = fields.pop() ?? ''
+  const head = fields.pop() ?? ''
+  const metadata = fields.join('\n')
+  if (!isAbsolute(metadata) || !commitPattern.test(head)) throw new Error('无法核对当前提交。')
   const branch = ref.startsWith('refs/heads/') ? ref.slice(11) : undefined
   const markers = ['index.lock', 'HEAD.lock', 'MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'rebase-apply', 'rebase-merge', 'sequencer', 'BISECT_START']
     .map(marker => join(metadata, marker))
@@ -92,7 +60,7 @@ async function inspectCheckout(root: string, repositoryIdentity: string) {
     throw error
   })))).some(Boolean)
   return { head, branch, directoryIdentity: `${stat.dev}:${stat.ino}`, changes, dirty: Boolean(changes), busy,
-    hiddenFiles: records(index).some(entry => /^[a-zS] /.test(entry)) }
+    hiddenFiles: /(?:^|\0)[a-zS] /.test(index) }
 }
 
 async function fastForward(root: string, repositoryIdentity: string, branch: string, head: string) {
@@ -114,10 +82,6 @@ async function fastForward(root: string, repositoryIdentity: string, branch: str
   return {}
 }
 
-function stop(preview: WorkbenchMergePreview, status: MergeStatus, reason: string): WorkbenchMergePreview {
-  return { ...preview, status, reason, canApply: false, fingerprint: '' }
-}
-
 interface MergeConflictPreview {
   status: 'clean' | 'conflict' | 'unavailable'
   /** Paths that conflict (bounded); empty when the merge is clean. */
@@ -130,6 +94,7 @@ interface MergeConflictPreview {
 
 const maxConflictFiles = 300
 const commitPattern = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/
+const unavailableConflictPreview = (reason: string): MergeConflictPreview => ({ status: 'unavailable', files: [], truncated: false, reason })
 
 /**
  * Dry-run a merge between two commits and report what would conflict.
@@ -141,31 +106,33 @@ const commitPattern = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/
  */
 export async function inspectMergeConflicts(repositoryIdentity: string,
   ours: {cwd: string; commit: string}, theirs: {cwd: string; commit: string}): Promise<MergeConflictPreview> {
-  const unavailable = (reason: string): MergeConflictPreview => ({ status: 'unavailable', files: [], truncated: false, reason })
-  if (!commitPattern.test(ours.commit) || !commitPattern.test(theirs.commit)) return unavailable('无法核对要比较的提交。')
+  if (!commitPattern.test(ours.commit) || !commitPattern.test(theirs.commit)) return unavailableConflictPreview('无法核对要比较的提交。')
   let root: string
   try {
     root = await worktreeRoot(ours.cwd)
-    if (await readComparisonRepositoryIdentity(root) !== repositoryIdentity) return unavailable('工作目录所属的 Git 仓库已变化。')
+    if (await readComparisonRepositoryIdentity(root) !== repositoryIdentity) return unavailableConflictPreview('工作目录所属的 Git 仓库已变化。')
   } catch (error) {
-    return unavailable(error instanceof Error ? error.message : '无法读取工作目录。')
+    return unavailableConflictPreview(error instanceof Error ? error.message : '无法读取工作目录。')
   }
+  return mergeTrees(root, ours.commit, theirs.commit)
+}
+
+async function mergeTrees(root: string, ours: string, theirs: string): Promise<MergeConflictPreview> {
   let result: {stdout: Buffer; code: number}
   try {
-    result = await runGitWithCode(root, ['merge-tree', '--write-tree', '--name-only', '--no-messages', '-z',
-      ours.commit, theirs.commit], {timeout: 120_000})
+    result = await runGitWithCode(root, ['merge-tree', '--write-tree', '--name-only', '--no-messages', '-z', ours, theirs], {timeout: 120_000})
   } catch (error) {
-    return unavailable(error instanceof Error ? error.message : '无法预演合并。')
+    return unavailableConflictPreview(error instanceof Error ? error.message : '无法预演合并。')
   }
   // 0 = clean merge, 1 = conflicts. Anything else is a real failure.
-  if (result.code !== 0 && result.code !== 1) return unavailable('无法预演合并（Git 返回 ' + result.code + '）。')
+  if (result.code !== 0 && result.code !== 1) return unavailableConflictPreview('无法预演合并（Git 返回 ' + result.code + '）。')
   const fields = result.stdout.toString('utf8').split('\0')
   fields.pop() // trailing NUL leaves an empty tail
   const [tree, ...paths] = fields // first field is the resulting tree oid
   const files = paths.slice(0, maxConflictFiles)
   if (result.code === 0) return tree && commitPattern.test(tree)
     ? {status: 'clean', files: [], truncated: false, tree}
-    : unavailable('无法核对预演得到的文件快照。')
+    : unavailableConflictPreview('无法核对预演得到的文件快照。')
   return {status: 'conflict', files, truncated: paths.length > maxConflictFiles, tree}
 }
 
@@ -215,10 +182,11 @@ async function inspectIntegrationDirectory(cwd: string, identity: string) {
   if (isAbsolute(offset) || offset === '..' || offset.startsWith('..' + sep)) {
     throw new Error('工作目录不在对应的 Git 工作树中。')
   }
-  const [state, stat] = await Promise.all([inspectCheckout(root, identity), lstat(requested, {bigint: true})])
+  const [state, stat] = await Promise.all([inspectCheckout(root, identity), offset ? lstat(requested, {bigint: true}) : undefined])
+  const requestedIdentity = stat ? `${stat.dev}:${stat.ino}` : state.directoryIdentity
   return {
     root, state,
-    binding: [requested, root, `${stat.dev}:${stat.ino}`, state.directoryIdentity, state.branch, state.head] as const,
+    binding: [requested, root, requestedIdentity, state.directoryIdentity, state.branch, state.head] as const,
   }
 }
 
@@ -296,7 +264,7 @@ async function changedFiles(root: string, from: string, to: string) {
 
 async function incomingCommits(root: string, from: string, to: string) {
   const fields = records(await git(root, ['log', '-z', '--format=%H%x00%s', '--max-count=' + (maxCommits + 1), from + '..' + to, '--']))
-  const commits: WorkbenchMergePreview['commits'] = []
+  const commits: NonNullable<IntegrationStep['commits']> = []
   for (let index = 0; index < fields.length && commits.length < maxCommits; index += 2) {
     commits.push({id: fields[index], subject: fields[index + 1]})
   }
@@ -327,8 +295,10 @@ async function prepareIntegration(repositoryIdentity: string, target: Integratio
 
   const {root} = destination
   let cursor = destination.state.head
+  let cursorTree: string | undefined
   let stopped = false
-  for (const source of sources) {
+  let inspections: PromiseSettledResult<Awaited<ReturnType<typeof inspectIntegrationSource>>>[] = []
+  for (const [index, source] of sources.entries()) {
     const step: IntegrationStep = {ref: source.ref, label: source.label, branch: source.branch, commit: source.commit,
       status: 'unavailable', files: [], truncated: false}
     preview.steps.push(step)
@@ -337,7 +307,15 @@ async function prepareIntegration(repositoryIdentity: string, target: Integratio
       continue
     }
     try {
-      const checkout = await inspectIntegrationSource(repositoryIdentity, source, root)
+      // Worktree proofs are independent. The virtual merge below still follows selection order.
+      const offset = index % sourceInspectionConcurrency
+      if (offset === 0) {
+        inspections = await Promise.allSettled(sources.slice(index, index + sourceInspectionConcurrency)
+          .map(candidate => inspectIntegrationSource(repositoryIdentity, candidate, root)))
+      }
+      const inspection = inspections[offset]
+      if (inspection.status === 'rejected') throw inspection.reason
+      const checkout = inspection.value
       step.branch = checkout.state.branch
       const {code} = await runGitWithCode(root, ['merge-base', '--is-ancestor', source.commit, cursor])
       if (code === 0) {
@@ -356,14 +334,14 @@ async function prepareIntegration(repositoryIdentity: string, target: Integratio
         (await runGitWithCode(root, ['merge-base', '--is-ancestor', cursor, source.commit])).code === 0
       const result: MergeConflictPreview = fastForward
         ? {status: 'clean', files: [], truncated: false, tree: await git(root, ['rev-parse', '--verify', source.commit + '^{tree}'])}
-        : await inspectMergeConflicts(repositoryIdentity, {cwd: root, commit: cursor}, {cwd: checkout.root, commit: source.commit})
+        : await mergeTrees(root, cursor, source.commit)
       if (result.status === 'conflict') {
         Object.assign(step, {status: result.status, files: result.files, truncated: result.truncated})
         stopped = true
         continue
       }
       if (result.status !== 'clean' || !result.tree) throw new Error(result.reason ?? '无法预演合并。')
-      if (!fastForward && result.tree === await git(root, ['rev-parse', '--verify', cursor + '^{tree}'])) {
+      if (!fastForward && result.tree === (cursorTree ??= await git(root, ['rev-parse', '--verify', cursor + '^{tree}']))) {
         // Choosing the target's contents can resolve a real conflict without changing its tree.
         const mergedHistory = await git(root, ['rev-list', '--merges', '--max-count=1', cursor + '..' + source.commit])
         if (!mergedHistory) throw new Error('该窗口没有可带入的文件改动。')
@@ -375,7 +353,10 @@ async function prepareIntegration(repositoryIdentity: string, target: Integratio
       step.commits = history.commits
       step.truncated = changes.truncated || history.truncated
       if (fastForward) preview.fastForward = true
-      cursor = fastForward ? source.commit : await createMergeCommit(root, result.tree, [cursor, source.commit])
+      if (index + 1 < sources.length) {
+        cursor = await createMergeCommit(root, result.tree, [cursor, source.commit])
+        cursorTree = result.tree
+      }
       execution.push({source, binding: checkout.binding, tree: result.tree})
       step.status = 'clean'
     } catch (error) {
@@ -453,10 +434,14 @@ export async function applyIntegration(repositoryIdentity: string, target: Integ
       }
       const appliedTarget = {cwd: root, branch: destination.state.branch, head: merged}
       if (writesCommit) await beforeApply?.(preview, appliedTarget)
-      for (const {source, binding} of execution) {
-        const checkedSource = await inspectIntegrationSource(repositoryIdentity, source, root)
-        if (JSON.stringify(checkedSource.binding) !== JSON.stringify(binding)) {
-          return fail('窗口分支或目录已变化，请重新预览。')
+      for (let index = 0; index < execution.length; index += sourceInspectionConcurrency) {
+        const batch = execution.slice(index, index + sourceInspectionConcurrency)
+        const checked = await Promise.allSettled(batch.map(({source}) => inspectIntegrationSource(repositoryIdentity, source, root)))
+        for (const [offset, result] of checked.entries()) {
+          if (result.status === 'rejected') throw result.reason
+          if (JSON.stringify(result.value.binding) !== JSON.stringify(batch[offset].binding)) {
+            return fail('窗口分支或目录已变化，请重新预览。')
+          }
         }
       }
       const checkedTarget = await inspectIntegrationTarget(repositoryIdentity, target)
@@ -493,8 +478,10 @@ async function pushHintFor(root: string, branch: string | undefined): Promise<st
   const shellWord = (value: string) => /^[\w./-]+$/.test(value) ? value : "'" + value.replace(/'/g, "'\\''") + "'"
   const command = (remote: string) => `git push -- ${shellWord(remote)} ${shellWord(branch)}`
   try {
-    const upstream = await git(root, ['rev-parse', '--symbolic-full-name', '@{u}'])
-    const remote = await git(root, ['config', '--get', `branch.${branch}.remote`])
+    const [upstream, remote] = await Promise.all([
+      git(root, ['rev-parse', '--symbolic-full-name', '@{u}']),
+      git(root, ['config', '--get', `branch.${branch}.remote`]),
+    ])
     if (remote && remote !== '.' && upstream.startsWith(`refs/remotes/${remote}/`)) {
       return remote === 'origin' ? 'git push' : command(remote)
     }
@@ -505,97 +492,4 @@ async function pushHintFor(root: string, branch: string | undefined): Promise<st
   } catch {
     return undefined
   }
-}
-
-export async function previewWorkbenchMerge(source: WorkbenchMergeSource, target: WorkbenchMergeTarget,
-  targetBranch?: string): Promise<WorkbenchMergePreview> {
-  const preview: WorkbenchMergePreview = { source: { ...source }, target: { cwd: target.cwd, branch: targetBranch ?? target.branch },
-    targets: [], commits: [], files: [], truncated: false, canApply: false, status: 'target-unavailable', fingerprint: '' }
-  let sourceRoot: string
-  let sourceState: Awaited<ReturnType<typeof inspectCheckout>>
-  try {
-    sourceRoot = await worktreeRoot(source.cwd)
-    sourceState = await inspectCheckout(sourceRoot, target.repositoryIdentity)
-    preview.source = { cwd: await realpath(source.cwd), branch: sourceState.branch, head: sourceState.head }
-    if (!sourceState.branch || (source.branch && source.branch !== sourceState.branch)) {
-      return stop(preview, 'source-unavailable', '已采纳窗口的分支已变化，请在会话中核对当前分支。')
-    }
-    preview.targets = (await listWorktrees(sourceRoot)).filter(tree => tree.branch && tree.branch !== sourceState.branch &&
-      !tree.path.split(sep).includes('.qask-recycle'))
-      .map(tree => ({ cwd: tree.path, branch: tree.branch }))
-  } catch (error) {
-    return stop(preview, 'source-unavailable', error instanceof Error ? error.message : '无法读取已采纳窗口的工作目录。')
-  }
-
-  const destination = targetBranch ? preview.targets.find(tree => tree.branch === targetBranch) : target
-  if (!destination?.branch) return stop(preview, 'target-unavailable', '请选择已在本地工作树检出的目标分支。')
-  let targetState: Awaited<ReturnType<typeof inspectCheckout>>
-  try {
-    const targetRoot = await worktreeRoot(destination.cwd)
-    if (targetRoot !== await realpath(destination.cwd)) return stop(preview, 'target-unavailable', '目标工作树的位置已变化，请重新选择。')
-    targetState = await inspectCheckout(targetRoot, target.repositoryIdentity)
-    preview.target = { cwd: targetRoot, branch: destination.branch, head: targetState.head }
-    if (targetState.branch !== destination.branch) return stop(preview, 'target-unavailable', '目标目录已切换分支，请重新选择。')
-  } catch (error) {
-    return stop(preview, 'target-unavailable', error instanceof Error ? error.message : '无法读取目标工作树。')
-  }
-
-  const { head: from } = sourceState
-  const { head: to } = targetState
-  const range = `${to}...${from}`
-  const [counts, history, changes] = await Promise.all([
-    git(sourceRoot, ['rev-list', '--left-right', '--count', range]),
-    incomingCommits(sourceRoot, to, from),
-    changedFiles(sourceRoot, to, from),
-  ])
-  const [targetOnly, sourceOnly] = counts.split(/\s+/).map(Number)
-  preview.commits = history.commits
-  preview.files = changes.files
-  preview.truncated = changes.truncated || history.truncated
-
-  if (sourceState.busy || sourceState.hiddenFiles) return stop(preview, 'source-unavailable', '请在 ' + platformName() + ' 完成当前 Git 操作，并检查隐藏的索引改动。')
-  if (sourceState.dirty) return stop({ ...preview, uncommitted: uncommittedFiles(sourceState.changes) }, 'source-dirty',
-    '请先审阅并提交所选窗口的改动。')
-  if (sourceOnly === 0) return stop(preview, 'already-merged', '目标分支已包含所选提交。')
-  if (targetState.busy || targetState.hiddenFiles) return stop(preview, 'target-unavailable', '请在目标目录完成当前 Git 操作，并检查隐藏的索引改动。')
-  if (targetState.dirty) return stop({ ...preview, uncommitted: uncommittedFiles(targetState.changes) }, 'target-dirty',
-    '目标目录有未提交改动，请先打开目标分支处理。')
-  if (targetOnly > 0) {
-    // The common case: another parallel window was merged into this branch first,
-    // or the user committed to it directly. Two sibling branches can never
-    // fast-forward into each other, so we stop and explain instead of merging.
-    return stop(preview, 'diverged',
-      '目标分支已有其他提交（例如另一路窗口已合入，或你自己提交过）。一次只能合入一路；' +
-      '其余窗口请依次合入，或到 ' + platformName() + ' / PR 中合并。')
-  }
-  if (changes.submodules) return stop(preview, 'target-unavailable', '提交包含 Git 子模块改动，请在 ' + platformName() + ' 或 PR 中审阅和整合。')
-
-  const fingerprint = createHash('sha256').update(JSON.stringify([
-    target.repositoryIdentity, preview.source, sourceRoot, sourceState.directoryIdentity,
-    preview.target, targetState.directoryIdentity,
-  ])).digest('hex')
-  const pushHint = await pushHintFor(preview.target.cwd, preview.target.branch)
-  return { ...preview, canApply: true, status: 'ready', fingerprint, ...(pushHint ? { pushHint } : {}) }
-}
-
-export async function applyWorkbenchMerge(source: WorkbenchMergeSource, target: WorkbenchMergeTarget, fingerprint: string,
-  targetBranch?: string, beforeApply?: (preview: WorkbenchMergePreview) => Promise<void>): Promise<WorkbenchMergeResult> {
-  const preview = await previewWorkbenchMerge(source, target, targetBranch)
-  if (!preview.canApply) return { ...preview, applied: false }
-  const stale = (): WorkbenchMergeResult => ({ ...stop(preview, 'target-unavailable', '分支或目录状态已变化，请重新预览合入。'), applied: false })
-  if (preview.fingerprint !== fingerprint) return stale()
-
-  return withTargetWorktreeLock(preview.target.cwd, async root => {
-    if (root !== preview.target.cwd) return stale()
-    await beforeApply?.(preview)
-    const checked = await previewWorkbenchMerge(source, target, targetBranch)
-    if (!checked.canApply || checked.fingerprint !== fingerprint || !checked.source.head || !checked.target.branch) return stale()
-    try {
-      const verification = await fastForward(root, target.repositoryIdentity, checked.target.branch, checked.source.head)
-      return { ...checked, ...verification, target: { ...checked.target, head: checked.source.head }, applied: true }
-    } catch (error) {
-      const reason = error instanceof Error ? error.message : '无法确认合入结果。'
-      return { ...stop(checked, 'target-unavailable', `请在 ${platformName()} 核对目标分支和文件。${reason}`), applied: false }
-    }
-  })
 }

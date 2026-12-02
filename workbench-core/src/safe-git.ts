@@ -16,7 +16,7 @@
  * Callers choose only what genuinely differs: whether the user's own git
  * config may apply, the stdin payload, the output limit and the timeout.
  */
-import { execFile } from 'node:child_process'
+import { execFile, spawn } from 'node:child_process'
 import { devNull } from 'node:os'
 
 interface SafeGitOptions {
@@ -127,6 +127,36 @@ export function runGitWithCode(cwd: string, args: readonly string[], options: Sa
     })
     child.stdin?.on('error', () => undefined)
     child.stdin?.end(options.input)
+  })
+}
+
+/** Consume stdout as Git produces it without keeping the whole result in memory. */
+export function streamGitOutput(cwd: string, args: readonly string[], consume: (chunk: Buffer) => void,
+  options: Pick<SafeGitOptions, 'includeUserConfig' | 'honorCheckoutConfig' | 'timeout'> = {}): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const child = spawn('git', guardedArgs(args, options), {
+      cwd, env: safeGitEnv(options), stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true,
+    })
+    let failure: unknown
+    const stop = (error: unknown) => {
+      if (failure !== undefined) return
+      failure = error
+      child.kill('SIGKILL')
+    }
+    const timer = setTimeout(() => stop(new Error(`Git ${args[0]} timed out`)), options.timeout ?? DEFAULT_TIMEOUT_MS)
+    timer.unref()
+    child.stdout.on('data', (chunk: Buffer) => {
+      if (failure !== undefined) return
+      try { consume(chunk) } catch (error) { stop(error) }
+    })
+    child.stdout.once('error', stop)
+    child.once('error', error => { failure ??= error })
+    child.once('close', code => {
+      clearTimeout(timer)
+      if (failure !== undefined) reject(failure)
+      else if (code !== 0) reject(new Error(`Git ${args[0]} exited with status ${code}`))
+      else resolve()
+    })
   })
 }
 

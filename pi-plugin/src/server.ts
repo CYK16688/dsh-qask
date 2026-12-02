@@ -8,6 +8,7 @@ import { createHost } from './host.js'
 import { attachmentWireContentType, createBrowserStorage, MAX_ATTACHMENT_WIRE_BYTES } from './browser-storage.js'
 import { filterSessionSkills, listSessionFileReferences } from './session-catalogs.js'
 import { readSessionChanges } from './session-changes.js'
+import { isTranscriptEvent, type WorkbenchEvent } from './pi-runtime.js'
 export { createPiLiveBridge } from './pi-live.js'
 export { piTeamToolDefinitions } from './pi-team.js'
 export { piThemeRoles } from './theme.js'
@@ -43,9 +44,10 @@ function json(response, status, value) {
   response.end(JSON.stringify(value))
 }
 
-function textContent(events) {
-  return events.flatMap(({ type, data, surfaceOp, seq }) => {
-    if (!['user/message', 'assistant/message', 'tool/result'].includes(type) || surfaceOp !== 'append') return []
+function textContent(events: WorkbenchEvent[]) {
+  return events.flatMap(event => {
+    if (!isTranscriptEvent(event)) return []
+    const { type, data, seq } = event
     const blocks = data.message?.content ?? []
     const text = (Array.isArray(blocks) ? blocks : [{ type: 'text', text: blocks }])
       .map((block) => block.type === 'text' ? block.text :
@@ -167,13 +169,8 @@ export async function startWorkbench({
           break
         }
         case 'api/session/get': {
-          const observation = runtime.observe(id)
-          const agent = runtime.get(id)
-          value = { events: textContent(observation.events), streaming: agent?.liveReply ?? '',
-            model: agent?.model.current() ?? observation.projections.values.modelSelection?.next,
-            status: agent?.status ?? 'idle', queue: [...(agent?.inbox?.nextTurn ?? []), ...(agent?.inbox?.nextStep ?? [])],
-            connection: runtime.connectionState(id), teamMember: observation.header.origin === 'subagent',
-            archived: runtime.sessionArchived(id) }
+          const { events, ...session } = runtime.readConversation(id, payload.historyRevision)
+          value = events ? { ...session, events: textContent(events) } : session
           break
         }
         case 'api/session/changes':

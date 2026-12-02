@@ -138,17 +138,9 @@ export function createSessionDeleteDialog(document: Document, actions: SessionDe
         const result = await target.remove(id, impact.token)
         if (!dialog.open) return
         if (result.status === 'pending') {
-          impact = undefined
-          title.textContent = group ? '已安排删除组合会话' : '已安排永久删除'
-          description.textContent = `请完全退出并重新打开 ${hostName}，以完成删除。`
-          status.textContent = ''
           status.hidden = true
-          details.remove()
-          confirm.remove()
-          cancel.textContent = '完成'
-          cancel.className = buttonClass + ' dsh-multipane__button--primary'
-          cancel.disabled = false
-          cancel.focus()
+          offerPreviewRetry(new Error('删除尚未完成，请重新核对后再试。'), '删除失败，请重试。')
+          retry.focus()
         } else if (result.status === 'removed') close()
         else throw new Error(`${hostName} 未确认删除结果，请核对后重试。`)
       } catch (failure) {
@@ -185,6 +177,10 @@ export function createSessionDeleteDialog(document: Document, actions: SessionDe
       try {
         const value = await target.preview(id)
         if (!dialog.open) return
+        if (value.requiresRestart) {
+          offerPreviewRetry(new Error('此会话仍在使用，请稍后重试。'), '无法删除会话。')
+          return
+        }
         const groupImpact = group && 'sessionCount' in value ? value as GroupRemovalImpact : undefined
         impact = value
         title.textContent = group ? `永久删除组合会话「${value.title}」？` : `永久删除「${value.title}」？`
@@ -195,11 +191,8 @@ export function createSessionDeleteDialog(document: Document, actions: SessionDe
           const preserved = groupImpact.preservedSessionCount > 0 ? `（共 ${groupImpact.preservedSessionCount} 个）` : ''
           details.append(element('p', `共享会话和独立的来源会话${preserved}会保留，可继续单独打开。`))
         } else {
-          description.textContent = '聊天消息、回复、工具记录、附件链接和工作台引用将删除。请先另存需要的回复或附件。此操作无法撤销，不创建备份。'
+          description.textContent = '将永久删除这条会话的消息、回复、工具记录、附件链接及关联的工作台记录。此操作无法撤销。'
         }
-        if (value.requiresRestart) details.append(element('p', group
-          ? `确认后，请完全退出并重新打开 ${hostName} 以完成删除。`
-          : `${hostName} 仍持有此会话。确认后，请完全退出并重新打开 ${hostName} 以完成删除。`))
         details.append(element('strong', '保留的成果位置'))
         if (value.directories?.length) {
           const locations = element('ul')

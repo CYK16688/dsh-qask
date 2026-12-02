@@ -3,7 +3,6 @@ import { createWorkbenchHttpHandler, WORKBENCH_API_PREFIX } from '../../workbenc
 import { setPlatformName } from '../../workbench-core/src/platform.js'
 import { ComparisonService } from './comparison.js'
 import { registerComparisonTools } from './comparison-tools.js'
-import { createNativeSessionDeletion } from './session-delete-native.js'
 import { createSessionDeletion, createWorkbenchSessionDeletion } from './session-deletion.js'
 import { installNativeWorktreeHooks } from './native-worktree-hooks.js'
 import { sessionControllerOf, validateComparisonModel } from './model-catalog.js'
@@ -21,6 +20,7 @@ export function apply(ctx: MultipaneHostContext): void {
   setPlatformName('DSH')
   const comparisons = new ComparisonService(ctx, {
     directWorktreeCleanupOnly: true,
+    keepOtherWindowsOnAdoption: true,
     validateModel: model => validateComparisonModel(ctx, model),
     models: async () => {
       const catalog = await sessionControllerOf(ctx).modelCatalog?.()
@@ -29,8 +29,7 @@ export function apply(ctx: MultipaneHostContext): void {
       })))
     },
   })
-  const nativeDeletion = createNativeSessionDeletion(ctx)
-  const sessionDeletion = createSessionDeletion(nativeDeletion, comparisons)
+  const sessionDeletion = createSessionDeletion(comparisons.native.nativeSessionDeletion, comparisons)
   const workbenchDeletion = createWorkbenchSessionDeletion(comparisons.workbenchSessionDeletion, comparisons)
   ctx.effect(() => comparisons.activate(), 'multipane: comparison lifecycle')
   const prepareNativeWorktree = installNativeWorktreeHooks(ctx, comparisons)

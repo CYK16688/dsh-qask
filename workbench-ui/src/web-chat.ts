@@ -318,7 +318,11 @@ export function createWebChatWorkbench(React: ReactHost, Modal?: any, sessionLab
         try {
           result = dispatch ? await dispatch(original.text) : { status: 'unavailable', message: '请等网页加载完成后重试。' }
         } catch { result = uncertainDelivery }
-        return [site.id, { url: site.url, result }]
+        const outcome: WebBroadcastOutcome = { url: site.url, result }
+        const results = new Map(broadcastState.results)
+        results.set(site.id, outcome)
+        updateBroadcast({ results })
+        return [site.id, outcome]
       }))
       const noneDelivered = completed.every(([, { result }]) => result.status === 'blocked' || result.status === 'unavailable')
       updateBroadcast({ results: new Map(completed), sending: false, ...(noneDelivered ? { text: original.text } : {}) })

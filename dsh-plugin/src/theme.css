@@ -150,3 +150,16 @@
 [data-multipane-history-only] [data-composer-seat] {
   display: none;
 }
+
+/* While DSH owns an open sidebar, keep the workbench in the center grid cell. */
+:has(> [data-rightbar-col]):not([data-rightbar-collapsed])
+  .dsh-comparison[data-native-link-sidebar][data-maximized='true'] {
+  position: relative;
+  inset: auto;
+  z-index: auto;
+}
+
+/* Electron's guest renderer otherwise captures the pointer as it crosses the divider. */
+:has(> [data-side='rightbar'][data-dragging]):has([data-native-link-sidebar]) > [data-rightbar-col] webview {
+  pointer-events: none;
+}

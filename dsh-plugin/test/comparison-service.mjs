@@ -11,7 +11,7 @@ import { ComparisonService } from '../lib/comparison.js'
 import { mergeTestExecution } from '../lib/merge-test-execution.js'
 import { ComparisonStore } from '../lib/comparison-store.js'
 import { comparisonAdoptionEligibility } from '../lib/comparison-types.js'
-import { captureComparisonSnapshot, comparisonStorageRoot, materializeComparisonSnapshot, readComparisonSnapshot } from '../lib/comparison-snapshot.js'
+import { captureComparisonSnapshot, comparisonStorageRoot, inspectSnapshotSource, materializeComparisonSnapshot, readComparisonSnapshot } from '../lib/comparison-snapshot.js'
 
 const modelA = { provider: 'local-provider', model: 'model-a' }
 const modelB = { provider: 'local-provider', model: 'model-b' }
@@ -305,9 +305,33 @@ async function recordMergeTest(source, cwd, callId, {exitCode = 0, workdir = cwd
   end(source, 'Verification finished')
 }
 
-async function mergeFixture(t, requestId) {
+async function seedLegacyMerge(service, fake, git, runId, routeId, {targetCwd, targetBranch, targetSessionId, continueInTarget}) {
+  // Exercise receipts that were saved before all new merges moved to integration.
+  const run = await service.get(runId)
+  const route = run.routes.find(item => item.id === routeId)
+  const version = await inspectSnapshotSource(route.cwd, {includeUntracked: 'all'})
+  git('-C', targetCwd, 'merge', '--ff-only', version.head)
+  const at = new Date().toISOString()
+  const source = {cwd: route.cwd, branch: route.branch, head: version.head}
+  const record = {
+    id: 'legacy-' + runId, routeId, resultId: run.selection.resultId, decisionId: run.selection.decisionId,
+    fingerprint: 'legacy-fingerprint', status: 'applied', startedAt: at, appliedAt: at, source,
+    target: {cwd: targetCwd, branch: targetBranch, head: version.head}, targetSessionId,
+    ...(continueInTarget && {continueInTarget: true,
+      continuationSource: {...source, routeId, sessionId: route.sessionId, attempt: route.attempt}}),
+    verification: {status: 'pending', command: run.testCommand,
+      sourceAtSeq: targetSessionId ? (fake.session(targetSessionId).events.at(-1)?.seq ?? -1) : -1,
+      version: {head: version.head, contentFingerprint: version.contentFingerprint}},
+  }
+  await service.store.update(db => { db.runs.find(item => item.id === runId).merges = [record] })
+  return record
+}
+
+async function integrationFixture(t, requestId) {
   const fixtureState = await fixture(t)
   const {cwd, fake, service, git} = fixtureState
+  git('config', 'user.name', 'Test')
+  git('config', 'user.email', 'test@example.org')
   await writeFile(join(cwd, 'README.md'), 'common original\n')
   const run = await settledStart(service, {nativeWorkbench: true, requireGitChoice: true, sourceSessionId: sourceId,
     question: '', clientRequestId: requestId, testCommand: 'npm test'})
@@ -321,7 +345,7 @@ async function mergeFixture(t, requestId) {
     'commit', '-qm', 'Candidate implementation')
   fake.complete(route.sessionId, sent.routes[1].dispatches.at(-1).requestId, 'Candidate ready')
   await service.select(run.id, route.id, (await service.get(run.id)).routes[1].result.id)
-  const preview = await service.previewMerge(run.id)
+  const preview = await service.previewIntegration(run.id, [route.id])
   assert.equal(preview.canApply, true, preview.reason)
   const targetTest = callId => recordMergeTest(fake.source, cwd, callId)
   return {...fixtureState, run, route, preview, targetTest}
@@ -352,10 +376,13 @@ test('saved workbench groups retain original members and layout while names can 
   assert.deepEqual(groups.map(group => group.id), [task.id, standalone.id, 'legacy-task'])
   const [nativeGroup, dualGroup, legacyGroup] = groups
   assert.equal(nativeGroup.title, '主会话标题')
+  assert.equal(nativeGroup.generatedTitle, undefined)
   assert.equal(nativeGroup.hasConversation, true)
   assert.equal(nativeGroup.members[0].createdByWorkbench, undefined)
   assert.ok(nativeGroup.members.slice(1).every(member => member.createdByWorkbench))
   assert.equal(dualGroup.title, '2 窗口工作台')
+  assert.equal(dualGroup.generatedTitle, true)
+  assert.ok(dualGroup.members.every(member => member.generatedTitle === true))
   assert.ok(dualGroup.members.every(member => member.createdByWorkbench))
   assert.equal(dualGroup.layout, 'dual')
   assert.equal(dualGroup.hasConversation, true)
@@ -367,13 +394,15 @@ test('saved workbench groups retain original members and layout while names can 
   assert.deepEqual(await service.workbenches(join(cwd, 'other-project'), childId), [])
   assert.deepEqual(await service.workbenches(cwd, standalone.sourceSessionId), [], 'a standalone source marker is not a native member')
 
-  const renamed = await service.renameWorkbench(standalone.id, '  我的双窗口  ')
-  assert.equal(renamed.title, '我的双窗口')
+  const renamed = await service.renameWorkbench(standalone.id, '  窗口 1  ')
+  assert.equal(renamed.title, '窗口 1')
+  assert.equal(renamed.generatedTitle, undefined)
   assert.deepEqual(renamed.members, dualGroup.members)
   assert.equal(renamed.layout, dualGroup.layout)
   const reopened = new ComparisonService({workspaceRegistry: {archivedSessionIds: [childId]}}, options)
   const [saved] = await reopened.workbenches(cwd, childId)
-  assert.equal(saved.title, '我的双窗口')
+  assert.equal(saved.title, '窗口 1')
+  assert.equal(saved.generatedTitle, undefined)
   assert.deepEqual(saved.members.map(member => member.sessionId), standalone.routes.map(route => route.sessionId))
   assert.equal(saved.members[1].archived, true)
   assert.equal(saved.members[1].unavailable, undefined)
@@ -984,6 +1013,36 @@ test('a task opened through the Git launch entry uses read-only permissions when
   assert.equal(fake.createAttempts[0].chatOnly, true)
 })
 
+test('a task exposes ready windows while a sibling opens after the first Git commit', {timeout: 12_000}, async t => {
+  const {cwd, fake, service, git} = await fixture(t)
+  git('symbolic-ref', 'HEAD', 'refs/heads/first-commit')
+  git('read-tree', '--empty')
+  await service.saveSettings({...await service.settings(), taskWindowCount: 3})
+  const waiting = await settledStart(service, {nativeWorkbench: true, requireGitChoice: true, sourceSessionId: sourceId, question: ''})
+  assert.equal(waiting.gitSetupRequired, true)
+  git('add', 'README.md')
+  git('-c', 'user.name=Test', '-c', 'user.email=test@example.org', '-c', 'commit.gpgSign=false', 'commit', '-qm', 'Confirm first commit')
+  let releaseSlow
+  const slow = new Promise(resolve => { releaseSlow = resolve })
+  fake.beforeCreate.set(waiting.routes[1].title, () => slow)
+  const launch = service.resumeGitLaunch(waiting.id)
+  try {
+    const configured = await Promise.race([launch, delay(5000, undefined, {ref: false})])
+    assert.ok(configured, 'confirming Git returns before the slow window is created')
+    assert.equal(configured.gitSetupRequired, undefined)
+    const progress = await readPreparedWindow(service, waiting.id, 2)
+    assert.ok(progress, 'preparation shows the other window as soon as it is ready')
+    assert.deepEqual(progress.routes.map(route => route.phase), ['idle', 'preparing', 'idle'])
+    assert.equal(progress.routes[0].cwd, cwd)
+    assert.equal(progress.routes[1].cwd, undefined)
+    assert.equal(progress.routes[2].cwd, fake.session(progress.routes[2].sessionId).cwd)
+  } finally {
+    releaseSlow()
+    await launch
+    await service.get(waiting.id)
+  }
+})
+
 test('the workbench no longer switches a window between read-only and writable modes', async (t) => {
   const {fake, service} = await fixture(t)
   const preset = {id: 'task-mode', name: '双外援', mode: 'plan', slots}
@@ -1206,7 +1265,7 @@ test('an empty project can initialize Git and open an independent native worktre
   assert.deepEqual(fake.deliveries, [])
 })
 
-test('continues the adopted conversation in the actual merged worktree without sending a message', async (t) => {
+test('continues the adopted conversation from a legacy merge receipt without sending a message', async (t) => {
   const {root, cwd, fake, service, options, git} = await fixture(t)
   git('restore', '--', 'README.md')
   const base = git('rev-parse', 'HEAD')
@@ -1228,13 +1287,10 @@ test('continues the adopted conversation in the actual merged worktree without s
     candidate.workspaceTransition = {choice: {mode: 'create'}, sourceSessionId: route.sessionId, sourceCwd: route.cwd,
       atSeq: result.endSeq, attempt: 4, allocated: {...candidate.allocatedWorktree, path: abandonedWorktree, branch: 'abandoned'}}
   })
-  const preview = await service.previewMerge(opened.id, 'release')
-  assert.ok(preview.canApply, preview.reason)
   await assert.rejects(service.continueAfterMerge(opened.id, 'unconfirmed'), {code: 'bad-state'})
-  const merged = await service.applyMerge(opened.id, preview.fingerprint, 'release', true)
-  assert.ok(merged.applied, merged.reason)
-  assert.equal(merged.merge.continueInTarget, true)
-  const mergeId = merged.merge.id
+  const merged = await seedLegacyMerge(service, fake, git, opened.id, route.id,
+    {targetCwd: target, targetBranch: 'release', continueInTarget: true})
+  const mergeId = merged.id
   const savedEvents = await fake.native.readDurableEvents(route.sessionId)
   const sent = fake.deliveries.length
 
@@ -1276,7 +1332,7 @@ test('continues the adopted conversation in the actual merged worktree without s
   git('-C', target, 'switch', '-qc', 'unrelated-release')
   await assert.rejects(restarted.continueAfterMerge(opened.id, mergeId), {code: 'source-changed'})
   git('-C', target, 'switch', '-q', 'release')
-  assert.equal((await restarted.applyMerge(opened.id, preview.fingerprint, 'release', true)).merge.id, mergeId)
+  assert.equal((await restarted.continueAfterMerge(opened.id, mergeId)).sessionId, resumed.sessionId)
 })
 
 test('native standalone defaults to the project in window 1 and independent worktrees from one commit', async (t) => {
@@ -1501,28 +1557,6 @@ test('DSH adoption and mainline integration preserve both worktree histories acr
   await assert.rejects(restarted.continueAfterIntegration(opened.id, first.receiptId), {code: 'comparison-stale-selection'})
 })
 
-test('starts implementation in the adopted independent worktree and queues the chosen plan once', async (t) => {
-  const {cwd, fake, service} = await fixture(t)
-  const opened = await service.openStandalone({nativeWorkbench: true, requireGitChoice: true, layout: 'dual',
-    clientRequestId: 'implement-in-place', cwd})
-  const route = (await service.get(opened.id)).routes[1]
-  fake.session(route.sessionId).model = modelB
-  const sent = await service.followup(opened.id, {clientRequestId: 'implementation-plan', routeIds: [route.id], text: 'Plan a fix'})
-  fake.complete(route.sessionId, sent.routes[1].dispatches.at(-1).requestId, 'The chosen implementation plan')
-  const result = (await service.get(opened.id)).routes[1].result
-  const adopted = await service.select(opened.id, route.id, result.id)
-  const args = [opened.id, route.id, route.sessionId, adopted.run.selection.decisionId]
-  const [started, repeated] = await Promise.all([service.startImplementation(...args), service.startImplementation(...args)])
-  assert.equal(started.run.selection.sessionId, route.sessionId)
-  assert.equal(repeated.run.selection.sessionId, route.sessionId)
-  assert.equal(started.run.routes[1].cwd, route.cwd)
-  assert.equal(started.run.routes[1].taskMode, 'trial')
-  assert.equal(started.run.selection.resultId, result.id)
-  assert.equal(fake.createAttempts.length, 2)
-  assert.deepEqual(fake.writableChecks, [{id: route.sessionId, path: route.cwd, root: route.repoRoot}])
-  assert.equal(fake.deliveries.filter(delivery => delivery.text.includes('The chosen implementation plan')).length, 1)
-})
-
 test('a bound workbench lists all repository worktrees and can create one without moving any session', async (t) => {
   const {root, cwd, fake, service, git} = await fixture(t)
   const external = join(root, 'external-checkout')
@@ -1590,7 +1624,7 @@ test('adopted chat can confirm its first Git commit and continue the same window
   const result = (await service.get(opened.id)).routes[0].result
   const adopted = await service.select(opened.id, route.id, result.id)
   const args = [opened.id, route.id, route.sessionId, adopted.run.selection.decisionId]
-  await assert.rejects(service.startImplementation(...args), {code: 'git-setup-required'})
+  await assert.rejects(service.prepareImplementation(...args), {code: 'git-setup-required'})
   await assert.rejects(readFile(join(cwd, '.git', 'HEAD')), {code: 'ENOENT'})
   const previous = [process.env.GIT_AUTHOR_NAME, process.env.GIT_AUTHOR_EMAIL, process.env.GIT_COMMITTER_NAME, process.env.GIT_COMMITTER_EMAIL]
   const names = ['GIT_AUTHOR_NAME', 'GIT_AUTHOR_EMAIL', 'GIT_COMMITTER_NAME', 'GIT_COMMITTER_EMAIL']
@@ -1600,28 +1634,30 @@ test('adopted chat can confirm its first Git commit and continue the same window
     else process.env[key] = previous[index]
   }))
   const preview = await service.previewInitialGit(cwd)
-  await assert.rejects(service.startImplementation(opened.id, route.id, route.sessionId, 'outdated-decision',
+  await assert.rejects(service.prepareImplementation(opened.id, route.id, route.sessionId, 'outdated-decision',
     {fingerprint: preview.fingerprint, paths: ['answer.txt']}), {code: 'bad-state'})
   await assert.rejects(readFile(join(cwd, '.git', 'HEAD')), {code: 'ENOENT'})
   fake.failCreate.add(route.title)
-  await assert.rejects(service.startImplementation(...args, {fingerprint: preview.fingerprint, paths: ['answer.txt']}), /Fixture directory refused/)
+  await assert.rejects(service.prepareImplementation(...args, {fingerprint: preview.fingerprint, paths: ['answer.txt']}), /Fixture directory refused/)
   const pending = (await service.get(opened.id)).routes[0].implementationPreparation
   assert.equal((await service.get(opened.id)).selection.sessionId, route.sessionId)
   const restarted = new ComparisonService({}, options)
-  const started = await restarted.startImplementation(...args)
-  const selected = started.run.routes[0]
-  assert.equal(started.run.id, opened.id)
+  const deliveries = fake.deliveries.length
+  const prepared = await restarted.prepareImplementation(...args)
+  const selected = prepared.run.routes[0]
+  assert.equal(prepared.run.id, opened.id)
   assert.equal(selected.id, route.id)
   assert.equal(selected.cwd, pending.allocated.path)
   assert.notEqual(selected.sessionId, route.sessionId)
-  assert.equal(started.run.routes[1].sessionId, sibling.sessionId)
-  assert.equal(started.run.routes[1].cwd, cwd)
-  assert.equal(started.run.selection.resultId, result.id)
-  assert.equal(started.run.selection.sessionId, selected.sessionId)
+  assert.equal(prepared.run.routes[1].sessionId, sibling.sessionId)
+  assert.equal(prepared.run.routes[1].cwd, cwd)
+  assert.equal(prepared.run.selection.resultId, result.id)
+  assert.equal(prepared.run.selection.sessionId, selected.sessionId)
   assert.equal(selected.priorAttempts[0].result.id, result.id)
   assert.ok(fake.session(selected.sessionId).events.some(event => JSON.stringify(event).includes('Change answer.txt to 42')))
+  assert.equal(fake.deliveries.length, deliveries, 'preparation never sends an implementation instruction')
   await writeFile(join(selected.cwd, 'answer.txt'), '42\n')
-  fake.complete(selected.sessionId, selected.dispatches[0].requestId, 'Implemented and verified')
+  await completePlan(restarted, fake, opened.id, selected, 'continue-edits', 'Implemented and verified')
   const finished = await restarted.get(opened.id)
   assert.equal(finished.routes[0].dispatches.length, 1, 'inherited history is not a second dispatch')
   assert.equal(finished.routes[0].result.status, 'completed')
@@ -1631,36 +1667,7 @@ test('adopted chat can confirm its first Git commit and continue the same window
   assert.equal(execFileSync('git', ['-C', cwd, 'ls-files'], {encoding: 'utf8'}).trim(), 'answer.txt')
 })
 
-test('a newly adopted plan in the same window gets its own implementation and preserves the earlier result', async (t) => {
-  const {cwd, fake, service, options} = await fixture(t)
-  const opened = await service.openStandalone({nativeWorkbench: true, requireGitChoice: true, layout: 'dual',
-    clientRequestId: 'implement-revised-plan', cwd})
-  const route = (await service.get(opened.id)).routes[1]
-  fake.session(route.sessionId).model = modelB
-  const firstResult = await completePlan(service, fake, opened.id, route, 'first-plan', 'First implementation proposal')
-  const firstAdoption = await service.select(opened.id, route.id, firstResult.id)
-  const first = await service.startImplementation(opened.id, route.id, route.sessionId, firstAdoption.run.selection.decisionId)
-  const firstDispatch = first.run.routes[1].dispatches.at(-1)
-  fake.complete(route.sessionId, firstDispatch.requestId, 'Finished the first implementation')
-  const revisedResult = await completePlan(service, fake, opened.id, route, 'revised-plan', 'Revised implementation proposal')
-  const revisedAdoption = await service.select(opened.id, route.id, revisedResult.id)
-  assert.notEqual(revisedAdoption.run.selection.decisionId, firstAdoption.run.selection.decisionId)
-  const restarted = new ComparisonService({}, options)
-  const count = fake.deliveries.length
-  const args = [opened.id, route.id, route.sessionId, revisedAdoption.run.selection.decisionId]
-  const [revised, repeated] = await Promise.all([restarted.startImplementation(...args), restarted.startImplementation(...args)])
-  assert.equal(fake.deliveries.length, count + 1)
-  assert.match(revised.text, /Revised implementation proposal/)
-  assert.doesNotMatch(revised.text, /First implementation proposal/)
-  assert.equal(repeated.text, revised.text)
-  assert.notEqual(revised.run.routes[1].dispatches.at(-1).requestId, firstDispatch.requestId)
-  assert.equal(revised.run.routes[1].dispatches.find(dispatch => dispatch.id === firstDispatch.id).result.replies[0],
-    'Finished the first implementation')
-  assert.equal(revised.run.routes[1].sessionId, route.sessionId)
-  assert.equal(revised.run.routes[1].cwd, route.cwd)
-})
-
-test('a newer reply after adoption requires selecting the current plan before implementation', async (t) => {
+test('a newer reply after adoption requires selecting the current plan before preparing its worktree', async (t) => {
   const {cwd, fake, service} = await fixture(t)
   const opened = await service.openStandalone({nativeWorkbench: true, requireGitChoice: true, layout: 'dual',
     clientRequestId: 'implementation-plan-changed', cwd})
@@ -1670,37 +1677,13 @@ test('a newer reply after adoption requires selecting the current plan before im
   const adopted = await service.select(opened.id, route.id, original.id)
   const current = await completePlan(service, fake, opened.id, route, 'updated-discussion', 'The updated proposal')
   const count = fake.deliveries.length
-  await assert.rejects(service.startImplementation(opened.id, route.id, route.sessionId, adopted.run.selection.decisionId),
+  await assert.rejects(service.prepareImplementation(opened.id, route.id, route.sessionId, adopted.run.selection.decisionId),
     {code: 'comparison-stale-result'})
   assert.equal(fake.deliveries.length, count)
   const selected = await service.select(opened.id, route.id, current.id)
-  const implemented = await service.startImplementation(opened.id, route.id, route.sessionId, selected.run.selection.decisionId)
-  assert.match(implemented.text, /The updated proposal/)
-})
-
-test('a confirmed cancelled implementation retries once on the same window with a new native request', async (t) => {
-  const {cwd, fake, service, options} = await fixture(t)
-  const opened = await service.openStandalone({nativeWorkbench: true, requireGitChoice: true, layout: 'dual',
-    clientRequestId: 'implementation-cancel-retry', cwd})
-  const route = (await service.get(opened.id)).routes[0]
-  fake.session(route.sessionId).model = modelA
-  const result = await completePlan(service, fake, opened.id, route, 'cancelled-plan', 'The selected proposal')
-  const adopted = await service.select(opened.id, route.id, result.id)
-  const args = [opened.id, route.id, route.sessionId, adopted.run.selection.decisionId]
-  const started = await service.startImplementation(...args)
-  const dispatch = started.run.routes[0].dispatches.at(-1)
-  const cancelled = await service.cancel(opened.id, route.id, dispatch.id)
-  assert.equal(cancelled.routes[0].dispatches.at(-1).phase, 'cancelled')
-  const restarted = new ComparisonService({}, options)
-  const count = fake.deliveries.length
-  const [retried] = await Promise.all([restarted.startImplementation(...args), restarted.startImplementation(...args)])
-  const next = retried.run.routes[0].dispatches.at(-1)
-  assert.notEqual(next.requestId, dispatch.requestId)
-  assert.equal(next.phase, 'queued')
-  assert.equal(next.text, dispatch.text)
-  assert.equal(retried.run.routes[0].sessionId, route.sessionId)
-  assert.equal(fake.deliveries.length, count + 1)
-  assert.equal(fake.session(route.sessionId).queue.length, 1)
+  const prepared = await service.prepareImplementation(opened.id, route.id, route.sessionId, selected.run.selection.decisionId)
+  assert.equal(prepared.run.selection.resultId, current.id)
+  assert.equal(fake.deliveries.length, count)
 })
 
 test('implementation preparation recovers after a failed fork and model changes while keeping existing files', async (t) => {
@@ -1713,48 +1696,25 @@ test('implementation preparation recovers after a failed fork and model changes 
   const adopted = await service.select(opened.id, route.id, result.id)
   const args = [opened.id, route.id, route.sessionId, adopted.run.selection.decisionId]
   fake.failCreate.add(route.title)
-  await assert.rejects(service.startImplementation(...args), /Fixture directory refused/)
+  await assert.rejects(service.prepareImplementation(...args), /Fixture directory refused/)
   const pending = (await service.get(opened.id)).routes[0].implementationPreparation
   const marker = join(pending.allocated.path, 'recover-this-output.txt')
   await writeFile(marker, 'Preserve the output in the pending worktree\n')
   await fake.native.selectLayoutModel(route.sessionId, modelB)
   await fake.native.selectLayoutModel(route.sessionId, modelA)
   const restarted = new ComparisonService({}, options)
-  const resumed = await restarted.startImplementation(...args)
+  const deliveries = fake.deliveries.length
+  const resumed = await restarted.prepareImplementation(...args)
   const selected = resumed.run.routes[0]
   assert.equal(resumed.run.selection.sessionId, selected.sessionId)
   assert.equal(selected.implementationPreparation, undefined)
-  assert.equal(selected.dispatches.at(-1).phase, 'queued')
+  assert.equal(fake.deliveries.length, deliveries)
   assert.ok(fake.session(selected.sessionId).events.some(event => JSON.stringify(event).includes('Keep the full chosen plan')))
   assert.equal(await readFile(marker, 'utf8'), 'Preserve the output in the pending worktree\n')
   assert.equal(await readFile(join(cwd, 'README.md'), 'utf8'), 'common uncommitted work\n')
 })
 
-test('a failed implementation retries in the existing worktree without erasing its partial changes', async (t) => {
-  const {cwd, fake, service} = await fixture(t)
-  const opened = await service.openStandalone({nativeWorkbench: true, requireGitChoice: true, layout: 'dual',
-    clientRequestId: 'implementation-failed-retry', cwd})
-  const route = (await service.get(opened.id)).routes[0]
-  fake.session(route.sessionId).model = modelA
-  const result = await completePlan(service, fake, opened.id, route, 'retryable-plan', 'Implement this confirmed plan')
-  const adopted = await service.select(opened.id, route.id, result.id)
-  const args = [opened.id, route.id, route.sessionId, adopted.run.selection.decisionId]
-  const started = await service.startImplementation(...args)
-  const initial = started.run.routes[0].dispatches.at(-1)
-  await writeFile(join(route.cwd, 'README.md'), 'Useful partial implementation\n')
-  fake.complete(route.sessionId, initial.requestId, 'Stopped after a tool error', {reason: 'error'})
-  assert.equal((await service.get(opened.id)).routes[0].dispatches.at(-1).result.status, 'failed')
-  const count = fake.deliveries.length
-  const retried = await service.startImplementation(...args)
-  assert.equal(fake.deliveries.length, count + 1)
-  assert.notEqual(retried.run.routes[0].dispatches.at(-1).requestId, initial.requestId)
-  assert.equal(retried.run.routes[0].cwd, route.cwd)
-  assert.equal(retried.run.routes[0].sessionId, route.sessionId)
-  assert.equal(await readFile(join(route.cwd, 'README.md'), 'utf8'), 'Useful partial implementation\n')
-  assert.match(retried.text, /Implement this confirmed plan/)
-})
-
-test('an older task workbench cannot start implementation after the mainline adopted another workbench', async (t) => {
+test('an older task workbench cannot prepare its worktree after the mainline adopted another workbench', async (t) => {
   const {fake, service} = await fixture(t)
   const first = await settledStart(service, {nativeWorkbench: true, sourceSessionId: sourceId, question: '',
     clientRequestId: 'older-task-workbench'})
@@ -1769,7 +1729,7 @@ test('an older task workbench cannot start implementation after the mainline ado
   const currentResult = await completePlan(service, fake, second.id, b, 'newer-task-plan', 'Current adopted proposal')
   await service.select(second.id, b.id, currentResult.id)
   const count = fake.deliveries.length
-  await assert.rejects(service.startImplementation(first.id, a.id, a.sessionId, older.run.selection.decisionId),
+  await assert.rejects(service.prepareImplementation(first.id, a.id, a.sessionId, older.run.selection.decisionId),
     {code: 'comparison-stale-selection'})
   assert.equal((await service.list(sourceId)).continuationSessionId, b.sessionId)
   assert.equal(fake.deliveries.length, count)
@@ -1805,7 +1765,7 @@ test('a newer adoption during an older implementation fork keeps the mainline co
     await service.select(second.id, b.id, currentResult.id)
   })
   const count = fake.deliveries.length
-  await assert.rejects(service.startImplementation(first.id, a.id, a.sessionId, older.run.selection.decisionId),
+  await assert.rejects(service.prepareImplementation(first.id, a.id, a.sessionId, older.run.selection.decisionId),
     {code: 'comparison-stale-selection'})
   assert.equal((await service.list(sourceId)).continuationSessionId, b.sessionId)
   assert.equal(fake.deliveries.length, count)
@@ -1813,7 +1773,7 @@ test('a newer adoption during an older implementation fork keeps the mainline co
   assert.equal(await readFile(join(forkPath, 'keep-fork-output.txt'), 'utf8'), 'Pending fork output\n')
 })
 
-test('Git merge receipts survive restart and verification only accepts new target tests for the merged content', async (t) => {
+test('legacy Git merge receipts survive restart and verification only accepts new target tests for the merged content', async (t) => {
   const {cwd, fake, service, options, git} = await fixture(t)
   await writeFile(join(cwd, 'README.md'), 'common original\n')
   const targetTest = (callId, exitCode, workdir = cwd) => recordMergeTest(fake.source, cwd, callId, {exitCode, workdir})
@@ -1831,22 +1791,18 @@ test('Git merge receipts survive restart and verification only accepts new targe
   const candidateHead = git('-C', route.cwd, 'rev-parse', 'HEAD')
   fake.complete(route.sessionId, sent.routes[1].dispatches.at(-1).requestId, 'Implemented and candidate tests passed', {testCommand: 'npm test'})
   await service.select(opened.id, route.id, (await service.get(opened.id)).routes[1].result.id)
-  const preview = await service.previewMerge(opened.id)
-  assert.equal(preview.canApply, true, preview.reason)
-  const applied = await service.applyMerge(opened.id, preview.fingerprint)
-  assert.equal(applied.merge.status, 'applied')
-  assert.equal(applied.merge.source.head, candidateHead)
-  assert.equal(applied.merge.target.head, candidateHead)
-  assert.equal(applied.merge.targetSessionId, sourceId)
-  assert.equal(applied.merge.verification.status, 'pending', 'candidate tests and old target tests do not verify the merge')
+  const applied = await seedLegacyMerge(service, fake, git, opened.id, route.id,
+    {targetCwd: cwd, targetBranch: 'main', targetSessionId: sourceId})
   assert.equal(await readFile(join(cwd, 'README.md'), 'utf8'), 'verified candidate change\n')
 
   const restarted = new ComparisonService({}, options)
   const restored = (await restarted.get(opened.id)).merges.at(-1)
-  assert.equal(restored.id, applied.merge.id)
-  assert.equal(restored.verification.status, 'pending')
-  const repeated = await restarted.applyMerge(opened.id, preview.fingerprint)
-  assert.equal(repeated.merge.id, applied.merge.id)
+  assert.equal(restored.id, applied.id)
+  assert.equal(restored.status, 'applied')
+  assert.equal(restored.source.head, candidateHead)
+  assert.equal(restored.target.head, candidateHead)
+  assert.equal(restored.targetSessionId, sourceId)
+  assert.equal(restored.verification.status, 'pending', 'candidate tests and old target tests do not verify the merge')
   assert.equal((await restarted.get(opened.id)).merges.length, 1)
 
   await targetTest('wrong-worktree-test', 0, route.cwd)
@@ -1880,7 +1836,7 @@ test('Git merge receipts survive restart and verification only accepts new targe
   const changed = (await restarted.get(opened.id)).merges.at(-1)
   assert.equal(changed.targetChanged, true)
   assert.equal(changed.verification.status, 'passed', 'the historical result remains recorded with a changed-target marker')
-  assert.equal(changed.id, applied.merge.id)
+  assert.equal(changed.id, applied.id)
   await restarted.store.update(db => {
     const saved = db.runs.find(item => item.id === opened.id).merges.at(-1)
     delete saved.verification.evidence.provenance.checkout
@@ -1890,62 +1846,35 @@ test('Git merge receipts survive restart and verification only accepts new targe
   assert.equal(legacy.verification.evidence.provenance.exitCode, 0)
 })
 
-test('tests run while a merge is being prepared cannot verify the new target and repeated refreshes keep evidence stable', async (t) => {
-  const {fake, service, run, preview, targetTest, git} = await mergeFixture(t, 'merge-time-boundary')
+test('tests run while an integration is being prepared cannot verify the new target and repeated refreshes keep evidence stable', async (t) => {
+  const {fake, service, run, route, preview, targetTest, git} = await integrationFixture(t, 'integration-time-boundary')
   const initialHead = git('rev-parse', 'HEAD')
   const update = service.store.update.bind(service.store)
   let injected = false
   service.store.update = async callback => {
     const result = await update(callback)
     const saved = (await service.store.read()).runs.find(item => item.id === run.id)
-    if (!injected && saved.merges?.some(record => record.status === 'applying')) {
+    if (!injected && saved.integrationIntents?.length) {
       injected = true
       assert.equal(git('rev-parse', 'HEAD'), initialHead)
       await targetTest('tests-on-old-code-during-merge')
     }
     return result
   }
-  const applied = await service.applyMerge(run.id, preview.fingerprint)
+  const applied = await service.applyIntegration(run.id, preview.fingerprint, [route.id])
   assert.equal(injected, true)
-  assert.equal(applied.merge.status, 'applied')
-  assert.equal(applied.merge.verification.status, 'pending')
-  assert.ok(applied.merge.verification.sourceAtSeq >= fake.source.events.at(-1).seq)
-  assert.equal((await service.get(run.id)).merges.at(-1).verification.status, 'pending')
+  assert.equal(applied.applied, true, applied.error)
+  assert.equal(applied.receipt.verification.status, 'pending')
+  assert.ok(applied.receipt.verification.sourceAtSeq >= fake.source.events.at(-1).seq)
+  assert.equal((await service.get(run.id)).integrations.at(-1).verification.status, 'pending')
   await targetTest('tests-after-merge')
-  const verified = (await service.get(run.id)).merges.at(-1)
+  const verified = (await service.get(run.id)).integrations.at(-1)
   assert.equal(verified.verification.status, 'passed')
   assert.equal(verified.verification.evidence.provenance.callSeq,
     fake.source.events.find(event => event.type === 'tool/call' && event.data.callId === 'tests-after-merge').seq)
   await delay(5)
-  const repeated = (await service.get(run.id)).merges.at(-1)
+  const repeated = (await service.get(run.id)).integrations.at(-1)
   assert.deepEqual(repeated, verified)
-})
-
-test('a retry after a failed merge intent returns the latest successful receipt on subsequent delivery', async (t) => {
-  const {fake, service, options, run, preview} = await mergeFixture(t, 'merge-retry-intent')
-  const update = service.store.update.bind(service.store)
-  let blocked = false
-  service.store.update = async callback => {
-    const result = await update(callback)
-    const saved = (await service.store.read()).runs.find(item => item.id === run.id)
-    if (!blocked && saved.merges?.some(record => record.status === 'applying')) {
-      blocked = true
-      fake.source.queue.push({id: 'target-became-busy', content: blocks('Another task'), source: {kind: 'user', rpcId: 'other-task'}})
-    }
-    return result
-  }
-  await assert.rejects(service.applyMerge(run.id, preview.fingerprint), {code: 'stale-preview'})
-  const failed = (await service.get(run.id)).merges.at(-1)
-  assert.equal(failed.status, 'uncertain')
-  fake.source.queue.length = 0
-  const applied = await service.applyMerge(run.id, preview.fingerprint)
-  assert.equal(applied.merge.status, 'applied')
-  assert.notEqual(applied.merge.id, failed.id)
-  const restarted = new ComparisonService({}, options)
-  const repeated = await restarted.applyMerge(run.id, preview.fingerprint)
-  assert.equal(repeated.merge.id, applied.merge.id)
-  assert.equal(repeated.merge.status, 'applied')
-  assert.equal((await restarted.get(run.id)).merges.length, 2)
 })
 
 test('adopting a window can immediately delete confirmed worktrees while retaining protected results and Git refs', async (t) => {
@@ -2196,6 +2125,23 @@ test('opens native standalone layouts and retains the conversation when changing
   assert.equal(fake.deliveries.length, 1)
   const task = await settledStart(service, {nativeWorkbench: true, sourceSessionId: sourceId, question: ''})
   assert.equal(task.routes.length, 6)
+})
+
+test('switches to an existing worktree whose branch also names a tag', async t => {
+  const {cwd, root, service, git} = await fixture(t)
+  const borrowed = join(root, 'existing-release-checkout')
+  const branch = 'release/topic'
+  git('worktree', 'add', '-qb', branch, borrowed)
+  git('tag', branch, 'refs/heads/main')
+  const opened = await service.openStandalone({nativeWorkbench: true, requireGitChoice: true,
+    cwd, layout: 'dual', clientRequestId: 'switch-with-matching-tag'})
+  const route = (await service.get(opened.id)).routes[1]
+
+  const switched = (await service.setWorktree(opened.id, route.id, {mode: 'existing', path: borrowed})).routes[1]
+
+  assert.equal(switched.repoRoot, borrowed)
+  assert.equal(switched.branch, branch)
+  assert.notEqual(switched.sessionId, route.sessionId)
 })
 
 test('DSH adopts the current window after worktree switches without adopting an old result', async t => {
@@ -2482,8 +2428,16 @@ test('tool requests deduplicate and wait for their own source turn to finish', a
   assert.equal((await service.get(first.id)).phase, 'waiting_source')
   assert.equal(fake.createAttempts.length, 0)
   assert.equal(fake.deliveries.length, 0)
-  assert.equal((await service.notifications(sourceId)).run.id, first.id)
-  assert.equal((await service.notifications(sourceId, first.id)).run, undefined)
+  const fullRead = t.mock.method(service.store, 'read', () => assert.fail('notifications must read metadata only'))
+  try {
+    assert.deepEqual(await service.notifications(sourceId, undefined, true), {
+      run: {id: first.id, sourceSessionId: sourceId, phase: 'waiting_source', createdAt: first.createdAt,
+        gitSetupRequired: undefined, sourceAtSeq: undefined},
+      cursor: first.id,
+    })
+    assert.deepEqual(await service.notifications(sourceId, first.id, true), {run: undefined, cursor: first.id})
+  } finally { fullRead.mock.restore() }
+  assert.equal((await service.notifications(sourceId)).run.routes.length, slots.length)
 
   await writeFile(join(cwd, 'README.md'), 'progress from source tool turn\n')
   toolResult(fake.source, 'first-call', JSON.stringify({ runId: first.id }))
@@ -3167,6 +3121,106 @@ test('retries the definitely cancelled latest follow-up on the same session and 
   assert.equal(fake.deliveries.length, sends + 2)
 })
 
+test('delivers a ready attachment recipient independently without resending or touching other recipients', async (t) => {
+  const { fake, service, input } = await fixture(t)
+  const run = await settledStart(service, input)
+  const submission = {
+    clientRequestId: 'per-window-attachment',
+    routeIds: run.routes.map(route => route.id),
+    text: 'Read this attachment',
+    attachments: [{ name: 'example.txt', type: 'text/plain', size: 8 }],
+  }
+  const reserved = await service.reserveFollowup(run.id, submission)
+  const [first, second] = reserved.routes
+  const [firstDispatch, secondDispatch] = reserved.routes.map(route => route.dispatches.at(-1))
+  const deliveriesBefore = fake.deliveries.length
+  const firstPayload = { ...submission,
+    delivery: { routeId: first.id, sessionId: first.sessionId, dispatchId: firstDispatch.id },
+    attachmentReceipts: { [first.id]: ['123e4567-e89b-12d3-a456-426614174010'] },
+  }
+  await assert.rejects(service.deliverFollowup(run.id, { ...firstPayload,
+    delivery: { ...firstPayload.delivery, sessionId: second.sessionId },
+  }), { code: 'bad-state' })
+  await Promise.all([service.deliverFollowup(run.id, firstPayload), service.deliverFollowup(run.id, firstPayload)])
+  const delivered = await service.get(run.id)
+  assert.deepEqual(delivered.routes.map(route => route.dispatches.at(-1).phase), ['queued', 'not-sent'])
+  assert.equal(delivered.routes[1].dispatches.at(-1).error, undefined)
+  await service.deliverFollowup(run.id, { ...submission,
+    delivery: { routeId: second.id, sessionId: second.sessionId, dispatchId: secondDispatch.id },
+    attachmentReceipts: { [second.id]: ['123e4567-e89b-12d3-a456-426614174011'] },
+  })
+  const final = await service.get(run.id)
+  assert.deepEqual(final.routes.map(route => route.dispatches.at(-1).phase), ['queued', 'queued'])
+  assert.deepEqual(fake.deliveries.slice(deliveriesBefore).map(delivery => delivery.requestId),
+    [firstDispatch.requestId, secondDispatch.requestId])
+})
+
+test('attachment delivery stays on its reserved Git branch across plugin and external branch switches', {timeout: 10_000}, async (t) => {
+  const {cwd, git, fake, service} = await fixture(t)
+  const opened = await service.openStandalone({nativeWorkbench: true, requireGitChoice: true, layout: 'dual',
+    clientRequestId: 'attachment-checkout-binding', cwd})
+  const run = await service.get(opened.id)
+  const [first, second] = run.routes
+  for (const route of run.routes) fake.session(route.sessionId).model = modelA
+  git('branch', 'before-reservation')
+  git('branch', 'alternate-checkout')
+  // The saved window still names the initial branch. Bind what Git is actually using.
+  git('-C', first.cwd, 'switch', '-q', 'before-reservation')
+  const submission = {clientRequestId: 'bound-attachment-broadcast', routeIds: [first.id, second.id],
+    text: 'Make the change described in the attachment', attachments: [{name: 'instructions.md', type: 'text/markdown', size: 20}]}
+  const reserved = await service.reserveFollowup(run.id, submission)
+  const [firstDispatch, secondDispatch] = reserved.routes.map(route => route.dispatches.at(-1))
+  assert.equal(firstDispatch.deliveryWorkspace.git.head, 'refs/heads/before-reservation')
+  const firstReceipts = ['123e4567-e89b-12d3-a456-426614174010']
+  const secondReceipts = ['123e4567-e89b-12d3-a456-426614174011']
+  const deliver = (route, dispatch, receipts) => service.deliverFollowup(run.id, {...submission,
+    delivery: {routeId: route.id, sessionId: route.sessionId, dispatchId: dispatch.id},
+    attachmentReceipts: {[route.id]: receipts}})
+  const switched = (await service.switchWorktreeBranch(run.id, first.id, 'alternate-checkout')).routes[0]
+  assert.equal(switched.sessionId, first.sessionId)
+  let releaseFirst, startedReading
+  const firstGate = new Promise(resolve => { releaseFirst = resolve })
+  const firstRead = new Promise(resolve => { startedReading = resolve })
+  const observe = fake.native.observe
+  fake.native.observe = async id => {
+    if (id === first.sessionId) {
+      startedReading(true)
+      await firstGate
+    }
+    return observe(id)
+  }
+  const firstSend = deliver(first, firstDispatch, firstReceipts)
+  const secondSend = deliver(second, secondDispatch, secondReceipts)
+  try {
+    assert.equal(await Promise.race([firstRead, delay(3_000, false, {ref: false})]), true)
+    assert.equal(await Promise.race([secondSend.then(() => true), delay(3_000, false, {ref: false})]), true,
+      'a slow binding check does not block the other recipient')
+  } finally {
+    fake.native.observe = observe
+    releaseFirst()
+    await Promise.all([firstSend, secondSend])
+  }
+  let state = await service.store.readRun(run.id)
+  assert.deepEqual(state.routes.map(route => route.dispatches.at(-1).phase), ['not-sent', 'queued'])
+  assert.match(state.routes[0].dispatches.at(-1).error, /Git 分支已变化/)
+  assert.deepEqual(fake.deliveries.map(item => item.requestId), [secondDispatch.requestId])
+
+  await service.switchWorktreeBranch(run.id, first.id, 'before-reservation')
+  git('-C', first.cwd, 'switch', '-q', 'alternate-checkout')
+  // The per-window endpoint does not refresh not-sent dispatches. The checkout check must read Git again.
+  await deliver(first, firstDispatch, firstReceipts)
+  assert.equal(fake.deliveries.length, 1)
+
+  git('-C', first.cwd, 'switch', '-q', 'before-reservation')
+  git('-C', first.cwd, '-c', 'user.name=Test', '-c', 'user.email=test@example.org', '-c', 'commit.gpgsign=false',
+    'commit', '--allow-empty', '-qm', 'Advance the original branch')
+  state = await service.retryBroadcastTarget(run.id, submission.clientRequestId, first.id, firstDispatch.id, firstReceipts)
+  assert.deepEqual(state.routes.map(route => route.dispatches.at(-1).phase), ['queued', 'queued'])
+  assert.equal(state.routes[0].dispatches.at(-1).error, undefined)
+  await deliver(second, secondDispatch, secondReceipts)
+  assert.deepEqual(fake.deliveries.map(item => item.requestId), [secondDispatch.requestId, firstDispatch.requestId])
+})
+
 test('reserves all broadcast targets before upload and reconnects without resending admitted targets', async (t) => {
   const { fake, service, input, options } = await fixture(t)
   const run = await settledStart(service, input)
@@ -3479,6 +3533,29 @@ test('resumes an uncertain target on its original request id when the original a
   assert.equal(fake.deliveries.length, sends)
 })
 
+test('DSH adoption preserves another window’s queued request even with the old cancellation preference', async (t) => {
+  const {cwd, fake, service: previous, options} = await fixture(t)
+  await previous.saveSettings({...await previous.settings(), stopOthersOnSelect: true})
+  const run = await previous.get((await previous.openStandalone({nativeWorkbench: true, layout: 'dual',
+    clientRequestId: 'adoption-keeps-queued-window', cwd})).id)
+  assert.equal(run.stopOthersOnSelect, true, 'the policy also applies to existing workbenches with the old preference')
+  const service = new ComparisonService(previous.ctx, {...options, keepOtherWindowsOnAdoption: true})
+  const [first, second] = run.routes
+  fake.session(first.sessionId).model = modelA
+  fake.session(second.sessionId).model = modelB
+  const sent = await service.followup(run.id, {clientRequestId: 'broadcast-before-adoption',
+    routeIds: [first.id, second.id], text: 'Compare these approaches'})
+  const [firstDispatch, secondDispatch] = sent.routes.map(route => route.dispatches.at(-1))
+  assert.equal(secondDispatch.phase, 'queued')
+  fake.complete(first.sessionId, firstDispatch.requestId, 'First window reply')
+  const ready = await service.get(run.id)
+  const selected = await service.select(run.id, first.id, ready.routes[0].result.id)
+  assert.equal(selected.run.routes[1].dispatches.at(-1).phase, 'queued')
+  assert.ok(fake.session(second.sessionId).queue.some(message => message.source.rpcId === secondDispatch.requestId))
+  const cancelled = await service.cancel(run.id, second.id, secondDispatch.id)
+  assert.equal(cancelled.routes[1].dispatches.at(-1).phase, 'cancelled')
+})
+
 test('adoption pauses automatic replay but permits explicit retry of an unsent original broadcast target', async (t) => {
   const {cwd, fake, service, options} = await fixture(t)
   const run = await service.get((await service.openStandalone({nativeWorkbench: true, layout: 'dual',
@@ -3633,6 +3710,25 @@ test('a running child does not block new windows; the original result waits for 
   const later=await service.get(run.id)
   assert.equal(later.mainline.phase,'running')
   assert.deepEqual(later.mainline.result,old,'a later running source turn must preserve fixed original evidence')
+})
+
+test('refreshing an unchanged wait for candidate children leaves the saved revision alone', async t => {
+  const {fake, service, input} = await fixture(t)
+  const run = await settledStart(service, {...input, slots: [slots[0]]})
+  const route = run.routes[0]
+  fake.complete(route.sessionId, route.dispatches[0].requestId, 'Candidate delegated work')
+  const session = fake.sessions.get(route.sessionId)
+  const user = session.events.findLast(event => event.type === 'user/message')
+  user.time = Date.now()
+  session.children = [{sessionId: 'candidate-child', parentSessionId: route.sessionId,
+    status: 'running', active: true, lastTurnStartAt: user.time + 1}]
+  const waiting = await service.get(run.id)
+  assert.equal(waiting.routes[0].phase, 'running')
+  assert.equal(waiting.routes[0].dispatches[0].result, undefined)
+  await delay(5)
+  const next = await service.get(run.id)
+  assert.equal(next.updatedAt, waiting.updatedAt)
+  assert.equal(next.routes[0].dispatches[0].result, undefined)
 })
 
 test('first-turn comparisons show the mainline and wait without cloning an incomplete context', async (t) => {
@@ -3918,6 +4014,365 @@ test('a workbench keeps its sessions, common Git start and history while adding 
   assert.equal(fake.deliveries.length, 0)
 })
 
+async function readPreparedWindow(service, runId, index) {
+  const controller = new AbortController()
+  const {signal} = controller
+  const read = async () => {
+    while (!signal.aborted) {
+      const progress = await service.get(runId, true, true)
+      if (progress.routes[index].cwd) return progress
+      await delay(10, undefined, {signal})
+    }
+  }
+  try { return await Promise.race([read(), delay(5000, undefined, {signal, ref: false})]) }
+  finally { controller.abort() }
+}
+
+test('opening a workbench exposes a verified window before its sibling is ready', async t => {
+  const {cwd, fake, service} = await fixture(t)
+  let releaseSlow
+  let releaseRefresh
+  const slow = new Promise(resolve => { releaseSlow = resolve })
+  const refreshing = new Promise(resolve => { releaseRefresh = resolve })
+  fake.beforeCreate.set('窗口 2', () => slow)
+  const opened = await service.openStandalone({nativeWorkbench: true, requireGitChoice: true, layout: 'dual',
+    clientRequestId: 'show-first-ready-window-before-slow-sibling', cwd})
+  let completeRead = false
+  const fullRead = service.get(opened.id).then(ready => {
+    completeRead = true
+    return ready
+  })
+  const observe = fake.native.observe
+  fake.native.observe = async id => {
+    if (id === opened.routes[1].sessionId) await refreshing
+    return observe(id)
+  }
+  try {
+    const progress = await readPreparedWindow(service, opened.id, 0)
+    assert.ok(progress, 'the first window can be read while its sibling is still blocked')
+    assert.equal(progress.phase, 'preparing')
+    assert.deepEqual(progress.routes.map(route => route.phase), ['idle', 'preparing'])
+    assert.equal(progress.routes[0].cwd, fake.session(opened.routes[0].sessionId).cwd)
+    assert.equal(progress.routes[1].cwd, undefined, 'an allocated worktree does not expose an unverified session')
+    assert.equal(completeRead, false, 'authoritative readers still wait for preparation and reconciliation')
+    const chosen = await Promise.race([service.selectLayoutModel(opened.routes[0].sessionId, modelA),
+      delay(5000, undefined, {ref: false})])
+    assert.deepEqual(chosen, {selected: modelA}, 'the verified window can choose its model before its sibling opens')
+    releaseSlow()
+    const bothBound = await readPreparedWindow(service, opened.id, 1)
+    assert.ok(bothBound, 'the last window can be read while the final refresh is still blocked')
+    assert.equal(bothBound.routes[1].cwd, fake.session(opened.routes[1].sessionId).cwd)
+    assert.equal(completeRead, false)
+  } finally {
+    releaseSlow()
+    releaseRefresh()
+    const ready = await fullRead
+    assert.deepEqual(ready.routes.map(route => route.phase), ['idle', 'idle'])
+  }
+})
+
+test('resize prepares the next independent worktree while a sibling session is still opening', async t => {
+  const {cwd, fake, service, git} = await fixture(t)
+  const opened = await service.openStandalone({nativeWorkbench: true, requireGitChoice: true, layout: 'dual',
+    clientRequestId: 'overlap-new-worktree-and-session', cwd})
+  const original = await service.get(opened.id)
+  let releaseSlow
+  let secondStarted
+  const slow = new Promise(resolve => { releaseSlow = resolve })
+  const second = new Promise(resolve => { secondStarted = resolve })
+  fake.beforeCreate.set('窗口 3', () => slow)
+  fake.beforeCreate.set('窗口 4', secondStarted)
+  fake.failCreate.add('窗口 3')
+  const requested = await service.resizeWorkbench(opened.id, 'quad', original.routes.map(route => route.id), [])
+  const [firstNew, secondNew] = requested.routes.slice(2)
+  try {
+    assert.equal(firstNew.phase, 'pending')
+    const creating = await Promise.race([second, delay(5000, undefined, {ref: false})])
+    assert.equal(creating?.sessionId, secondNew.sessionId, 'the sibling can start without waiting for the slow session')
+    assert.equal(fake.sessions.has(firstNew.sessionId), false)
+    const saved = (await service.store.read()).runs.find(run => run.id === opened.id)
+    const worktrees = saved.routes.slice(2).map(route => route.allocatedWorktree)
+    assert.ok(worktrees.every(tree => tree.linked.ready))
+    assert.equal(new Set(worktrees.map(tree => tree.path)).size, 2)
+    assert.ok(worktrees.every(tree => git('-C', tree.path, 'rev-parse', 'HEAD') === original.baseCommit))
+    const progress = await readPreparedWindow(service, opened.id, 3)
+    assert.ok(progress, 'the new window can be read while its sibling is still blocked')
+    assert.equal(progress.phase, 'preparing')
+    assert.equal(progress.routes[2].cwd, undefined)
+    assert.equal(progress.routes[3].cwd, fake.session(secondNew.sessionId).cwd)
+  } finally {
+    releaseSlow()
+    await service.get(opened.id)
+  }
+  const ready = await service.get(opened.id)
+  assert.deepEqual(ready.routes.slice(0, 2).map(route => route.sessionId), original.routes.map(route => route.sessionId))
+  assert.deepEqual(ready.routes.slice(2).map(route => route.phase), ['failed', 'idle'])
+  assert.equal(fake.deliveries.length, 0)
+})
+
+test('cancelling resize stops queued preparation and keeps verified windows and in-flight allocations', async t => {
+  const {cwd, fake, service} = await fixture(t)
+  const opened = await service.openStandalone({nativeWorkbench: true, requireGitChoice: true, layout: 'dual',
+    clientRequestId: 'cancel-queued-window-preparation', cwd})
+  const original = await service.get(opened.id)
+  let finishSession, finishGit, gitEntered, sessionEntered
+  const sessionGate = new Promise(resolve => { finishSession = resolve })
+  const gitGate = new Promise(resolve => { finishGit = resolve })
+  const gitStarted = new Promise(resolve => { gitEntered = resolve })
+  const sessionStarted = new Promise(resolve => { sessionEntered = resolve })
+  fake.beforeCreate.set('窗口 3', () => { sessionEntered(); return sessionGate })
+  const routeDirectory = service.routeDirectory.bind(service)
+  service.routeDirectory = async (run, route, ...args) => {
+    if (route.title === '窗口 4') { gitEntered(); await gitGate }
+    return routeDirectory(run, route, ...args)
+  }
+  const expansion = await service.resizeWorkbench(opened.id, 'hexa', original.routes.map(route => route.id), [])
+  try {
+    const stages = await Promise.race([Promise.all([gitStarted, sessionStarted]), delay(5000, undefined, {ref: false})])
+    assert.ok(stages, 'one native creation and the following Git allocation are both in progress')
+    const closed = await Promise.race([service.closeBlankWorkbench(opened.id, expansion.routes.map(route => route.sessionId)),
+      delay(1000, undefined, {ref: false})])
+    assert.deepEqual(closed, {status: 'retained'}, 'closing the view does not wait on either preparation stage')
+    const stillPreparing = await service.get(opened.id, true, true)
+    assert.equal(stillPreparing.phase, 'preparing')
+    assert.equal(stillPreparing.keepClosedDraft, true)
+    assert.equal(stillPreparing.preparationCancelRequested, undefined, 'leaving is independent from cancellation')
+
+    const pending = await Promise.race([service.cancel(opened.id, undefined, undefined, true), delay(1000, undefined, {ref: false})])
+    assert.equal(pending?.preparationCancelRequested, true, 'the cancellation request is saved while work is in progress')
+    assert.equal((await service.cancel(opened.id, undefined, undefined, true)).preparationCancelRequested, true)
+  } finally {
+    finishGit()
+    finishSession()
+    await service.get(opened.id)
+  }
+  const completed = await service.get(opened.id)
+  assert.equal(completed.preparationCancelRequested, undefined)
+  assert.equal(completed.phase, 'ready')
+  assert.deepEqual(completed.routes.map(route => route.phase), ['idle', 'idle', 'idle', 'cancelled', 'cancelled', 'cancelled'])
+  assert.deepEqual(completed.routes.slice(0, 2).map(route => route.sessionId), original.routes.map(route => route.sessionId))
+  assert.equal(completed.routes[2].cwd, fake.session(completed.routes[2].sessionId).cwd)
+  assert.ok(completed.routes[3].allocatedWorktree?.linked?.ready, 'the in-flight Git allocation remains tracked')
+  assert.ok(completed.routes.slice(4).every(route => !route.allocatedWorktree))
+  assert.deepEqual(fake.createAttempts.map(input => input.title).sort(), ['窗口 1', '窗口 2', '窗口 3'])
+  assert.equal(fake.deliveries.length, 0)
+})
+
+test('cancelling tool preparation prevents the automatic first broadcast', async t => {
+  const {fake, service} = await fixture(t)
+  await service.saveSettings({...await service.settings(), taskWindowCount: 2, agentAutoLayout: 'direct'})
+  const callId = 'cancel-tool-preparation'
+  begin(fake.source, 'Open the workbench')
+  toolCall(fake.source, callId)
+  const opened = await service.start({nativeWorkbench: true, requireGitChoice: true, sourceSessionId: sourceId, question},
+    {kind: 'tool', key: callId, callId})
+  toolResult(fake.source, callId, JSON.stringify({runId: opened.id}))
+  end(fake.source, 'I will open the workbench')
+  let release, entered
+  const gate = new Promise(resolve => { release = resolve })
+  const started = new Promise(resolve => { entered = resolve })
+  fake.beforeCreate.set(opened.routes[1].title, () => { entered(); return gate })
+  const preparing = service.tick()
+  try {
+    const created = await Promise.race([started.then(() => true), delay(5000, false, {ref: false})])
+    assert.equal(created, true)
+    const cancelled = await service.cancel(opened.id, undefined, undefined, true)
+    assert.equal(cancelled.preparationCancelRequested, true)
+  } finally {
+    release()
+    await preparing
+  }
+  const ready = await service.get(opened.id)
+  assert.ok(ready.routes[1].cwd, 'an already-started conversation can finish opening safely')
+  assert.equal(ready.broadcasts?.length ?? 0, 0)
+  assert.equal(fake.deliveries.length, 0)
+  await service.tick()
+  assert.equal(fake.deliveries.length, 0, 'host maintenance does not restart the cancelled first broadcast')
+  const expanded = await service.resizeWorkbench(opened.id, 'triple', ready.routes.map(route => route.id), [])
+  assert.equal(expanded.routes.length, 3)
+  assert.equal((await service.get(opened.id)).broadcasts?.length ?? 0, 0, 'later preparation does not revive the cancelled first question')
+})
+
+test('a new window in a tool-started workbench can select its model while a sibling opens', async t => {
+  const {fake, service} = await fixture(t)
+  await service.saveSettings({...await service.settings(), taskWindowCount: 2, agentAutoLayout: 'direct'})
+  const callId = 'tool-expand-with-model'
+  begin(fake.source, 'Open a workbench')
+  toolCall(fake.source, callId)
+  const opened = await service.start({nativeWorkbench: true, sourceSessionId: sourceId, question: 'Compare these approaches'},
+    {kind: 'tool', key: callId, callId})
+  toolResult(fake.source, callId, JSON.stringify({runId: opened.id}))
+  end(fake.source, 'Opened the workbench.')
+  await service.tick()
+  const original = await service.get(opened.id)
+  let releaseSlow
+  fake.beforeCreate.set('窗口 4', () => new Promise(resolve => { releaseSlow = resolve }))
+  const resized = await service.resizeWorkbench(opened.id, 'quad', original.routes.map(route => route.id), [])
+  try {
+    assert.ok(await readPreparedWindow(service, opened.id, 2))
+    const chosen = await Promise.race([service.selectTaskModel(resized.routes[2].sessionId, modelA),
+      delay(5000, undefined, {ref: false})])
+    assert.deepEqual(chosen, {selected: modelA})
+    assert.equal(fake.sessions.has(resized.routes[3].sessionId), false)
+  } finally {
+    fake.beforeCreate.delete('窗口 4')
+    releaseSlow?.()
+    await service.get(opened.id)
+  }
+})
+
+test('workbench refresh starts independent session reads together and tolerates one failed read', async t => {
+  const {cwd, fake, service} = await fixture(t)
+  const opened = await service.openStandalone({nativeWorkbench: true, requireGitChoice: true, layout: 'dual',
+    clientRequestId: 'concurrent-session-observations', cwd})
+  const ready = await service.get(opened.id)
+  const [first, second] = ready.routes
+  const active = fake.session(second.sessionId)
+  const prompt = composerMessage(active, 'parallel-observation-message', 'A prompt in the other window')
+  append(active, 'turn/start', { turn: ++active.turn })
+  consumeComposerMessage(active, prompt)
+  end(active, 'The other window completed')
+  const observe = fake.native.observe
+  let releaseFirst
+  let markSecondRead
+  const firstRead = new Promise(resolve => { releaseFirst = resolve })
+  const secondRead = new Promise(resolve => { markSecondRead = resolve })
+  fake.native.observe = async id => {
+    if (id === first.sessionId) {
+      await firstRead
+      throw new Error('First window observation unavailable')
+    }
+    if (id === second.sessionId) markSecondRead(true)
+    return observe(id)
+  }
+  const refreshing = service.get(opened.id)
+  try {
+    assert.equal(await Promise.race([secondRead, delay(5000, false, {ref: false})]), true,
+      'the second read can start while the first read is blocked')
+  } finally {
+    releaseFirst()
+    await refreshing
+    fake.native.observe = observe
+  }
+  const refreshed = await refreshing
+  assert.equal(refreshed.routes[0].phase, 'idle')
+  assert.deepEqual(refreshed.routes[1].result?.replies, ['The other window completed'])
+})
+
+test('native broadcast replies can be read while the task mainline Git evidence is still pending', {timeout: 10_000}, async t => {
+  const {fake, service} = await fixture(t)
+  const run = await settledStart(service, {nativeWorkbench: true, sourceSessionId: sourceId, question: '',
+    clientRequestId: 'progressive-native-replies'})
+  assert.equal(run.routes.length, 2)
+  for (const route of run.routes) fake.session(route.sessionId).model = modelA
+  const release = Promise.withResolvers()
+  const capturing = Promise.withResolvers()
+  const captureRoundDiff = service.captureRoundDiff.bind(service)
+  service.captureRoundDiff = async (...args) => {
+    if (args[0] === sourceId) {
+      capturing.resolve()
+      await release.promise
+    }
+    return captureRoundDiff(...args)
+  }
+  await service.followup(run.id, {clientRequestId: 'progressive-broadcast', text: 'Compare this',
+    routeIds: run.routes.map(route => route.id)})
+  for (const [index, delivery] of fake.deliveries.entries()) {
+    fake.complete(delivery.sessionId, delivery.requestId, 'Reply ' + index)
+  }
+
+  // Another caller, such as the host tick, can already be reconciling the workbench.
+  let settled = false
+  const complete = service.get(run.id).then(value => { settled = true; return value })
+  const watching = service.get(run.id, true, true, true, 'workbench')
+  let displayedIds
+  try {
+    assert.equal(await Promise.race([capturing.promise.then(() => true), delay(5000, false, {ref: false})]), true)
+    let visible = await Promise.race([watching, delay(5000, undefined, {ref: false})])
+    assert.ok(visible, 'the waiting UI read returns before the worktree check finishes')
+    for (let count = 0; count < 200 &&
+        !visible.routes.every(route => route.dispatches.at(-1)?.result || route.dispatches.at(-1)?.pendingReply); count++) {
+      await delay(10)
+      visible = await service.get(run.id, true, true, true, 'workbench')
+    }
+    const dispatches = visible.routes.map(route => route.dispatches.at(-1))
+    assert.deepEqual(dispatches.map(dispatch => (dispatch.result ?? dispatch.pendingReply)?.replies[0]), ['Reply 0', 'Reply 1'])
+    assert.ok(dispatches[0].pendingReply, 'the pending mainline remains readable while its Git evidence is held')
+    assert.ok(dispatches.every(dispatch => !dispatch.pendingReply ||
+      !dispatch.pendingReply.snapshotId && !dispatch.pendingReply.roundDiff))
+    assert.ok((await service.store.readRun(run.id)).routes.every(route => !route.dispatches.at(-1).pendingReply))
+    assert.equal(settled, false, 'canonical reads continue to wait for checked evidence')
+    displayedIds = dispatches.map(dispatch => (dispatch.result ?? dispatch.pendingReply).id)
+    const reopened = await service.get(run.id, true, true, true, 'workbench')
+    assert.deepEqual(reopened.routes.map(route => {
+      const dispatch = route.dispatches.at(-1)
+      return (dispatch.result ?? dispatch.pendingReply).id
+    }), displayedIds)
+  } finally {
+    release.resolve()
+    await complete
+  }
+  const dispatches = (await complete).routes.map(route => route.dispatches.at(-1))
+  assert.deepEqual(dispatches.map(dispatch => dispatch.result.id), displayedIds)
+  assert.ok(dispatches.every(dispatch => !dispatch.pendingReply && dispatch.result.roundDiff))
+  const display = await service.get(run.id, true, true, true, 'workbench')
+  for (const [index, route] of display.routes.entries()) {
+    const result = route.dispatches.at(-1).result
+    assert.equal(result.id, displayedIds[index])
+    assert.deepEqual(result.roundDiff, dispatches[index].result.roundDiff)
+    assert.equal(Object.hasOwn(result, 'snapshot'), false)
+    assert.equal(Object.hasOwn(result, 'workspaceBaseline'), false)
+  }
+})
+
+test('a pane freezes its result before a slow sibling observation even when the sibling is first', async t => {
+  const {cwd, fake, service} = await fixture(t)
+  const opened = await service.openStandalone({nativeWorkbench: true, requireGitChoice: true,
+    clientRequestId: 'freeze-before-slow-sibling', cwd, layout: 'dual'})
+  const run = await service.get(opened.id)
+  const [slow, ready] = run.routes
+  fake.session(slow.sessionId).model = modelA
+  fake.session(ready.sessionId).model = modelB
+  const sent = await service.followup(run.id, {clientRequestId: 'freeze-round', text: 'Make a change',
+    routeIds: [slow.id, ready.id]})
+  await writeFile(join(ready.cwd, 'README.md'), 'first round change\n')
+  for (const route of sent.routes) fake.complete(route.sessionId, route.dispatches.at(-1).requestId, 'Reply ready')
+  const observe = fake.native.observe
+  const entered = Promise.withResolvers()
+  const release = Promise.withResolvers()
+  fake.native.observe = async id => {
+    if (id === slow.sessionId) {
+      entered.resolve()
+      await release.promise
+    }
+    return observe(id)
+  }
+  const refresh = service.get(run.id, true, true, false, 'workbench')
+  let result
+  try {
+    await entered.promise
+    for (let count = 0; count < 200 && !result; count++) {
+      const persisted = await service.store.readRunMetadata(run.id)
+      result = persisted.routes.find(route => route.id === ready.id).dispatches.at(-1).result
+      if (!result) await delay(10)
+    }
+    assert.equal(result?.replies[0], 'Reply ready')
+    assert.ok(result?.snapshotId, 'the ready pane must freeze while the sibling is still blocked')
+    assert.match(result.patch, /first round change/)
+    const native = fake.session(ready.sessionId)
+    begin(native, 'Continue after the first answer', 'continue-before-sibling')
+    await writeFile(join(ready.cwd, 'README.md'), 'second round change\n')
+    end(native, 'Another reply')
+  } finally {
+    release.resolve()
+    await refresh
+  }
+  const final = (await service.get(run.id)).routes.find(route => route.id === ready.id)
+    .dispatches.find(dispatch => dispatch.broadcastId === 'freeze-round').result
+  assert.equal(final.snapshotId, result.snapshotId)
+  assert.doesNotMatch(final.patch, /second round change/)
+})
+
 for (const choice of ['latest', 'original']) {
   test(`expanding from the ${choice} Git commit adds four windows and preserves the originals`, async (t) => {
     const {cwd, fake, service, options, git} = await fixture(t)
@@ -4017,6 +4472,134 @@ test('repeated expansion reuses one committed inventory and saves only reference
   assert.ok(reopened.routes.slice(2).every(route => route.workspaceSnapshot.id === reference && route.workspaceSnapshot.baseCommit === commit))
 })
 
+test('a missing or corrupt committed baseline fails only the affected run and survives unrelated writes', async t => {
+  const {cwd, service, git, options} = await fixture(t)
+  const open = async clientRequestId => service.get((await service.openStandalone({
+    nativeWorkbench: true, requireGitChoice: true, layout: 'dual', clientRequestId, cwd,
+  })).id)
+  const affected = await open('unavailable-baseline')
+  await writeFile(join(cwd, 'README.md'), 'Another committed baseline\n')
+  git('add', 'README.md')
+  git('-c', 'user.name=Test', '-c', 'user.email=test@example.org', '-c', 'commit.gpgSign=false', 'commit', '-qm', 'Advance')
+  const unaffected = await open('available-baseline')
+  assert.notEqual(affected.snapshotId, unaffected.snapshotId)
+  const manifest = join(comparisonStorageRoot(), 'snapshots', affected.snapshotId + '.json')
+  const original = await readFile(manifest)
+  const statePath = join(service.store.directory, 'state.json')
+  const persistedReference = async () => JSON.parse(await readFile(statePath, 'utf8')).runs.find(run => run.id === affected.id).snapshot
+
+  const display = await service.get(affected.id, true, true, true, 'workbench')
+  assert.equal(display.snapshot.repoRoot, affected.snapshot.repoRoot)
+  assert.equal(display.snapshot.projectRoot, affected.snapshot.projectRoot)
+  assert.equal(Object.hasOwn(display.snapshot, 'files'), false)
+  assert.ok(display.routes.every(route => !route.workspaceSnapshot || !Object.hasOwn(route.workspaceSnapshot, 'files')))
+
+  await rm(manifest)
+  const afterRemovalDisplay = await service.get(affected.id, true, true, true, 'workbench')
+  assert.deepEqual(afterRemovalDisplay.snapshot, display.snapshot, 'the header keeps its immutable location without opening the manifest')
+  assert.equal((await service.get(unaffected.id)).snapshot.id, unaffected.snapshotId)
+  assert.ok((await service.list('', 'standalone', true)).runs.some(run => run.id === affected.id))
+  const settings = await service.settings()
+  await service.saveSettings({...settings, stopOthersOnSelect: !settings.stopOthersOnSelect})
+  assert.deepEqual(await persistedReference(), {committedSnapshotRef: affected.snapshotId})
+  assert.equal((await service.gitStatus(affected.id, affected.routes[0].id)).source.id, affected.routes[0].id)
+  assert.equal((await service.worktreeOptions(affected.id)).git, true)
+  assert.equal((await service.get(affected.id, true, true, true, 'workbench')).id, affected.id)
+  await assert.rejects(service.get(affected.id), /工作台共同起点无法读取/)
+
+  await writeFile(manifest, '{ unparseable manifest')
+  await assert.rejects(service.setWorktree(affected.id, affected.routes[0].id, {mode: 'current'}), /工作台共同起点无法读取/)
+  await service.saveSettings(settings)
+  assert.deepEqual(await persistedReference(), {committedSnapshotRef: affected.snapshotId})
+  assert.equal((await service.get(unaffected.id)).snapshot.id, unaffected.snapshotId)
+
+  await writeFile(manifest, original)
+  const reopened = new ComparisonService(service.ctx, {...options, store: new ComparisonStore(service.store.directory)})
+  assert.equal((await reopened.get(affected.id)).snapshot.id, affected.snapshotId)
+})
+
+test('a corrupt baseline still permits safe workbench recovery without discarding uncommitted edits', async t => {
+  const {cwd, fake, git, service: shared, options} = await fixture(t)
+  const service = new ComparisonService(shared.ctx, {...options, directWorktreeCleanupOnly: true})
+  const run = await service.get((await service.openStandalone({nativeWorkbench: true, requireGitChoice: true,
+    clientRequestId: 'recover-corrupt-baseline', cwd, layout: 'dual'})).id)
+  const [clean, dirty] = run.routes
+  fake.session(clean.sessionId).model = modelA
+  const result = await completePlan(service, fake, run.id, clean, 'select-before-corruption', 'Keep this conversation')
+  await service.select(run.id, clean.id, result.id)
+  const checkout = git('-C', clean.cwd, 'rev-parse', 'HEAD')
+  const draft = join(dirty.cwd, 'draft.txt')
+  await writeFile(draft, 'Keep this uncommitted work\n')
+  const manifest = join(comparisonStorageRoot(), 'snapshots', run.snapshotId + '.json')
+  await writeFile(manifest, '{ corrupt manifest')
+  await assert.rejects(service.get(run.id), /工作台共同起点无法读取/)
+  await assert.rejects(service.restore(run.id, clean.id, result.id), /工作台共同起点无法读取/)
+
+  const archived = await service.setWorkbenchArchived(run.id, true)
+  assert.ok(archived.archivedAt)
+  await service.setWorkbenchArchived(run.id, false, archived.archivedAt)
+  assert.equal((await service.unselect(run.id)).run.selection, undefined)
+  const preview = await service.previewDismissCleanup(run.id)
+  const approved = preview.items.find(item => item.routeId === clean.id)
+  assert.equal(approved.canRemove, true, approved.reason)
+  assert.equal(preview.items.find(item => item.routeId === dirty.id).canRemove, false)
+  assert.ok((await service.dismiss(run.id)).dismissedAt)
+  const {results: [removed]} = await service.cleanupDismissedWorktrees(run.id,
+    [{routeId: clean.id, fingerprint: approved.fingerprint}])
+  assert.equal(removed.directoryRemoved, true, removed.reason)
+  assert.equal(git('rev-parse', `refs/heads/${clean.branch}`), checkout)
+  assert.equal(await readFile(draft, 'utf8'), 'Keep this uncommitted work\n')
+  assert.equal(await readFile(manifest, 'utf8'), '{ corrupt manifest')
+  assert.deepEqual((await service.store.readRunMetadata(run.id)).snapshot, {committedSnapshotRef: run.snapshotId})
+  assert.deepEqual(fake.adoptionSessionRemovals, [])
+
+  // Dissolving the workbench explicitly transfers the surviving checkout to the project.
+  assert.deepEqual(await service.dissolveWorkbench(run.id), {dissolved: true})
+  assert.ok((await service.store.readMetadata()).projectWorktrees.some(tree => tree.path === dirty.cwd))
+  assert.equal(await readFile(draft, 'utf8'), 'Keep this uncommitted work\n')
+})
+
+test('a missing baseline does not block closing an explicitly unused workbench', async t => {
+  const {cwd, fake, service, git} = await fixture(t)
+  const run = await service.get((await service.openStandalone({nativeWorkbench: true, requireGitChoice: true,
+    clientRequestId: 'close-with-missing-baseline', cwd, layout: 'dual'})).id)
+  await rm(join(comparisonStorageRoot(), 'snapshots', run.snapshotId + '.json'))
+  const ids = run.routes.map(route => route.sessionId)
+  assert.deepEqual(await service.closeBlankWorkbench(run.id, ids), {status: 'removed'})
+  assert.deepEqual(fake.adoptionSessionRemovals.sort(), ids.sort())
+  assert.equal(await service.store.readRunMetadata(run.id), undefined)
+  assert.equal(git('worktree', 'list', '--porcelain').split('\n').filter(line => line.startsWith('worktree ')).length, 1)
+})
+
+test('a missing pane baseline preserves completed replies and another pane’s Git evidence', async t => {
+  const {cwd, fake, service} = await fixture(t)
+  const opened = await service.openStandalone({nativeWorkbench: true, requireGitChoice: true,
+    clientRequestId: 'missing-pane-baseline', cwd, layout: 'dual'})
+  const run = await service.get(opened.id)
+  const [healthy, broken] = run.routes
+  for (const route of run.routes) fake.session(route.sessionId).model = modelA
+  const sent = await service.followup(run.id, {clientRequestId: 'reply-with-missing-baseline', text: 'Make a change',
+    routeIds: [healthy.id, broken.id]})
+  await writeFile(join(healthy.cwd, 'README.md'), 'verified healthy change\n')
+  for (const route of sent.routes) fake.complete(route.sessionId, route.dispatches.at(-1).requestId, 'Reply from ' + route.title)
+  const lostSnapshot = run.snapshotId.slice(0, -1) + (run.snapshotId.endsWith('0') ? '1' : '0')
+  await service.store.update(db => {
+    const route = db.runs.find(saved => saved.id === run.id).routes.find(route => route.id === broken.id)
+    route.workspaceSnapshot = {committedSnapshotRef: lostSnapshot}
+  }, false, false)
+  const reconciled = await service.get(run.id, true, true, false, 'workbench')
+  const replies = reconciled.routes.map(route => route.dispatches.at(-1).result)
+  assert.deepEqual(replies.map(reply => reply.replies[0]), run.routes.map(route => 'Reply from ' + route.title))
+  assert.ok(replies[0].snapshotId)
+  assert.match(replies[0].patch, /verified healthy change/)
+  assert.equal(replies[1].snapshotId, undefined)
+  assert.match(replies[1].note, /工作台共同起点无法读取/)
+  const persisted = await service.store.readRunMetadata(run.id)
+  assert.deepEqual(persisted.routes[1].workspaceSnapshot, {committedSnapshotRef: lostSnapshot})
+  assert.equal(persisted.routes[1].dispatches.at(-1).result.id, replies[1].id)
+  await assert.rejects(service.get(run.id), /工作台共同起点无法读取/)
+})
+
 test('dismissing a workbench leaves the native queue of detached sessions alone', async (t) => {
   const {cwd, fake, service} = await fixture(t)
   const run = await service.get((await service.openStandalone({nativeWorkbench: true, layout: 'triple',
@@ -4078,6 +4661,10 @@ test('layout settings only edit the targeted slot and older native events cannot
   assert.equal(one.collapseUnselected,false)
   assert.equal(one.remindWorktreeCleanup,true)
   await assert.rejects(service.saveSettings(saved,[{layout:'dual',index:2,model:modelA}]), e=>e.code==='bad-request')
+  await service.saveSettings({...saved, defaultLayout:'single'}, [{layout:'single',index:0,model:modelB}])
+  const defaultSingle = await service.get((await service.openStandalone({clientRequestId:'configured-single-window', nativeWorkbench:true, cwd})).id)
+  assert.equal(defaultSingle.layout,'single')
+  assert.deepEqual(defaultSingle.routes.map(route=>route.model),[modelB])
 })
 
 test('model changes after resizing are remembered for the visible layout without replacing the earlier layout preference', async (t) => {
@@ -4982,6 +5569,7 @@ test('preparing an adopted worktree for native continuation never sends an imple
   assert.equal(fake.deliveries.length, deliveries)
   assert.deepEqual(fake.session(route.sessionId).events, events)
   assert.equal(first.run.routes[1].taskMode, 'trial')
+  assert.ok(fake.writableChecks.some(check => check.id === route.sessionId && check.path === route.cwd && check.root === route.repoRoot))
   assert.ok(!first.run.routes[1].dispatches.some(dispatch => dispatch.purpose === 'implementation'))
 })
 
@@ -5221,6 +5809,78 @@ test('task adoption reconciles a lost chat deletion receipt after restart withou
   assert.equal(fake.contextRecords.length, 1)
   assert.deepEqual(fake.adoptionSessionRemovals, [other.sessionId])
   assert.equal(fake.sessions.has(route.sessionId), true)
+})
+
+test('host session events freeze successive native replies without a workbench view', {timeout: 10_000}, async t => {
+  const {cwd, fake, options} = await fixture(t)
+  let emit
+  const service = new ComparisonService({on(name, callback) {
+    if (name === 'session/event') emit = callback
+    return () => {}
+  }}, options)
+  const stop = service.activate()
+  t.after(stop)
+  await service.tick()
+
+  const open = async requestId => {
+    const opened = await service.openStandalone({nativeWorkbench: true, requireGitChoice: true, layout: 'dual',
+      clientRequestId: requestId, cwd})
+    const ready = await service.get(opened.id)
+    assert.equal(ready.phase, 'ready')
+    return ready
+  }
+  const other = await open('unrelated-running-workbench')
+  const otherRoute = other.routes[0]
+  fake.session(otherRoute.sessionId).model = modelA
+  const running = await service.followup(other.id, {clientRequestId: 'unrelated-request', text: 'Unrelated request',
+    routeIds: [otherRoute.id]})
+  assert.ok(running.routes[0].dispatches.some(dispatch => !dispatch.result))
+  const run = await open('native-reply-background-workbench')
+  const route = run.routes[0]
+  const native = fake.session(route.sessionId)
+  const observed = new Set()
+  const observe = fake.native.observe
+  fake.native.observe = async id => {
+    observed.add(id)
+    return observe(id)
+  }
+
+  async function completeNative(index) {
+    const startSeq = native.events.length
+    const message = composerMessage(native, `native-background-${index}`, `Request ${index}`, `native-request-${index}`)
+    append(native, 'turn/start', {turn: ++native.turn})
+    consumeComposerMessage(native, message)
+    await writeFile(join(route.cwd, 'background.txt'), `Code for reply ${index}\n`)
+    const finished = end(native, `Reply ${index}`)
+    for (const event of native.events.slice(startSeq)) emit({header: {id: route.sessionId}}, event)
+
+    for (let attempt = 0; attempt < 150; attempt++) {
+      const saved = await service.store.readRun(run.id)
+      const result = saved.routes[0].dispatches.at(-1)?.result
+      if (result?.endSeq === finished.seq) return result
+      await delay(20)
+    }
+    assert.fail('the host did not save the native reply after receiving its events')
+  }
+
+  try {
+    const first = await completeNative(1)
+    assert.deepEqual(first.replies, ['Reply 1'])
+    assert.ok(first.snapshotId)
+    assert.match(first.patch, /Code for reply 1/)
+    const second = await completeNative(2)
+    assert.deepEqual(second.replies, ['Reply 2'])
+    assert.ok(second.snapshotId)
+    assert.match(second.patch, /Code for reply 2/)
+    assert.notEqual(second.snapshotId, first.snapshotId)
+    const saved = (await service.store.readRun(run.id)).routes[0]
+    assert.equal(saved.dispatches.length, 2)
+    assert.deepEqual(saved.dispatches[0].result, first)
+    assert.equal(observed.has(otherRoute.sessionId), false, 'session events do not accelerate unrelated running workbenches')
+  } finally {
+    fake.native.observe = observe
+    await stop()
+  }
 })
 
 test('workbench shutdown drains an in-flight refresh before returning and starts no further ticks', {timeout: 10_000}, async t => {
@@ -5580,6 +6240,15 @@ test('one completed window can merge independently, then all remaining branches 
   assert.equal(status[a.sessionId].includedInTarget, true)
   assert.equal(status[b.sessionId].includedInTarget, false)
   assert.equal(status[c.sessionId].includedInTarget, false)
+  const scopedStatus = await service.gitStatus(run.id, a.id)
+  assert.deepEqual(new Set(scopedStatus.sessionIds), new Set([a.sessionId, sourceId]))
+  assert.deepEqual(scopedStatus.sessions, {[a.sessionId]: status[a.sessionId], [sourceId]: status[sourceId]})
+  const chooserStatus = await service.gitStatus(run.id, a.id, false, false)
+  assert.deepEqual(chooserStatus.sessions, {[a.sessionId]: status[a.sessionId]})
+  assert.deepEqual(chooserStatus.sessionIds, [a.sessionId])
+  assert.equal(scopedStatus.source.attempt, a.attempt)
+  assert.deepEqual(scopedStatus.target, run.mergeTarget)
+  await assert.rejects(service.gitStatus(run.id, 'unknown-window'), {code: 'bad-state'})
   await merge([b.id, c.id])
   assert.equal(git('ls-files', 'first.txt', 'second.txt', 'third.txt'), 'first.txt\nsecond.txt\nthird.txt')
   await commit(a, 'followup.txt')
@@ -5642,6 +6311,72 @@ test('DSH cleans only the unchanged worktrees from the confirmed integration', a
   await assert.rejects(lstat(removed.cwd), {code: 'ENOENT'})
   await service.resumeReleasedWorktree(run.id, removed.id)
   assert.equal(await readFile(join(removed.cwd, 'first.txt'), 'utf8'), 'first.txt\n')
+})
+
+test('integrates and verifies checked-out branches whose names also identify tags', async t => {
+  const {cwd, git, service, run, route} = await integrationFixture(t, 'integrate-with-matching-tags')
+  const originalHead = git('rev-parse', 'refs/heads/main')
+  git('tag', route.branch, originalHead)
+  git('tag', 'main', originalHead)
+
+  const preview = await service.previewIntegration(run.id, [route.id])
+  assert.equal(preview.canApply, true, preview.reason ?? preview.steps[0]?.reason)
+  assert.equal(preview.steps[0]?.branch, route.branch)
+  const applied = await service.applyIntegration(run.id, preview.fingerprint, [route.id])
+
+  assert.equal(applied.applied, true, applied.error)
+  assert.equal(applied.receipt.targetChanged, false)
+  assert.equal(applied.receipt.verification.version.head, git('rev-parse', 'refs/heads/main'))
+  assert.equal(git('rev-parse', 'refs/tags/main'), originalHead)
+  assert.equal(await readFile(join(cwd, 'README.md'), 'utf8'), 'candidate change\n')
+})
+
+test('DSH integration preview and apply refresh selected windows independently of an unrelated running window', async t => {
+  const {cwd, fake, service: shared, git, options} = await fixture(t)
+  const service = new ComparisonService(shared.ctx, {...options, directWorktreeCleanupOnly: true})
+  git('restore', '--', 'README.md')
+  git('config', 'user.name', 'Test')
+  git('config', 'user.email', 'test@example.org')
+  await service.saveSettings({...await service.settings(), taskWindowCount: 3})
+  const run = await settledStart(service, {nativeWorkbench: true, requireGitChoice: true, sourceSessionId: sourceId,
+    question: '', clientRequestId: 'preview-selected-dsh-windows'})
+  const [selected, other] = run.routes.slice(1)
+  await writeFile(join(selected.cwd, 'README.md'), 'selected changes\n')
+  git('-C', selected.cwd, 'commit', '-qam', 'Selected changes')
+  const otherSession = fake.session(other.sessionId)
+  begin(otherSession, 'Work in another window', 'other-native-message')
+  otherSession.events.at(-1).surfaceOp = 'append'
+  assert.equal((await service.get(run.id)).phase, 'running')
+
+  const observe = fake.native.observe
+  const observed = new Set()
+  t.mock.method(fake.native, 'observe', async (sessionId) => {
+    observed.add(sessionId)
+    return observe(sessionId)
+  })
+  const preview = await service.previewIntegration(run.id, [selected.id])
+
+  assert.equal(preview.canApply, true, preview.reason ?? preview.steps[0]?.reason)
+  assert.deepEqual(observed, new Set([selected.sessionId, sourceId]))
+  assert.equal((await service.store.readRunMetadata(run.id)).phase, 'running')
+
+  const selectedSession = fake.session(selected.sessionId)
+  begin(selectedSession, 'New task in the selected window', 'selected-native-message')
+  selectedSession.events.at(-1).surfaceOp = 'append'
+  const changed = await service.previewIntegration(run.id, [selected.id])
+  assert.equal(changed.canApply, false)
+  assert.match(changed.reason, /仍在运行/)
+  assert.equal((await service.store.readRunMetadata(run.id)).routes.find(route => route.id === selected.id).phase, 'running')
+
+  await assert.rejects(service.applyIntegration(run.id, preview.fingerprint, [selected.id]), /仍在运行/)
+  end(selectedSession, 'Selected window finished')
+  observed.clear()
+  const references = t.mock.method(fake.native, 'readSessionReferences')
+  const applied = await service.applyIntegration(run.id, preview.fingerprint, [selected.id])
+  assert.equal(applied.applied, true, applied.error)
+  assert.equal(references.mock.callCount(), 1, 'only the final Git write audit needs all target session references')
+  assert.deepEqual(observed, new Set([selected.sessionId, sourceId]))
+  assert.equal((await service.store.readRunMetadata(run.id)).phase, 'running')
 })
 
 test('window integration requires an explicit selection and an idle original target at apply time', async (t) => {
@@ -5724,12 +6459,79 @@ test('window integration requires an explicit selection and an idle original tar
   const changed = await receipt()
   assert.equal(changed.targetChanged, true)
   assert.equal(changed.verification.status, 'pending')
+  const stableChangedRun = await restarted.get(run.id)
+  assert.equal((await restarted.get(run.id)).updatedAt, stableChangedRun.updatedAt,
+    'refreshing an unchanged receipt does not rewrite omitted optional fields')
   git('switch', '-q', 'main')
   assert.equal((await receipt()).verification.status, 'pending', 'returning to the recorded branch cannot credit a test run on another branch')
   await targetTest('verified-target')
   const passed = await receipt()
   assert.equal(passed.verification.status, 'passed')
   assert.equal(passed.verification.evidence.provenance.sessionId, sourceId)
+
+  const readIntegrationTargetVersion = restarted.readIntegrationTargetVersion.bind(restarted)
+  const pollReceipt = async () => (await restarted.get(run.id, true, true, false, 'workbench')).integrations[0]
+  let fullCheckoutChecks = 0
+  restarted.readIntegrationTargetVersion = target => {
+    fullCheckoutChecks++
+    return readIntegrationTargetVersion(target)
+  }
+  assert.equal((await pollReceipt()).targetChanged, false)
+  assert.equal((await pollReceipt()).targetChanged, false)
+  assert.equal(fullCheckoutChecks, 0, 'clean idle reads skip the repository-wide content fingerprint')
+  const continuation = (await restarted.store.readMetadata()).continuations[run.taskId]
+  await restarted.store.update(db => {
+    db.continuations[run.taskId] = {sessionId: sourceId, runId: run.id, routeId: 'mainline'}
+  }, false, false)
+  try {
+    await restarted.tick()
+    assert.equal(fullCheckoutChecks, 0, 'background refresh for a continued workbench also skips the full fingerprint')
+  } finally {
+    await restarted.store.update(db => {
+      if (continuation) db.continuations[run.taskId] = continuation
+      else delete db.continuations[run.taskId]
+    }, false, false)
+  }
+
+  git('update-index', '--assume-unchanged', '--', 'README.md')
+  await writeFile(join(cwd, 'README.md'), 'changed behind the index\n')
+  assert.equal(git('status', '--porcelain'), '')
+  assert.equal((await pollReceipt()).targetChanged, true, 'hidden index entries force an exact check')
+  assert.equal(fullCheckoutChecks, 1)
+  git('update-index', '--no-assume-unchanged', '--', 'README.md')
+  git('restore', '--', 'README.md')
+  assert.equal((await receipt()).targetChanged, false)
+
+  const readme = await readFile(join(cwd, 'README.md'), 'utf8')
+  const lfReadme = readme.replaceAll('\r\n', '\n')
+  const differentReadme = readme === lfReadme ? lfReadme.replaceAll('\n', '\r\n') : lfReadme
+  const originalAutocrlf = git('config', '--default', 'false', '--get', 'core.autocrlf')
+  git('config', 'core.autocrlf', 'true')
+  const useGitEquivalentBytes = async () => {
+    await writeFile(join(cwd, 'README.md'), differentReadme)
+    git('add', '--renormalize', '--', 'README.md')
+    assert.equal(git('status', '--porcelain'), '')
+  }
+  await useGitEquivalentBytes()
+  assert.equal((await receipt()).targetChanged, true, 'an explicit read always verifies the exact checkout')
+  await writeFile(join(cwd, 'README.md'), readme)
+  assert.equal((await pollReceipt()).targetChanged, false)
+
+  await useGitEquivalentBytes()
+  restarted.integrationVersionChecks.get(run.id).at = 0
+  assert.equal((await pollReceipt()).targetChanged, true, 'an expired check catches Git-normalized byte changes')
+  await writeFile(join(cwd, 'README.md'), readme)
+  assert.equal((await pollReceipt()).targetChanged, false)
+
+  await useGitEquivalentBytes()
+  await targetTest('wrong-raw-checkout')
+  const withDifferentBytes = await pollReceipt()
+  assert.equal(withDifferentBytes.targetChanged, true, 'the post-test check detects a Git-normalized checkout change immediately')
+  assert.equal(withDifferentBytes.verification.evidence.provenance.callSeq, passed.verification.evidence.provenance.callSeq,
+    'a Git-clean checkout with different raw bytes cannot replace the previously verified result')
+  git('config', 'core.autocrlf', originalAutocrlf)
+  await writeFile(join(cwd, 'README.md'), readme)
+  assert.equal((await receipt()).targetChanged, false)
 
   await service.store.update(db => {
     const saved = db.runs.find(item => item.id === run.id).integrations[0]
@@ -6065,8 +6867,6 @@ test('a diverged merge binds continuation to the alternate target, active adopti
   const selected = await service.select(opened.id, adopted.id, result.id)
   const merge = {targetBranch: 'release', targetCwd, decisionId: selected.run.selection.decisionId}
   const ids = [adopted.id]
-  const before = await service.previewMerge(opened.id, 'release')
-  assert.equal(before.status, 'diverged')
   const conflict = await service.previewIntegration(opened.id, ids, merge)
   assert.equal(conflict.steps[0].status, 'conflict', conflict.reason)
   assert.deepEqual(conflict.target, {cwd: targetCwd, branch: 'release', head: targetHead})
@@ -6193,7 +6993,7 @@ test('a diverged merge binds continuation to the alternate target, active adopti
   assert.equal((await resumedService.applyIntegration(opened.id, preview.fingerprint, ids, merge)).receipt.id, integrationId)
 })
 
-test('a lost merge receipt recovers by ancestry and needs confirmation to continue at an advanced HEAD', async (t) => {
+test('a lost legacy merge receipt recovers by ancestry and needs confirmation to continue at an advanced HEAD', async (t) => {
   const {root, cwd, service, fake, git, options} = await fixture(t)
   git('restore', '--', 'README.md')
   const base = git('rev-parse', 'HEAD')
@@ -6208,14 +7008,14 @@ test('a lost merge receipt recovers by ancestry and needs confirmation to contin
     'commit', '-qam', 'ready')
   const result = await completePlan(service, fake, opened.id, route, 'receipt-reply', 'reply keeps history')
   await service.select(opened.id, route.id, result.id)
-  const preview = await service.previewMerge(opened.id, 'release')
-  const merged = await service.applyMerge(opened.id, preview.fingerprint, 'release', true)
-  assert.ok(merged.applied, merged.reason)
-  const mergeId = merged.merge.id
+  const merged = await seedLegacyMerge(service, fake, git, opened.id, route.id,
+    {targetCwd: target, targetBranch: 'release', continueInTarget: true})
+  const mergeId = merged.id
   await service.store.update(db => {
     const receipt = db.runs.find(run => run.id === opened.id).merges[0]
     receipt.status = 'applying'
     delete receipt.appliedAt
+    delete receipt.continuationSource
   })
   // Advance the target branch with a new commit so the checkout no longer equals the merged version.
   await writeFile(join(target, 'after.txt'), 'later work\n')
@@ -7895,7 +8695,35 @@ test('ending a DSH comparison removes only confirmed worktrees and explicitly di
   assert.equal(git('worktree', 'list', '--porcelain'), worktrees, 'ending alone preserves both worktrees')
   assert.ok(git('branch', '--list', discardBranch.branch))
 
-  const {results} = await service.cleanupDismissedWorktrees(run.id, approvals)
+  const operationId = 'test-window-cleanup'
+  const secondStarted = Promise.withResolvers()
+  const resume = Promise.withResolvers()
+  const cleanup = service.cleanupDismissedCheckout.bind(service)
+  let processed = 0
+  service.cleanupDismissedCheckout = async (...args) => {
+    if (++processed === 2) {
+      secondStarted.resolve()
+      await resume.promise
+    }
+    return cleanup(...args)
+  }
+  const batch = service.cleanupDismissedWorktrees(run.id, approvals, undefined, operationId)
+  assert.deepEqual(service.windowCleanupProgress(run.id, operationId), {results: [], complete: false, total: 2})
+  assert.equal(service.windowCleanupProgress('other-run', operationId), null)
+  assert.equal(service.windowCleanupProgress(run.id, 'other-operation'), null)
+  const duplicate = service.cleanupDismissedWorktrees(run.id, approvals, undefined, operationId)
+  await assert.rejects(service.cleanupDismissedWorktrees(run.id, approvals.slice(1), undefined, operationId), {code: 'bad-request'})
+  await secondStarted.promise
+  try {
+    const progress = service.windowCleanupProgress(run.id, operationId)
+    assert.equal(progress.complete, false)
+    assert.equal(progress.currentRouteId, discardBranch.id)
+    assert.deepEqual(progress.results.map(item => [item.routeId, item.directoryRemoved]), [[keepBranch.id, true]])
+  } finally { resume.resolve() }
+  const {results} = await batch
+  assert.deepEqual((await duplicate).results, results)
+  assert.equal(processed, 2, 'a duplicate request shares the one locked batch')
+  assert.deepEqual(service.windowCleanupProgress(run.id, operationId), {total: 2, complete: true, results})
   const kept = results.find(item => item.routeId === keepBranch.id)
   const discarded = results.find(item => item.routeId === discardBranch.id)
   assert.equal(kept.directoryRemoved, true, kept.reason)
@@ -8530,4 +9358,117 @@ test('explicitly closing preflights every window before deleting and keeps late-
   assert.deepEqual(reopened.routes.map(route => route.sessionId), [second.sessionId])
   assert.equal(git('-C', second.cwd, 'branch', '--show-current'), second.branch)
   assert.ok(later.events.some(event => event.type === 'user/message'))
+})
+
+test('dismiss cleanup previews need only metadata and recheck branch occupancy before deleting', async t => {
+  const {cwd, git, service: shared, options} = await fixture(t)
+  const service = new ComparisonService(shared.ctx, {...options, directWorktreeCleanupOnly: true})
+  const run = await service.get((await service.openStandalone({nativeWorkbench: true, requireGitChoice: true,
+    clientRequestId: 'dismiss-preview-occupancy', cwd, layout: 'dual'})).id)
+  await service.dismiss(run.id)
+  const hydrate = t.mock.method(service.store, 'read', () => {
+    throw new Error('Unrelated historical snapshots are unavailable')
+  })
+  const {items} = await service.previewDismissCleanup(run.id)
+  assert.equal(items.length, 2)
+  for (const item of items) assert.equal(item.canDeleteBranch, true, item.branchReason)
+  assert.equal(hydrate.mock.callCount(), 0)
+
+  const [item] = items
+  await writeFile(join(cwd, '.git', 'BISECT_START'), 'main\n')
+  const {results: [kept]} = await service.cleanupDismissedWorktrees(run.id, [
+    {routeId: item.routeId, fingerprint: item.fingerprint, branchFingerprint: item.branchFingerprint},
+  ])
+  assert.equal(kept.directoryRemoved, false)
+  assert.equal(kept.branchDeleted, false)
+  assert.match(kept.reason, /Git 操作/)
+  assert.ok((await lstat(item.path)).isDirectory())
+  assert.equal(git('rev-parse', '--verify', 'refs/heads/' + item.branch), git('-C', item.path, 'rev-parse', 'HEAD'))
+  assert.equal(hydrate.mock.callCount(), 0)
+})
+
+test('ended comparisons retry only explicitly requested unfinished branches after restart', async t => {
+  const {cwd, fake, git, service: shared, options} = await fixture(t)
+  const reopen = () => new ComparisonService(shared.ctx, {...options, directWorktreeCleanupOnly: true})
+  const service = reopen()
+  const run = await service.get((await service.openStandalone({nativeWorkbench: true, requireGitChoice: true,
+    clientRequestId: 'dismiss-branch-recovery', cwd, layout: 'triple'})).id)
+  const [keep, retry, changed] = run.routes
+  const {items} = await service.previewDismissCleanup(run.id)
+  const locked = new Set()
+  const readReferences = fake.native.readActiveWorktreeReferences
+  const lockFor = route => join(cwd, '.git', 'refs', 'heads', route.branch + '.lock')
+  t.mock.method(fake.native, 'readActiveWorktreeReferences', async path => {
+    const route = [retry, changed].find(candidate => candidate.cwd === path)
+    if (route && !locked.has(route.id) && await lstat(path).then(() => false, error => error.code === 'ENOENT')) {
+      await writeFile(lockFor(route), '', {flag: 'wx'})
+      locked.add(route.id)
+    }
+    return readReferences(path)
+  })
+  const approved = items.map(item => ({routeId: item.routeId, fingerprint: item.fingerprint,
+    ...(item.routeId !== keep.id && {branchFingerprint: item.branchFingerprint})}))
+  await service.dismiss(run.id)
+  const {results} = await service.cleanupDismissedWorktrees(run.id, approved)
+  assert.equal(locked.size, 2)
+  assert.ok(results.every(item => item.directoryRemoved))
+  assert.equal(results.find(item => item.routeId === retry.id).branchDeleted, false)
+  await Promise.all([retry, changed].map(route => rm(lockFor(route))))
+
+  const restarted = reopen()
+  const preview = async route => (await restarted.previewDismissCleanup(run.id)).items.find(item => item.routeId === route.id)
+  const selectBranch = item => ({routeId: item.routeId, branchOnly: true,
+    fingerprint: item.fingerprint, branchFingerprint: item.branchFingerprint})
+  const apply = async approval => (await restarted.cleanupDismissedWorktrees(run.id, [approval])).results[0]
+  assert.equal((await preview(keep)).canDeleteBranch, undefined)
+  assert.equal((await apply(selectBranch(items.find(item => item.routeId === keep.id)))).branchDeleted, false)
+  assert.ok(git('branch', '--list', keep.branch))
+
+  const initialRetry = await preview(retry)
+  assert.equal(initialRetry.canRemove, false)
+  assert.equal(initialRetry.directoryRemoved, true)
+  assert.equal(initialRetry.canDeleteBranch, true, initialRetry.branchReason)
+  const oldApproval = selectBranch(initialRetry)
+  assert.equal((await apply({...approved.find(item => item.routeId === retry.id), branchOnly: true})).branchDeleted, false)
+  // A later mainline commit changes the unmerged count and the reviewed target.
+  const oldHead = git('rev-parse', 'HEAD')
+  git('-c', 'user.name=Test', '-c', 'user.email=test@example.org', '-c', 'commit.gpgSign=false', 'commit', '--allow-empty', '-qm', 'Advance main')
+  assert.equal((await apply(oldApproval)).branchDeleted, false)
+  const current = await preview(retry)
+  assert.equal(current.canDeleteBranch, true, current.branchReason)
+  const approval = selectBranch(current)
+  assert.notEqual(approval.branchFingerprint, oldApproval.branchFingerprint)
+  // A directory rebuilt at the old path cannot be removed by a branch-only retry.
+  await mkdir(retry.cwd)
+  await writeFile(join(retry.cwd, 'keep.txt'), 'user contents')
+  assert.equal((await apply(approval)).branchDeleted, false)
+  assert.equal(await readFile(join(retry.cwd, 'keep.txt'), 'utf8'), 'user contents')
+  await rm(retry.cwd, {recursive: true})
+  git('worktree', 'add', '-q', '--', retry.cwd + '-borrowed', retry.branch)
+  assert.equal((await apply(approval)).branchDeleted, false)
+  git('worktree', 'remove', '--', retry.cwd + '-borrowed')
+  const finished = await apply(approval)
+  assert.equal(finished.directoryRemoved, true, finished.reason)
+  assert.equal(finished.branchDeleted, true, finished.reason)
+  assert.equal(git('branch', '--list', retry.branch), '')
+  // Replaying a completed request must never remove a newly created same-name branch.
+  git('branch', retry.branch, 'HEAD')
+  assert.deepEqual(await apply(approval), finished)
+  assert.ok(git('branch', '--list', retry.branch))
+
+  // Even if the tip returns to the original OID, the branch history has changed.
+  const ref = 'refs/heads/' + changed.branch
+  git('update-ref', '-m', 'Move branch', ref, git('rev-parse', 'HEAD'), oldHead)
+  git('update-ref', '-m', 'Return branch', ref, oldHead)
+  const rewritten = await preview(changed)
+  assert.equal(rewritten.canDeleteBranch, undefined)
+  assert.match(rewritten.branchReason, /已变化/)
+  assert.ok(git('branch', '--list', changed.branch))
+  // If someone completes the removal in Git, close the original receipt permanently.
+  git('branch', '-D', '--', changed.branch)
+  const removedExternally = await preview(changed)
+  assert.equal(removedExternally.branchDeleted, true)
+  git('branch', changed.branch, 'HEAD')
+  assert.equal((await preview(changed)).canDeleteBranch, undefined)
+  assert.ok(git('branch', '--list', changed.branch))
 })

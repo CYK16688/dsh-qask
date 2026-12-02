@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto'
 import { constants, type BigIntStats } from 'node:fs'
-import { chmod, lstat, mkdtemp, open, readFile, realpath, rename, rm, unlink, writeFile } from 'node:fs/promises'
+import { chmod, lstat, mkdir, mkdtemp, open, readFile, realpath, rename, rm, unlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { basename, dirname, isAbsolute, join, relative, sep, win32 } from 'node:path'
 import { comparisonSnapshotLimits, comparisonStorageGit, readComparisonRepositoryIdentity } from './comparison-snapshot.js'
@@ -39,6 +39,7 @@ const excludedFolders = new Set([
 const secretName = /^(?:\.env(?:\..*)?|\.netrc|\.npmrc|\.pypirc|\.git-credentials|\.gitmodules|id_(?:rsa|dsa|ecdsa|ed25519)(?:_sk)?|credentials(?:\..*)?|secrets?(?:\..*)?)$|\.(?:key|pem|p12|pfx|jks|keystore)$/i
 const publicEnv = /^\.env\.(?:example|sample|template)$/i
 const inProgress = new Set<string>()
+const initialFileConcurrency = 8
 
 function useGit(cwd: string, gitDirectory?: string, worktree?: string): Git {
   const context = gitDirectory && worktree ? ['--git-dir=' + gitDirectory, '--work-tree=' + worktree] : []
@@ -73,7 +74,7 @@ function branchName(ref: string): string {
   return ref.slice('refs/heads/'.length)
 }
 
-export async function inspectWorkbenchGit(directory: string): Promise<WorkbenchGitState> {
+export async function inspectWorkbenchGit(directory: string, {includeDirty = true}: {includeDirty?: boolean} = {}): Promise<WorkbenchGitState> {
   const cwd = await realpath(directory)
   if (!(await lstat(cwd)).isDirectory()) throw new Error('请选择项目目录。')
   const root = await useGit(cwd)(['rev-parse', '--show-toplevel']).then(path => realpath(path), error => {
@@ -92,7 +93,7 @@ export async function inspectWorkbenchGit(directory: string): Promise<WorkbenchG
   ])
   const branch = ref ? branchName(ref) : undefined
   if (gitOid.test(head)) {
-    const dirty = Boolean(await git(['status', '--porcelain=v1', '-z', '--untracked-files=normal']))
+    const dirty = includeDirty ? Boolean(await git(['status', '--porcelain=v1', '-z', '--untracked-files=normal'])) : undefined
     return {status: 'ready', cwd, root, branch, head, dirty}
   }
   if (!branch || (await git(['for-each-ref', '--format=%(refname)', '--', ref])).split('\n').includes(ref)) {
@@ -150,6 +151,19 @@ async function readInitialFile(root: string, path: string, keepData = false): Pr
   }
 }
 
+async function mapInitialFiles<T, R>(files: T[], read: (file: T, index: number) => Promise<R>): Promise<R[]> {
+  const results: R[] = []
+  for (let start = 0; start < files.length; start += initialFileConcurrency) {
+    const batch = await Promise.allSettled(files.slice(start, start + initialFileConcurrency)
+      .map((file, offset) => read(file, start + offset)))
+    for (const result of batch) {
+      if (result.status === 'rejected') throw result.reason
+      results.push(result.value)
+    }
+  }
+  return results
+}
+
 async function stagedFiles(git: Git, entries: IndexEntry[]): Promise<InitialFile[]> {
   if (!entries.length) return []
   const ids = [...new Set(entries.map(entry => entry.oid))]
@@ -188,33 +202,30 @@ async function inventory(state: WorkbenchGitState & {status: 'missing' | 'unborn
   if (committedEntries.length + candidates.length > comparisonSnapshotLimits.files) {
     throw new Error('项目文件太多，请先在 Git 中确认首个提交。')
   }
-  const nestedRepositories = new Map<string, boolean>()
+  const nestedRepositories = new Map<string, Promise<boolean>>()
   async function isNested(path: string): Promise<boolean> {
     const parent = dirname(path)
     if (parent === root) return false
     const known = nestedRepositories.get(parent)
     if (known !== undefined) return known
-    const nested = await exists(join(parent, '.git')) || await isNested(parent)
+    const nested = exists(join(parent, '.git')).then(found => found || isNested(parent))
     nestedRepositories.set(parent, nested)
     return nested
   }
-  const eligibleEntries: IndexEntry[] = []
-  for (const entry of committedEntries) {
-    if (!await isNested(join(root, entry.path))) eligibleEntries.push(entry)
-  }
-  const files = await stagedFiles(git, eligibleEntries)
-  const attributes = candidates.length ? records(await git(['check-attr', '-z', '--stdin', 'filter'], {
-    input: candidates.join('\0') + '\0',
-  })) : []
+  const [files, attributes] = await Promise.all([
+    mapInitialFiles(committedEntries, async entry => await isNested(join(root, entry.path)) ? undefined : entry)
+      .then(eligible => stagedFiles(git, eligible.filter(entry => entry !== undefined))),
+    candidates.length ? git(['check-attr', '-z', '--stdin', 'filter'], {
+      input: candidates.join('\0') + '\0',
+    }).then(records) : [],
+  ])
   const filtered = new Set<string>()
   for (let index = 0; index < attributes.length; index += 3) {
     if (attributes[index + 2] !== 'unspecified' && attributes[index + 2] !== 'unset') filtered.add(attributes[index])
   }
-  for (const path of candidates) {
-    if (filtered.has(path) || await isNested(join(root, path))) continue
-    const entry = await readInitialFile(root, path)
-    if (entry) files.push(entry.file)
-  }
+  const extra = await mapInitialFiles(candidates.filter(path => !filtered.has(path)), async path =>
+    await isNested(join(root, path)) ? undefined : (await readInitialFile(root, path))?.file)
+  for (const file of extra) if (file) files.push(file)
   files.sort((left, right) => left.path < right.path ? -1 : left.path > right.path ? 1 : 0)
   const fingerprint = createHash('sha256')
     .update(JSON.stringify([state.status, state.cwd, root, String(directory.dev), String(directory.ino), identity, ref, staged, files]))
@@ -235,7 +246,7 @@ async function withInitialRepo<T>(state: WorkbenchGitState & {status: 'missing' 
 }
 
 async function initialState(cwd: string): Promise<WorkbenchGitState & {status: 'missing' | 'unborn'}> {
-  const state = await inspectWorkbenchGit(cwd)
+  const state = await inspectWorkbenchGit(cwd, {includeDirty: false})
   if (state.status === 'ready') throw new Error('项目已有 Git 提交。请按当前提交打开工作台。')
   return {...state, status: state.status}
 }
@@ -254,6 +265,36 @@ async function stage(git: Git, index: string, entries: IndexEntry[]): Promise<vo
   if (!entries.length) return
   await git(['update-index', '-z', '--index-info'], {
     index, input: entries.map(entry => `${entry.mode} ${entry.oid}\t${entry.path}\0`).join(''),
+  })
+}
+
+async function prepareInitialEntries(root: string, git: Git, scratch: string, files: InitialFile[]) {
+  const unstaged = files.filter(file => !file.oid)
+  const newObjects = new Map<string, string>()
+  if (unstaged.length) {
+    const staging = join(scratch, 'blobs')
+    await mkdir(staging, {mode: 0o700})
+    try {
+      // Hash only privately copied bytes that still match the user's preview.
+      const paths = await mapInitialFiles(unstaged, async (file, index) => {
+        const current = await readInitialFile(root, file.path, true)
+        if (!current?.data || current.file.digest !== file.digest || current.file.mode !== file.mode) throw fileChanged(file.path)
+        const path = join(staging, String(index))
+        await writeFile(path, current.data, {flag: 'wx', mode: 0o600})
+        return path
+      })
+      const input = paths.map(path => '"' + path.replace(/["\\\r\n]/g, char => JSON.stringify(char).slice(1, -1)) + '"').join('\n') + '\n'
+      const ids = (await git(['hash-object', '-w', '--no-filters', '--stdin-paths'], {input})).split('\n')
+      if (ids.length !== unstaged.length) throw new Error('无法确认待提交文件。')
+      for (const [index, file] of unstaged.entries()) newObjects.set(file.path, ids[index])
+    } finally {
+      await rm(staging, {recursive: true, force: true})
+    }
+  }
+  return files.map(file => {
+    const oid = file.oid ?? newObjects.get(file.path)
+    if (!oid || !gitOid.test(oid)) throw new Error('无法确认待提交文件。')
+    return {path: file.path, mode: file.mode, oid, alreadyStaged: Boolean(file.oid)}
   })
 }
 
@@ -342,17 +383,7 @@ export async function createInitialGitCommit(cwd: string, fingerprint: string, p
       await Promise.all(['GIT_AUTHOR_IDENT', 'GIT_COMMITTER_IDENT'].map(variable => git(['var', variable]))).catch(() => {
         throw new Error('请先在 Git 中配置提交者姓名和邮箱，然后重试。')
       })
-      const entries: Array<IndexEntry & {alreadyStaged?: boolean}> = []
-      for (const file of included) {
-        let oid = file.oid
-        if (!oid) {
-          const current = await readInitialFile(state.root, file.path, true)
-          if (!current?.data || current.file.digest !== file.digest || current.file.mode !== file.mode) throw fileChanged(file.path)
-          oid = await git(['hash-object', '-w', '--stdin', '--no-filters'], {input: current.data})
-        }
-        if (!gitOid.test(oid)) throw new Error('无法确认待提交文件。')
-        entries.push({path: file.path, mode: file.mode, oid, alreadyStaged: Boolean(file.oid)})
-      }
+      const entries = await prepareInitialEntries(state.root, git, scratch, included)
       const index = join(scratch, 'commit-index')
       await stage(git, index, entries)
       const tree = await git(['write-tree'], {index})

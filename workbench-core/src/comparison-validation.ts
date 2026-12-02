@@ -75,7 +75,8 @@ export function parseSlots(input: unknown, allowUnsetModel: boolean, limit = 3):
     const model = allowUnsetModel && slot?.model === undefined ? undefined : {
       provider: text(slot?.model?.provider, '供应商', 240), model: text(slot?.model?.model, '模型', 240),
     }
-    return {title: text(slot?.title || `窗口 ${index + 1}`, '窗口名称', 80),
+    return {title: text(slot.title || `窗口 ${index + 1}`, '窗口名称', 80),
+      ...(!slot.title ? {generatedTitle: true as const} : {}),
       ...(model ? {model} : {}), instruction: typeof slot?.instruction === 'string' ? slot.instruction.slice(0, 4000) : '',
       ...(slot?.workspace === undefined ? {} : {workspace: workspaceChoice(slot.workspace)})}
   })

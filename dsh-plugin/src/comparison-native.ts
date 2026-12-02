@@ -1,5 +1,5 @@
 import { mergeTestExecution } from './merge-test-execution.js'
-import { createNativeSessionDeletion } from './session-delete-native.js'
+import { createNativeSessionDeletion, NativeSessionDeleteError, type NativeSessionDeletionLifecycle } from './session-delete-native.js'
 import { latestSafeBoundary, validateBoundary } from '../../workbench-core/src/native-events.js'
 import { ADOPTION_CONTEXT_RECORD, adoptionContextText, type AdoptionContextInput } from '../../workbench-core/src/host.js'
 import { AsyncLocalStorage } from 'node:async_hooks'
@@ -476,7 +476,7 @@ export function nativeCandidateLifecycleDisposer(ctx: any, sessionId: string): (
     if (service('agents')?.get?.(sessionId) !== agent || service('sessions')?.get?.(sessionId) !== session ||
       agent.status !== 'idle' || agent.inbox?.hasPending ||
       ![...owner._disposables].includes(dispose) || !owner.getEffects().includes(metadata)) {
-      throw new Error('DSH 会话或其生命周期已变化，未删除会话')
+      throw new NativeSessionDeleteError('busy', 'DSH 会话或其生命周期已变化，未删除会话')
     }
     await dispose()
   }
@@ -513,23 +513,28 @@ export function createComparisonNative(ctx: any, resolveLegacyConfiguration?: (
   const ownedDisposers = new Map<string, {agent: any; dispose: () => Promise<void>}>()
   const deletionParents = new Map<string, string>()
   const retiringSessions = new Set<string>()
-  const candidateDisposer = (id: string) => {
+  const sessionDisposer = (id: string) => {
     const owned = ownedDisposers.get(id)
     return owned && owned.agent === service('agents')?.get?.(id) ? owned.dispose : nativeCandidateLifecycleDisposer(ctx, id)
   }
-  const sessionDeletion = createNativeSessionDeletion(ctx, {
-    canReleaseIdle: id => Boolean(candidateDisposer(id)),
+  const sessionRelease: NativeSessionDeletionLifecycle = {
+    canReleaseIdle: id => typeof service('sessions')?.flush === 'function' && Boolean(sessionDisposer(id)),
     releaseIdle: async id => {
       const agent = service('agents')?.get?.(id)
       if (!agent || agent.status !== 'idle' || agent.inbox?.hasPending) {
-        throw new Error('候选会话仍在运行或其宿主归属已变化，未删除会话')
+        throw new NativeSessionDeleteError('busy', '此会话仍在运行或有待处理消息，请稍后重试。')
       }
       await service('sessions').flush(agent.session)
-      const dispose = candidateDisposer(id)
-      if (!dispose || service('agents')?.get?.(id) !== agent) throw new Error('DSH 无法安全释放此会话，未删除会话')
+      const dispose = sessionDisposer(id)
+      if (!dispose || service('agents')?.get?.(id) !== agent || agent.status !== 'idle' || agent.inbox?.hasPending) {
+        throw new NativeSessionDeleteError('busy', 'DSH 暂时无法释放此会话，请稍后重试。')
+      }
       await dispose()
       ownedDisposers.delete(id)
     },
+  }
+  const sessionDeletion = createNativeSessionDeletion(ctx, {
+    ...sessionRelease,
     allowSubagent: (id, parent) => typeof parent === 'string' && deletionParents.get(id) === parent,
   })
   const layoutAgents = new WeakSet<object>()
@@ -1577,10 +1582,20 @@ export function createComparisonNative(ctx: any, resolveLegacyConfiguration?: (
       const path = (agent.ctx?.get?.('workingDirectory') ?? service('workingDirectory'))?.get?.(agent.session)
       if (typeof path === 'string' && isAbsolute(path)) return path
     }
-    return withObservation(sessionId, ({header, projections}) => {
-      const path = projections?.values?.workingDirectory ?? header.cwd
-      return header.id === sessionId && typeof path === 'string' && isAbsolute(path) ? path : undefined
-    })
+    const {header, cwd} = await readDirectoryObservation(sessionId)
+    return header.id === sessionId && typeof cwd === 'string' && isAbsolute(cwd) ? cwd : undefined
+  }
+
+  function readDirectoryObservation(sessionId: string): Promise<{header: {id: string; cwd?: string}; cwd: unknown}> {
+    const query = service('sessionQuery')
+    const directories = service('workingDirectory')
+    if (typeof query?.inspectSession === 'function' && typeof directories?.get === 'function') {
+      // DSH can read the directory projection at the current cut without computing unrelated projections.
+      return query.inspectSession(sessionId, (session: {header: {id: string; cwd?: string}}) =>
+        ({header: session.header, cwd: directories.get(session) ?? session.header.cwd}))
+    }
+    return withObservation(sessionId, ({header, projections}) =>
+      ({header, cwd: projections?.values?.workingDirectory ?? header.cwd}))
   }
 
   async function readActiveWorktreeReferences(cwd: string): Promise<string[]> {
@@ -1748,15 +1763,14 @@ export function createComparisonNative(ctx: any, resolveLegacyConfiguration?: (
     const archived = new Set<string>(workspace.archivedSessionIds)
     const referenced: Array<{ sessionId: string; archived: boolean; historical?: true }> = []
     for (let index = 0; index < rows.length; index += 8) {
-      const matches = await Promise.all(rows.slice(index, index + 8).map(({ header }) =>
-        withObservation(header.id, ({ header: current, projections }) => {
+      const matches = await Promise.all(rows.slice(index, index + 8).map(async ({ header }) => {
+          const {header: current, cwd: effective} = await readDirectoryObservation(header.id)
           if (current.id !== header.id) throw new Error('DSH 会话目录与历史记录不一致')
-          const effective = projections?.values?.workingDirectory ?? current.cwd
           const active = refersToRoot(effective)
           if (!active && !refersToRoot(header.cwd) && !refersToRoot(current.cwd)) return
           return {sessionId: header.id, archived: archived.has(header.id),
             ...(!active && typeof effective === 'string' && isAbsolute(effective) ? {historical: true as const} : {})}
-        })))
+      }))
       for (const match of matches) if (match) referenced.push(match)
     }
     return referenced
@@ -1859,6 +1873,7 @@ export function createComparisonNative(ctx: any, resolveLegacyConfiguration?: (
 
   return {
     activateTools,
+    nativeSessionDeletion: createNativeSessionDeletion(ctx, sessionRelease),
     workbenchSessionDeletion: sessionDeletion,
     assertRouteWritable,
     allowComparisonSource(sessionId: string, allowed = true, selectedAtMs = Date.now(), implementationEnabled = false) {
@@ -1904,11 +1919,9 @@ export function createComparisonNative(ctx: any, resolveLegacyConfiguration?: (
             deletionParents.set(id, observation.header.parentSession)
           })
         }
-        const agent = service('agents')?.get?.(id)
-        if (agent) await service('sessions').flush(agent.session)
         const preview = await sessionDeletion.preview(id)
         if (preview.blockedReason) throw new Error(preview.blockedReason)
-        if (preview.requiresRestart) throw new Error('DSH 仍持有此会话，请重新打开 DSH 后再确认删除其他窗口。')
+        if (preview.requiresRestart) throw new Error('DSH 暂时无法释放此会话，请稍后重试。')
         result.push({sessionId: id, title: preview.title, revision: preview.revision})
       }
       return result.reverse()
@@ -2034,8 +2047,17 @@ export function createComparisonNative(ctx: any, resolveLegacyConfiguration?: (
       }
     },
     async readManagedModelSelection(sessionId: string): Promise<{managed: boolean; model?: ComparisonModel}> {
-      const {agent, identity} = await getCandidateAgent(sessionId)
-      return identity.taskModelManaged ? {managed: true, model: agent.model.current()} : {managed: false}
+      if (retiringSessions.has(sessionId)) throw new Error('此窗口正在永久删除，暂时无法打开')
+      if (service('workspaceRegistry')?.archivedSessionIds?.includes(sessionId)) {
+        throw new Error('候选会话已归档，请先恢复其工作目录')
+      }
+      return withObservation(sessionId, ({header, events, inheritedEventCount}) => {
+        const identity = ownIdentity(header, events[inheritedEventCount + 1])
+        if (header.id !== sessionId || !identity) throw new Error('无法验证候选会话归属')
+        return identity.taskModelManaged
+          ? {managed: true, model: taskModelSelection(events, inheritedEventCount)}
+          : {managed: false}
+      }, {projectionMode: 'none'})
     },
     async selectTaskModel(sessionId: string, selection: unknown): Promise<{selected: ComparisonModel}> {
       if (!isModelSelection(selection)) throw new Error('请选择可用模型')

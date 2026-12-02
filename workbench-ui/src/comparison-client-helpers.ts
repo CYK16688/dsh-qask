@@ -12,7 +12,7 @@ import type {
   ComparisonRoute, ComparisonRun, ComparisonSelection, ComparisonSlot, ComparisonStandaloneStart,
   WorkbenchGroup,
 } from '../../workbench-core/src/comparison-types.js'
-import { PRESETS, MULTI_WINDOW_PRESETS } from './layout-ui.js'
+import { PRESETS } from './layout-ui.js'
 import type { LayoutPresetId } from '../../workbench-core/src/layout.js'
 import type { InitialGitPreview, WorkbenchGitState } from '../../workbench-core/src/comparison-git-setup.js'
 import { comparisonPreferences } from '../../workbench-core/src/comparison-settings.js'
@@ -35,6 +35,7 @@ export type ComparisonOpenIntent = { webReturnView?: ComparisonWebReturnView; fo
 
 export interface WorkbenchProps extends NativeConversationKit {
   intent: ComparisonOpenIntent
+  nativeLinkSidebar?: boolean
   sourceTitle?: string
   onOpen(sourceSessionId: string, runId?: string, continueRoute?: boolean): void
   onVisibleSession(key: number, sessionId?: string): void
@@ -57,7 +58,7 @@ export interface Services {
   requireWorkbenchWorktrees?: boolean
   directWorktreeCleanupOnly?: boolean
   workbenchCleanupActions?: boolean
-  separateAdoptionActions?: boolean
+  explicitWorkbenchActions?: boolean
   localizeLabel?(label: string): string
   request(method: string, payload: object, signal?: AbortSignal): Promise<Reply>
   NativeConversation: (props: any) => any
@@ -183,7 +184,7 @@ const emptyModel: ComparisonModel = { provider: '', model: '' }
 export const emptyDraft = { text: '', files: [] as BroadcastFile[] }
 
 export interface AttemptIdentity { sessionId: string; cwd?: string; cleanedAt?: string; purgedAt?: string }
-interface Evidence extends AttemptIdentity { result: ComparisonResult; question?: string; mode?: BroadcastMode }
+interface Evidence extends AttemptIdentity { result: ComparisonResult; question?: string; mode?: BroadcastMode; pending?: true }
 export interface ResultTarget { runId: string; routeId: string; resultId: string }
 export interface BroadcastAttempt {
   runId: string; input: ComparisonBroadcastSubmission & { clientRequestId: string }; files: BroadcastFile[]; uncertainSince?: number
@@ -269,14 +270,14 @@ export interface ResizeReview {
   error?: string
 }
 export type DefaultLayout = ReturnType<typeof comparisonPreferences>['defaultLayout']
-export type SettingsPage = 'workbench' | 'task' | 'worktree' | 'collaboration' | 'advanced' | 'web'
-export const startupLayout = (layout: DefaultLayout): LayoutPresetId => layout === 'auto' || layout === 'single' ? 'dual' : layout
+export type SettingsPage = 'workbench' | 'agent' | 'worktree' | 'web'
+export const startupLayout = (layout: DefaultLayout): LayoutPresetId => layout === 'auto' ? 'dual' : layout
 export const lastLayoutKey = (cwd: string) => 'dsh-multipane:last-layout:' + cwd
 
 export function lastLayout(cwd: string): LayoutPresetId | undefined {
   try {
     const stored = browserStorage()?.getItem(lastLayoutKey(cwd))
-    return MULTI_WINDOW_PRESETS.find(preset => preset.id === stored)?.id
+    return PRESETS.find(preset => preset.id === stored)?.id
   } catch { return undefined }
 }
 export interface ComparisonPresentation {
@@ -284,7 +285,6 @@ export interface ComparisonPresentation {
   choice?: PaneLayout
   defaultLayout: DefaultLayout
   focused?: string
-  showUnselected?: boolean
 }
 
 export interface ComparisonWebReturnView extends ComparisonPresentation {
@@ -450,8 +450,8 @@ export function broadcastBatches(run: ComparisonRun): ResultBatch[] {
     }
   }
   for (const batch of groups.values()) {
-    for (const { result } of batch.dispatches.values()) {
-      if (hasComparableResult(result)) batch.comparableCount++
+    for (const dispatch of batch.dispatches.values()) {
+      if (hasComparableResult(dispatch.result ?? dispatch.pendingReply)) batch.comparableCount++
     }
   }
   return [...groups.values()].sort((left, right) => right.createdAt.localeCompare(left.createdAt))
@@ -467,23 +467,28 @@ export function currentWindowRound(run: ComparisonRun, latestBroadcast?: ResultB
   const latestSingle = latestByWindow.filter(([, dispatch]) => !dispatch.broadcastId && !dispatch.initial && dispatch.createdAt)
     .sort(([, left], [, right]) => right.createdAt.localeCompare(left.createdAt))[0]
   if (latestSingle && (!latestBroadcast || latestSingle[1].createdAt > latestBroadcast.createdAt)) {
-    return {dispatches: new Map([latestSingle]), hasMainlineReference: false, singleRequest: true}
+    return {dispatches: new Map([latestSingle]), singleRequest: true}
   }
   if (latestBroadcast) return {
     dispatches: new Map(latestByWindow.filter(([, dispatch]) => dispatch.broadcastId === latestBroadcast.id)),
-    hasMainlineReference: Boolean(latestBroadcast.mainlineResultId),
     singleRequest: false,
   }
 }
 
 export function frozenVersions(route: ComparisonRoute): Evidence[] {
+  return resultVersions(route, false)
+}
+
+export function resultVersions(route: ComparisonRoute, includePending = true): Evidence[] {
   const versions = new Map<string, Evidence>()
   for (const attempt of [...route.priorAttempts ?? [], route]) {
     const identity = { sessionId: attempt.sessionId, cwd: attempt.cwd, cleanedAt: attempt.cleanedAt, purgedAt: attempt.purgedAt }
     if (attempt.restoredResult) versions.set(attempt.restoredResult.id, { ...identity, result: attempt.restoredResult })
     for (const dispatch of attempt.dispatches ?? []) {
-      if (dispatch.result) versions.set(dispatch.result.id, {
-        ...identity, result: dispatch.result,
+      const result = dispatch.result ?? (includePending ? dispatch.pendingReply : undefined)
+      if (result) versions.set(result.id, {
+        ...identity, result,
+        pending: dispatch.result ? undefined : true,
         question: dispatch.purpose === 'implementation' ? '实施与验证' : dispatch.question, mode: dispatch.mode,
       })
     }
@@ -506,12 +511,17 @@ function attachmentMeta({ file }: BroadcastFile): ComparisonAttachment {
 }
 
 export async function comparisonAttachmentManifest(files: readonly BroadcastFile[]): Promise<ComparisonAttachment[]> {
-  return Promise.all(files.map(async attachment => {
-    if (!G.crypto?.subtle) throw new Error('当前窗口无法核对附件内容，请重新打开工作台后发送。')
-    const digest = await G.crypto.subtle.digest('SHA-256', await attachment.file.arrayBuffer())
-    const sha256 = Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('')
-    return { ...attachmentMeta(attachment), sha256 }
-  }))
+  const manifest: ComparisonAttachment[] = []
+  for (let start = 0; start < files.length; start += 2) {
+    const batch = await Promise.all(files.slice(start, start + 2).map(async attachment => {
+      if (!G.crypto?.subtle) throw new Error('当前窗口无法核对附件内容，请重新打开工作台后发送。')
+      const digest = await G.crypto.subtle.digest('SHA-256', await attachment.file.arrayBuffer())
+      const sha256 = Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('')
+      return { ...attachmentMeta(attachment), sha256 }
+    }))
+    manifest.push(...batch)
+  }
+  return manifest
 }
 
 export async function matchComparisonAttachments(expected: readonly ComparisonAttachment[], files: readonly BroadcastFile[]): Promise<BroadcastFile[] | undefined> {

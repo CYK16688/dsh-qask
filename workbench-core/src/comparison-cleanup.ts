@@ -36,6 +36,18 @@ const maxJournalBytes = 128 * 1024 * 1024
 const quarantineId = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/
 const sha256 = /^[a-f0-9]{64}$/
 
+/** Keep directory proofs in traversal order while overlapping a bounded number of filesystem reads. */
+export async function* readCleanupEntries(directory: string, names: readonly string[]) {
+  const batchSize = 16
+  for (let offset = 0; offset < names.length; offset += batchSize) {
+    const entries = await Promise.all(names.slice(offset, offset + batchSize).map(async name => {
+      const path = join(directory, name)
+      return { name, path, stat: await lstat(path, { bigint: true }) }
+    }))
+    yield* entries
+  }
+}
+
 function contains(root: string, path: string): boolean {
   const delta = relative(root, path)
   return delta !== '..' && !delta.startsWith('..' + sep) && !isAbsolute(delta)
@@ -266,10 +278,9 @@ async function inspect(target: ManagedRouteTarget | QuarantinedRouteTarget, path
       hashEntry(hash, path, stamp(stat, !path))
       if (await realpath(entry.path) !== entry.path) throw changed(entry.path)
       const names = (await readdir(entry.path, { encoding: 'buffer' })).map((name) => decoder.decode(name)).sort()
-      for (const name of names) {
-        if (!path && name !== worktreeName && name !== 'route.json') throw new Error('Unexpected entry beside the comparison worktree: ' + name)
-        const absolute = join(entry.path, name)
-        const child = { path: absolute, stat: await lstat(absolute, { bigint: true }) }
+      const unexpected = !path && names.find(name => name !== worktreeName && name !== 'route.json')
+      if (unexpected) throw new Error('Unexpected entry beside the comparison worktree: ' + unexpected)
+      for await (const {name, ...child} of readCleanupEntries(entry.path, names)) {
         await walk(child, path ? path + '/' + name : name)
       }
       return
@@ -445,9 +456,8 @@ async function inspectPendingPurge(target: QuarantinedRouteTarget, layout: Route
     if (entry.stat.isDirectory()) {
       if (await realpath(entry.path) !== entry.path) throw changed(entry.path)
       const names = (await readdir(entry.path, { encoding: 'buffer' })).map(name => decoder.decode(name)).sort()
-      for (const name of names) {
-        const childPath = join(entry.path, name)
-        await walk({ path: childPath, stat: await lstat(childPath, { bigint: true }) }, path ? path + '/' + name : name)
+      for await (const {name, ...child} of readCleanupEntries(entry.path, names)) {
+        await walk(child, path ? path + '/' + name : name)
       }
       return
     }
@@ -508,12 +518,12 @@ function processUsingRoute(pid: string): Error {
 
 async function assertLinuxRouteUnused(path: string): Promise<void> {
   const uid = process.getuid!()
-  const processes = await readdir('/proc')
-  for (const pid of processes.filter((name) => /^\d+$/.test(name))) {
+  const processes = (await readdir('/proc')).filter(name => /^\d+$/.test(name))
+  const checkProcess = async (pid: string) => {
     const directory = join('/proc', pid)
     const descriptors = join(directory, 'fd')
     try {
-      if ((await lstat(directory)).uid !== uid) continue
+      if ((await lstat(directory)).uid !== uid) return
       const fdPaths = (await readdir(descriptors)).map((fd) => join(descriptors, fd))
       for (const file of [join(directory, 'cwd'), ...fdPaths]) {
         try {
@@ -526,6 +536,10 @@ async function assertLinuxRouteUnused(path: string): Promise<void> {
     } catch (error) {
       if (!absent(error) && (error as NodeJS.ErrnoException)?.code !== 'ESRCH') throw error
     }
+  }
+  const batchSize = 8
+  for (let offset = 0; offset < processes.length; offset += batchSize) {
+    await Promise.all(processes.slice(offset, offset + batchSize).map(checkProcess))
   }
 }
 

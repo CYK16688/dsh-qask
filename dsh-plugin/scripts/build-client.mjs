@@ -27,6 +27,7 @@ const bundle = await build({
   platform: 'browser',
   format: 'cjs',
   target: 'es2022',
+  minifyWhitespace: true,
   external: ['react', 'react-dom', '@deepseek-ai/dsh-client-ui-primitives'],
   plugins: [localizeClient(messages)],
   define: {

@@ -30,6 +30,10 @@ export interface WorkbenchEvent {
   ignorable?: true
 }
 
+export function isTranscriptEvent({ type, surfaceOp }: WorkbenchEvent): boolean {
+  return surfaceOp === 'append' && (type === 'user/message' || type === 'assistant/message' || type === 'tool/result')
+}
+
 type Permission = 'read-only' | 'workspace-write' | 'danger-full-access'
 type PromptContent = { type: 'text'; text: string } | { type: 'file'; receiptId: string }
 export interface PiPrompt {
@@ -119,6 +123,9 @@ interface Attachment {
 interface Live {
   data: StoredSession
   agent: PiRuntimeAgent
+  historyId: string
+  transcriptSeq: number
+  displayedArchive?: { revision: string; archived: boolean }
   saved: boolean
   sdk?: AgentSession
   open?: Promise<AgentSession>
@@ -310,6 +317,7 @@ export function createPiRuntime(options: PiRuntimeOptions) {
       type, seq: live.data.events.length, time, data, ...(surfaceOp ? { surfaceOp } : {}),
     }
     live.data.events.push(event)
+    if (isTranscriptEvent(event)) live.transcriptSeq = event.seq
     persist(live.data)
     for (const listener of eventListeners) {
       void Promise.resolve().then(() => listener(live.agent.session, event)).catch(error => {
@@ -370,7 +378,9 @@ export function createPiRuntime(options: PiRuntimeOptions) {
       followup: message => send(message, 'queue'),
       steer: message => send(message, 'steer'),
     }
-    const live: Live = { data, agent, saved, aborting: false, streamed: '', admittedSteers: new Map(), shellExits: new Map() }
+    const live: Live = { data, agent, historyId: randomUUID(), transcriptSeq: data.events.findLast(isTranscriptEvent)?.seq ?? -1,
+      saved, aborting: false, streamed: '',
+      admittedSteers: new Map(), shellExits: new Map() }
     sessions.set(session.id, live)
     return live
   }
@@ -1225,6 +1235,19 @@ export function createPiRuntime(options: PiRuntimeOptions) {
     }
   }
 
+  function readConversation(sessionId: string, knownHistory: unknown) {
+    const live = openStored(sessionId)
+    const { data, agent, historyId, transcriptSeq, attached } = live
+    const historyRevision = historyId + ':' + transcriptSeq
+    return {
+      historyRevision, events: knownHistory === historyRevision ? undefined : agent.session.snapshotEvents(),
+      streaming: agent.liveReply, model: agent.model.current(), status: agent.status,
+      queue: [...agent.inbox.nextTurn, ...agent.inbox.nextStep],
+      connection: data.liveSource ? attached ? 'connected' as const : 'disconnected' as const : undefined,
+      teamMember: data.header.origin === 'subagent', archived: readDisplayedArchive(sessionId, live),
+    }
+  }
+
   function listSessions() {
     return readdirSync(sessionsDir).filter(name => name.endsWith('.json')).map(name => {
       const id = name.slice(0, -5)
@@ -1367,6 +1390,16 @@ export function createPiRuntime(options: PiRuntimeOptions) {
     }
   }
 
+  function readDisplayedArchive(sessionId: string, live: Live): boolean | undefined {
+    const info = lstatSync(join(deletionDirectory(), sessionId + '.json'), {bigint: true, throwIfNoEntry: false})
+    if (!info) return
+    const revision = [info.dev, info.ino, info.ctimeNs, info.mtimeNs, info.size].join(':')
+    if (live.displayedArchive?.revision === revision) return live.displayedArchive.archived
+    const archived = readDeletionState(sessionId)?.data.archived
+    if (archived !== undefined) live.displayedArchive = { revision, archived }
+    return archived
+  }
+
   function sessionActivity(data: StoredSession, live: Live | undefined) {
     if (live?.attached || processMayBeRunning(data.liveOwnerPid)) {
       return '此会话仍连接到 Pi 终端，请先断开工作台连接。'
@@ -1502,7 +1535,7 @@ export function createPiRuntime(options: PiRuntimeOptions) {
   }
 
   return {
-    create, resolveAgent, get, observe, listSessions, importSession, models, requireModel, requireSessionModel, setWorkspacePermission,
+    create, resolveAgent, get, observe, readConversation, listSessions, importSession, models, requireModel, requireSessionModel, setWorkspacePermission,
     sessionSkillReferences,
     sessionDirectory: (id: string) => readSessionData(id).cwd,
     attachLiveSession, detachLiveSession, activeWorktreeSessions,

@@ -207,16 +207,18 @@ test('a user turn admitted during snapshot validation is excluded from the earli
   notice(lead, child)
   complete(lead, 'Final team summary')
 
-  const readEvents = native.readEvents
+  const observe = native.observe
+  let leadObservations = 0
   let admitted = false
-  native.readEvents = async (id) => {
-    if (id === lead.id && !admitted) {
+  native.observe = async (id) => {
+    // The second observation verifies the finished snapshot against the live conversation.
+    if (id === lead.id && ++leadObservations === 2) {
       admitted = true
       begin(lead, 'concurrent-user-request', 'Start unrelated work')
       await writeFile(join(route.cwd, 'README.md'), 'Concurrent unrelated change\n')
       complete(lead, 'Unrelated request completed')
     }
-    return readEvents(id)
+    return observe(id)
   }
   const current = await service.get(run.id)
   const earlier = current.routes[0].dispatches.find(item => item.requestId === 'team-request').result

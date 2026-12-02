@@ -32,6 +32,11 @@ async function assertWorktreeParent(path: string): Promise<void> {
   if (await realpath(dirname(path)) !== dirname(path)) throw new Error('工作树父目录已变化。')
 }
 
+async function assertUnusedWorktreePath(path: string): Promise<void> {
+  await assertWorktreeParent(path)
+  if (await pathExists(path)) throw new Error('工作树目录已存在，请改用其他名称。')
+}
+
 async function assertSourceRepository({linked}: LinkedAllocation): Promise<void> {
   if (await realpath(linked.repoRoot) !== linked.repoRoot ||
       await readComparisonRepositoryIdentity(linked.repoRoot) !== linked.repositoryIdentity) {
@@ -39,12 +44,15 @@ async function assertSourceRepository({linked}: LinkedAllocation): Promise<void>
   }
 }
 
-export async function gitWorktreeRoot(cwd: string): Promise<string> {
-  return realpath(await runGitText(cwd, ['rev-parse', '--show-toplevel']))
+export async function gitWorktreeRoot(cwd: string, options?: {timeout?: number}): Promise<string> {
+  return realpath(await runGitText(cwd, ['rev-parse', '--show-toplevel'], options))
 }
 
 export async function gitWorktreeBranch(cwd: string): Promise<string> {
-  return runGitText(cwd, ['symbolic-ref', '--quiet', '--short', 'HEAD'])
+  const ref = await runGitText(cwd, ['symbolic-ref', '--quiet', 'HEAD'])
+  const prefix = 'refs/heads/'
+  if (!ref.startsWith(prefix)) throw new Error('无法确认 Git 分支。')
+  return ref.slice(prefix.length)
 }
 
 export async function gitWorktreeHead(cwd: string): Promise<string | undefined> {
@@ -61,48 +69,65 @@ export async function listLocalBranches(cwd: string): Promise<string[]> {
   return refs.split('\n').filter(ref => ref.startsWith('refs/heads/')).map(ref => ref.slice('refs/heads/'.length))
 }
 
+async function hasLocalBranch(cwd: string, branch: string): Promise<boolean> {
+  const {code} = await runGitWithCode(cwd, ['show-ref', '--verify', '--quiet', '--', 'refs/heads/' + branch])
+  if (code !== 0 && code !== 1) throw new Error('无法读取所选本地分支。')
+  return code === 0
+}
+
 export async function switchLocalBranch(cwd: string, branch: string): Promise<void> {
-  if (branch.startsWith('-') || !(await listLocalBranches(cwd)).includes(branch)) throw new Error('所选本地分支已不存在。')
-  if (await gitWorktreeBranch(cwd).catch(() => undefined) === branch) return
+  if (branch.startsWith('-')) throw new Error('所选本地分支已不存在。')
+  const [exists, current] = await Promise.all([
+    hasLocalBranch(cwd, branch), gitWorktreeBranch(cwd).catch(() => undefined),
+  ])
+  if (!exists) throw new Error('所选本地分支已不存在。')
+  if (current === branch) return
   const args = await withoutCheckoutFilters(cwd)
   if (args.some(option => /\.(?:clean|smudge|process)=$/.test(option))) {
     throw new Error('此仓库配置了 Git 文件过滤器，请在原生 Git 客户端中切换分支。')
   }
-  if (await runGitText(cwd, ['status', '--porcelain=v1', '-z', '--untracked-files=all'])) {
+  if (await runGitText(cwd, ['status', '--porcelain=v1', '-z', '--untracked-files=normal'])) {
     throw new Error('当前工作树有未提交改动，请先提交或用 Git stash 保存后再切换。')
   }
   await runGitText(cwd, [...args, 'switch', '--no-guess', '--no-overwrite-ignore', '--', branch], liveCheckoutOptions)
 }
 
 export async function createNamedWorktree(cwd: string, path: string, branch: string, baseRef: string): Promise<WorktreeInfo> {
-  await assertWorktreeParent(path)
-  if (await pathExists(path)) throw new Error('工作树目录已存在，请改用其他名称。')
-  await runGitText(cwd, ['check-ref-format', 'refs/heads/' + branch])
-  const commit = await runGitText(cwd, ['rev-parse', '--verify', '--end-of-options', baseRef + '^{commit}'])
+  const [, commit] = await Promise.all([
+    runGitText(cwd, ['check-ref-format', 'refs/heads/' + branch]),
+    runGitText(cwd, ['rev-parse', '--verify', '--end-of-options', baseRef + '^{commit}']),
+  ])
   if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(commit)) throw new Error('无法解析工作树起点。')
+  await assertUnusedWorktreePath(path)
   await runGitText(cwd, ['worktree', 'add', '-b', branch, '--', path, commit])
   return {path: await realpath(path), branch}
 }
 
 export async function reserveNamedWorktree(allocation: LinkedAllocation): Promise<void> {
   const {path, branch, linked} = allocation
-  await assertSourceRepository(allocation)
-  await assertWorktreeParent(path)
-  if (await pathExists(path)) throw new Error('工作树目录已存在，请改用其他名称。')
-  const ref = 'refs/heads/' + branch
-  await comparisonStorageGit(linked.repoRoot, ['check-ref-format', ref])
-  const refs = await comparisonStorageGit(linked.repoRoot, ['for-each-ref', '--format=%(refname)', '--', ref])
-  if (refs.split('\n').includes(ref)) throw new Error('工作树分支已存在，请改用其他名称。')
+  const [, , , exists] = await Promise.all([
+    assertSourceRepository(allocation),
+    assertUnusedWorktreePath(path),
+    comparisonStorageGit(linked.repoRoot, ['check-ref-format', 'refs/heads/' + branch]),
+    hasLocalBranch(linked.repoRoot, branch),
+  ])
+  if (exists) throw new Error('工作树分支已存在，请改用其他名称。')
 }
 
 async function registeredDirectoryIdentity(allocation: LinkedAllocation, path: string, allowBranchChange = false): Promise<string> {
   const {branch, linked} = allocation
-  await assertSourceRepository(allocation)
-  const directory = await lstat(path, {bigint: true})
-  if (!directory.isDirectory() || await realpath(path) !== path || !(await lstat(join(path, '.git'))).isFile() ||
-      !(await listWorktrees(linked.repoRoot)).some(tree => tree.path === path && (allowBranchChange || tree.branch === branch)) ||
-      await readComparisonRepositoryIdentity(path) !== linked.repositoryIdentity ||
-      (!allowBranchChange && await comparisonStorageGit(path, ['symbolic-ref', '--quiet', 'HEAD']) !== 'refs/heads/' + branch)) {
+  const [directory, canonicalPath, metadata] = await Promise.all([
+    lstat(path, {bigint: true}), realpath(path), lstat(join(path, '.git')),
+  ])
+  if (!directory.isDirectory() || canonicalPath !== path || !metadata.isFile()) {
+    throw new Error('工作树已移动或不再属于原来的窗口。')
+  }
+  const [, trees, repository, headRef] = await Promise.all([
+    assertSourceRepository(allocation), listWorktrees(linked.repoRoot), readComparisonRepositoryIdentity(path),
+    allowBranchChange ? undefined : comparisonStorageGit(path, ['symbolic-ref', '--quiet', 'HEAD']),
+  ])
+  if (!trees.some(tree => tree.path === path && (allowBranchChange || tree.branch === branch)) ||
+      repository !== linked.repositoryIdentity || (!allowBranchChange && headRef !== 'refs/heads/' + branch)) {
     throw new Error('工作树已移动或不再属于原来的窗口。')
   }
   return `${directory.dev}:${directory.ino}`
@@ -123,14 +148,21 @@ export async function ensureReservedNamedWorktree(allocation: LinkedAllocation):
     return allocation
   }
   if (!await pathExists(path)) {
-    await reserveNamedWorktree(allocation)
-    const commit = await comparisonStorageGit(linked.repoRoot, ['rev-parse', '--verify', '--end-of-options', linked.commit + '^{commit}'])
+    const [, commit] = await Promise.all([
+      assertSourceRepository(allocation),
+      comparisonStorageGit(linked.repoRoot, ['rev-parse', '--verify', '--end-of-options', linked.commit + '^{commit}']),
+    ])
     if (commit !== linked.commit || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(commit)) throw new Error('无法解析工作树起点。')
+    await assertUnusedWorktreePath(path)
+    // Git checks the branch name and reserves the new ref when adding the worktree.
     await comparisonStorageGit(linked.repoRoot, ['worktree', 'add', '-b', branch, '--', path, commit], liveCheckoutOptions)
   }
   const directoryIdentity = await registeredDirectoryIdentity(allocation, path)
-  if (await comparisonStorageGit(path, ['rev-parse', '--verify', 'HEAD^{commit}']) !== linked.commit ||
-      await comparisonStorageGit(path, ['status', '--porcelain=v1', '--untracked-files=all'], liveCheckoutOptions)) {
+  const [head, changes] = await Promise.all([
+    comparisonStorageGit(path, ['rev-parse', '--verify', 'HEAD^{commit}']),
+    comparisonStorageGit(path, ['status', '--porcelain=v1', '--untracked-files=normal'], liveCheckoutOptions),
+  ])
+  if (head !== linked.commit || changes) {
     throw new Error('工作树已偏离本次对比的共同起点。')
   }
   return {...allocation, linked: {...linked, ready: true, directoryIdentity}}
@@ -147,8 +179,9 @@ export async function recreateReleasedWorktree(repoRoot: string,
     throw new Error('无法核实窗口原来的工作树。')
   }
   const allocation = {path, branch: branch ?? '', linked: {repoRoot, repositoryIdentity, commit}}
-  await assertSourceRepository(allocation)
-  await assertWorktreeParent(path)
+  const [, , trees] = await Promise.all([
+    assertSourceRepository(allocation), assertWorktreeParent(path), listWorktrees(repoRoot),
+  ])
   let head = commit
   if (branch) {
     const ref = 'refs/heads/' + branch
@@ -160,7 +193,6 @@ export async function recreateReleasedWorktree(repoRoot: string,
     if (code === 1) throw new Error(`原分支「${branch}」已改写。请先检查 Git 分支。`)
     if (code !== 0) throw new Error(`无法核实原分支「${branch}」删除工作树前的提交。请先检查 Git 仓库。`)
   }
-  const trees = await listWorktrees(repoRoot)
   if (branch && trees.some(tree => tree.branch === branch && tree.path !== path)) {
     throw new Error(`原分支「${branch}」已在其他工作树检出。请先切换该工作树的分支。`)
   }
@@ -181,7 +213,10 @@ export async function recreateReleasedWorktree(repoRoot: string,
     await runGitText(repoRoot, [...filters, '-c', 'submodule.recurse=false', 'worktree', 'add', '--no-guess-remote', ...checkout], liveCheckoutOptions)
   }
   const directoryIdentity = await registeredDirectoryIdentity(allocation, path, !branch)
-  if (await gitWorktreeHead(path) !== head || await realpath(cwd).catch(() => undefined) !== cwd) {
+  const [currentHead, currentDirectory] = await Promise.all([
+    gitWorktreeHead(path), realpath(cwd).catch(() => undefined),
+  ])
+  if (currentHead !== head || currentDirectory !== cwd) {
     throw new Error('重建后的分支提交或工作目录已变化，请先检查工作树。')
   }
   return directoryIdentity

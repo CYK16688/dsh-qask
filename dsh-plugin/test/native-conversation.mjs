@@ -158,10 +158,14 @@ const taskDirectory = {
 const taskStore = taskDirectory.store
 const taskSessions = taskDirectory.sessions
 const taskRequests = []
+let taskLookupStarted = false
 const TaskConversation = createNativeConversation(React, sessions, {
   directoryFor: () => taskDirectory,
   selectModel: () => assert.fail('task does not write layout preferences'),
-  readTaskModel: async () => ({ managed: true, model: ownTaskModel }),
+  readTaskModel: async () => {
+    taskLookupStarted = true
+    return { managed: true, model: ownTaskModel }
+  },
   selectTaskModel: async (sessionId, selection) => {
     if (rejectSelection) throw new Error('selection rejected')
     taskRequests.push({ sessionId, selection })
@@ -169,8 +173,11 @@ const TaskConversation = createNativeConversation(React, sessions, {
   },
 })
 const taskPane = mount('task-child', TaskConversation, { taskModelManaged: true })
+await Promise.resolve()
+assert.equal(taskLookupStarted, true, 'task model lookup starts without waiting for the conversation reference')
+assert.equal(taskPane.render().type, 'p', 'the composer waits for the verified conversation reference')
 leases.at(-1).resolve()
-await Promise.resolve(); await Promise.resolve()
+await new Promise(setImmediate)
 assert.equal(taskPane.render().props['data-multipane-native-conversation'], 'task-child')
 assert.deepEqual(taskDirectory.store.getSnapshot(), { current: null, routable: null })
 let updates = 0
@@ -191,7 +198,7 @@ assert.equal(taskDirectory.sessions, taskSessions)
 assert.equal(taskDirectory.store.getSnapshot(), sourceSnapshot)
 const restoredTask = mount('task-child', TaskConversation, { taskModelManaged: true })
 leases.at(-1).resolve()
-await Promise.resolve(); await Promise.resolve()
+await new Promise(setImmediate)
 restoredTask.render()
 assert.deepEqual(taskDirectory.store.getSnapshot().current, ownSelection, 'own selection survives reopen without using the inherited model')
 restoredTask.unmount()
@@ -202,7 +209,7 @@ const LegacyTask = createNativeConversation(React, sessions, {
 })
 const oldTask = mount('legacy-task', LegacyTask, { taskModelManaged: true })
 leases.at(-1).resolve()
-await Promise.resolve(); await Promise.resolve()
+await new Promise(setImmediate)
 oldTask.render()
 assert.equal(taskDirectory.store, taskStore)
 assert.equal(taskDirectory.sessions, taskSessions)
@@ -235,7 +242,7 @@ const ContractConversation = createNativeConversation(React, sessions, {
 })
 const contractPane = mount('native-contract', ContractConversation, { taskModelManaged: true })
 leases.at(-1).resolve()
-await Promise.resolve(); await Promise.resolve()
+await new Promise(setImmediate)
 contractPane.render()
 const nativeSelect = nativeModelDirectory.select.call(fixtureDirectory, ownSelection)
 assert.equal(fixtureDirectory.store.getSnapshot().status, 'selecting')
@@ -253,3 +260,78 @@ assert.equal(fixtureDirectory.store.getSnapshot().status, 'error')
 assert.equal(fixtureDirectory.store.getSnapshot().error, 'invalid-model: Host rejected model')
 assert.deepEqual(fixtureDirectory.store.getSnapshot().current, ownSelection)
 contractPane.unmount()
+
+const selectedSessions = []
+const openedLinks = []
+let opensWebInSidebar = true
+const NativeLinkConversation = createNativeConversation(React, sessions, undefined, {
+  opensWebInSidebar: () => opensWebInSidebar,
+  select(sessionId) { selectedSessions.push(sessionId); return true },
+  afterSelection(sessionId, run) { selectedSessions.push(sessionId); run() },
+})
+const linkPane = mount('links', NativeLinkConversation, { nativeLinkSidebar: true })
+leases.at(-1).resolve()
+await Promise.resolve()
+const { onClickCapture, onContextMenuCapture, onKeyDownCapture } = linkPane.render().props
+const markdownLink = ({ tag, href, title, target = '_blank', classList = [], attributes = [], inChat = true }) => {
+  const values = { href, title }
+  const element = {
+    classList,
+    isConnected: true,
+    click() {
+      assert.equal(clickLink(element), false, 'native replay is allowed through capture')
+      openedLinks.push({ href, title })
+    },
+    closest(selector) { return (selector === '[data-chat-flow]' ? inChat : true) ? this : null },
+    getAttribute(name) { return values[name] ?? null },
+    matches(selector) {
+      return selector.startsWith('a[')
+        ? tag === 'a' && href !== undefined && target === '_blank' && !attributes.includes('download')
+        : tag === 'button' && !attributes.includes('data-ref-chip')
+    },
+  }
+  return element
+}
+function clickLink(element, options = {}, capture = onClickCapture) {
+  const { outside = false, ...fields } = options
+  const event = {
+    button: 0, target: { closest: () => element }, currentTarget: { contains: item => !outside && item === element },
+    preventDefault() { this.defaultPrevented = true },
+    stopPropagation() { this.propagationStopped = true },
+    ...fields,
+  }
+  capture(event)
+  return event.propagationStopped ?? false
+}
+
+const github = markdownLink({ tag: 'a', href: 'https://github.com/CYK16688/dsh-qask#readme' })
+const local = markdownLink({ tag: 'button', title: './notes/复核 #1.md', classList: ['_fileMention_13jw0_92', '_fileLink_13jw0_59'] })
+const mention = markdownLink({ tag: 'button', title: '/project/different/README.md', classList: ['_fileMention_13jw0_92'] })
+assert.equal(clickLink(github), true, 'pointer activation enters the workbench preview')
+assert.equal(clickLink(local, { detail: 0 }), true, 'keyboard activation uses the same capture path')
+assert.equal(clickLink(mention), true)
+assert.equal(clickLink(github, { metaKey: true }), false, 'the host keeps modified clicks')
+assert.equal(clickLink(local, { metaKey: true }), true, 'modifier keys still open file buttons like the native renderer')
+assert.equal(clickLink(github, { button: 2 }), false)
+assert.equal(clickLink(github, { outside: true }), false, 'React portal events cannot open a workbench preview')
+assert.equal(clickLink(markdownLink({ tag: 'a', href: 'mailto:hello@example.com' })), false)
+assert.equal(clickLink(markdownLink({ tag: 'a', href: 'https://example.com', attributes: ['download'] })), false)
+assert.equal(clickLink(markdownLink({ tag: 'a', href: 'https://example.com', target: '_self' })), false)
+assert.equal(clickLink(markdownLink({ tag: 'a', href: 'https://example.com', inChat: false })), false)
+assert.equal(clickLink(markdownLink({ tag: 'button', classList: ['_fileLink_13jw0_59'] })), true, 'native file actions also support links without titles')
+assert.equal(clickLink(markdownLink({ tag: 'button', title: 'menu', classList: ['_fileMention_13jw0_92'], attributes: ['data-ref-chip'] })), false)
+assert.equal(clickLink(markdownLink({ tag: 'button', title: 'menu', classList: ['ordinary-button'] })), false)
+opensWebInSidebar = false
+assert.equal(clickLink(github), false, 'the host browser preference handles the original click')
+assert.equal(clickLink(github, { type: 'contextmenu', button: 2 }, onContextMenuCapture), false)
+assert.equal(clickLink(local, { type: 'keydown', key: 'F10', shiftKey: true }, onKeyDownCapture), false)
+assert.equal(clickLink(local, { type: 'keydown', key: 'Enter' }, onKeyDownCapture), false)
+assert.deepEqual(openedLinks, [
+  { href: 'https://github.com/CYK16688/dsh-qask#readme', title: undefined },
+  { href: undefined, title: './notes/复核 #1.md' },
+  { href: undefined, title: '/project/different/README.md' },
+  { href: undefined, title: './notes/复核 #1.md' },
+  { href: undefined, title: undefined },
+])
+assert.deepEqual(selectedSessions, Array(7).fill('links'))
+linkPane.unmount()

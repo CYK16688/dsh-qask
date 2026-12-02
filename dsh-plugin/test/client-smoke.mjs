@@ -33,16 +33,27 @@ export async function loadClient(React, globals = {}, layout = {}, context = {},
   const { plugin, dependencies } = instantiateClient(React, globals)
   const { SIDEBAR_SLOT, SLOT } = plugin
   const slots = new Map()
+  const panels = new Map()
   plugin.apply({ layout, sessions: {}, ...context, slots: {
     inject(slot, register) {
-      register()
+      const dispose = register()
       assert.ok([...slots.values()].some(({ spec }) => spec.name === slot))
+      return dispose
     },
-    register(spec, component) { slots.set(spec.name + ':' + (spec.key ?? spec.id), { spec, component }) },
+    register(spec, component) {
+      const id = spec.name + ':' + (spec.key ?? spec.id)
+      slots.set(id, { spec, component })
+      if (spec.name === SLOT) panels.set(spec.key, component)
+      return () => {
+        slots.delete(id)
+        if (spec.name === SLOT) panels.delete(spec.key)
+      }
+    },
+    entriesOfSlot(name) {
+      return [...slots.values()].filter(({ spec }) => spec.name === name).map(({ spec }) => ({ options: spec }))
+    },
   } })
   assert.deepEqual(dependencies, ['react', '@deepseek-ai/dsh-client-ui-primitives'])
-  const panels = new Map([...slots.values()].filter(({ spec }) => spec.name === SLOT)
-    .map(({ spec, component }) => [spec.key, component]))
   const sidebar = [...slots.values()].find(({ spec }) => spec.name === SIDEBAR_SLOT)
   const sessionMenu = slots.get('sidebar.workspaces.session.menu.item:multipane.open-workbench')?.component
   const deleteMenu = slots.get('sidebar.workspaces.session.menu.item:multipane.delete-session')?.component
@@ -169,7 +180,8 @@ if (process.argv[1] === new URL(import.meta.url).pathname) {
   assert.equal(noticePanel, null, 'waiting for source settlement does not interrupt the source panel')
   phase = 'waiting_layout'
   await poll()
-  assert.deepEqual(notices, [{sourceSessionId: 'source'}, {sourceSessionId: 'source'}], 'a deferred notice must not advance the cursor')
+  assert.deepEqual(notices, [{sourceSessionId: 'source', summaryOnly: true}, {sourceSessionId: 'source', summaryOnly: true}],
+    'a deferred notice must not advance the cursor')
   assert.equal(noticePanel, 'multipane', 'a layout choice opens without a source event boundary')
   assert.equal(incoming.panels.get(noticePanel)({}).props.intent.runId, 'from-tool')
 
@@ -351,6 +363,9 @@ if (process.argv[1] === new URL(import.meta.url).pathname) {
   let activePanel = null
   let panelChanged
   let workspaceChanged
+  let sessionListChanged
+  let sessionRunning = false
+  let workspacePath = cwd
   let disposeGroupRows
   let activeNativeSessionId
   let sessionStatuses = new Map()
@@ -456,7 +471,7 @@ if (process.argv[1] === new URL(import.meta.url).pathname) {
         }
         case 'comparison.workbench.delete.preview':
           value = {title: groupFixtures.find(group => group.id === payload.runId).title, directories: ['/project'],
-            workbenches: [], token: payload.runId + '-token', requiresRestart: payload.runId === 'legacy',
+            workbenches: [], token: payload.runId + '-token', requiresRestart: false,
             sessionCount: 2, preservedSessionCount: 1}
           break
         case 'comparison.workbench.delete':
@@ -490,12 +505,12 @@ if (process.argv[1] === new URL(import.meta.url).pathname) {
     },
   }, {
     sessions: {list: {getSnapshot: () => ({current: activeNativeSessionId, byId: {
-      'archive-exclusive': {updatedAt: memberUpdatedAt},
+      'archive-exclusive': {updatedAt: memberUpdatedAt, running: sessionRunning},
       'archive-pinned': {updatedAt: memberUpdatedAt + 3_600_000, blank: true},
     }, projectionsBySession: {
       'archive-exclusive': {values: {subagentCatalog: [{id: 'child'}]}},
       'archive-source': {values: {subagentCatalog: [{id: 'child'}]}},
-    }})}},
+    }}), subscribe(listener) { sessionListChanged = listener; return () => { sessionListChanged = undefined } }}},
     get(name) {
       if (name === 'uiWorkspace') return {openSession(id) {
         navigation.push(['session', id])
@@ -504,7 +519,7 @@ if (process.argv[1] === new URL(import.meta.url).pathname) {
       }}
       if (name === 'contextMenus' && nativeMenusAvailable) return menus
       if (name === 'workspaces') return {list: {
-        getSnapshot: () => ({pinnedSessionIds: ['archive-pinned']}),
+        getSnapshot: () => ({pinnedSessionIds: ['archive-pinned'], items: [{workspaceId: 'project', path: workspacePath}]}),
         subscribe(listener) { workspaceChanged = listener; return () => { workspaceChanged = undefined } },
       }}
     },
@@ -580,7 +595,17 @@ if (process.argv[1] === new URL(import.meta.url).pathname) {
   firstGroupRead.respond([])
   await new Promise(setImmediate)
   assert.equal(findAction(section, '打开工作台 归档组合'), archiveGroupRow, 'late timed-out data cannot replace recovered rows')
+  const requestsBeforeActivity = groupRequests.length
+  sessionRunning = true
+  sessionListChanged()
+  workspaceChanged()
+  await new Promise(setImmediate)
+  assert.equal(timers.size, 0, 'session activity and unchanged workspace structure do not schedule a list reload')
+  assert.equal(groupRequests.length, requestsBeforeActivity)
+  sessionRunning = false
+  sessionListChanged()
   groupListBehavior = 'error'
+  workspacePath = cwd + '/updated-project'
   workspaceChanged()
   await flushSidebar()
   assert.match(section.textContent, /工作台列表未更新/)
@@ -667,6 +692,18 @@ if (process.argv[1] === new URL(import.meta.url).pathname) {
   assert.equal(groupStatus(), undefined, 'reading the last unread pane clears the group marker')
   assert.equal(groupTime().textContent, '1小时')
 
+  setSessionStatuses([exclusiveCompletion, ['archive-source', {running: true, completionUnread: false}]])
+  await new Promise(setImmediate)
+  changeEvents.dispatchEvent(new Event('blur'))
+  assert.equal(groupDocument.visibilityState, 'visible')
+  setSessionStatuses([exclusiveCompletion, sourceCompletion])
+  await new Promise(setImmediate)
+  assert.equal(memberStatus('来源会话'), 'done', 'a pane completing while the DSH window is blurred remains unread')
+  assert.equal(groupStatus(), 'done')
+  changeEvents.dispatchEvent(new Event('focus'))
+  await new Promise(setImmediate)
+  assert.equal(groupStatus(), undefined, 'a focused conversation acknowledges its completion')
+
   setSessionStatuses([['archive-exclusive', {running: true, completionUnread: false}], sourceCompletion])
   await new Promise(setImmediate)
   assert.equal(groupStatus(), 'ongoing')
@@ -697,13 +734,14 @@ if (process.argv[1] === new URL(import.meta.url).pathname) {
     if (id === 'legacy') {
       assert.deepEqual(navigation, [], 'pending deletion keeps the visible group open')
       assert.ok(currentDialog(), 'pending deletion keeps the dialog open')
-      assert.match(groupDialog.description().textContent, /完全退出并重新打开 DSH/)
-      assert.equal(dialogButton('永久删除组合会话'), undefined)
+      assert.equal(groupDialog.description().textContent, '重新核对后再确认删除。')
+      assert.match(currentDialog().textContent, /删除尚未完成，请重新核对后再试。/)
+      assert.doesNotMatch(currentDialog().textContent, /重启|退出并重新打开|已安排/)
+      assert.equal(dialogButton('永久删除组合会话').disabled, true)
       const status = findNode(currentDialog(), (node) => node.getAttribute?.('role') === 'status')
       assert.equal(status.hidden, true, 'pending deletion hides the in-progress announcement')
-      assert.equal(status.textContent, '')
-      assert.equal(groupDocument.activeElement, dialogButton('完成'), 'pending deletion focuses Done')
-      dialogButton('完成').click()
+      assert.equal(groupDocument.activeElement, dialogButton('重新核对'), 'incomplete deletion focuses retry')
+      dialogButton('取消').click()
     } else {
       assert.deepEqual(navigation, [['panel', null]], 'removing the visible standalone group returns to the native panel')
     }
@@ -803,10 +841,11 @@ if (process.argv[1] === new URL(import.meta.url).pathname) {
   assert.deepEqual(openedMenus.at(-1), {target: {kind: 'session', value: {sessionId: 'archive-exclusive', displayTitle: '专属会话'}},
     point: {x: 12, y: 34}})
   assert.equal(nativeRows[0].getAttribute('data-dsh-workbench-grouped-session'), '')
+  const beforeArchiveEvent = changeCount
   findAction(section, '归档组合会话 归档组合').click()
   await new Promise(setImmediate)
   assert.deepEqual(groupRequests.at(-1), {method: 'comparison.workbench.archive', payload: {runId: 'archive'}})
-  assert.equal(changeCount, 2, 'successful archive refreshes both views through the shared event')
+  assert.equal(changeCount, beforeArchiveEvent + 1, 'successful archive refreshes both views through the shared event')
   await flushSidebar()
   assert.equal(findAction(section, '打开工作台 归档组合'), undefined)
   assert.ok(findAction(section, '打开工作台 共享所在组合'))
@@ -856,6 +895,7 @@ if (process.argv[1] === new URL(import.meta.url).pathname) {
   await flushSidebar()
   assert.equal(findAction(section, '打开工作台 待解散组合'), undefined)
   groupListBehavior = 'pending'
+  workspacePath = cwd
   workspaceChanged()
   await flushSidebar()
   disposeGroupRows()

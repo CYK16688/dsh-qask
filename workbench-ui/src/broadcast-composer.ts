@@ -15,6 +15,7 @@ export interface FileUploadService {
 }
 
 export const MAX_BROADCAST_FILES = 16
+const UPLOAD_TIMEOUT_MS = 60_000
 
 function imageMediaType(type: string): ImageMediaType | undefined {
   if (type === 'image/png' || type === 'image/jpeg' || type === 'image/webp' || type === 'image/gif') return type
@@ -24,12 +25,33 @@ function fileLabel({ file }: BroadcastFile): string {
   return file.name || (imageMediaType(file.type) ? '图片' : '文件')
 }
 
+async function uploadAttachment(service: FileUploadService, sessionId: string, file: BroadcastFile['file'], signal?: AbortSignal) {
+  if (signal?.aborted) throw new Error('附件上传已取消')
+  const controller = new AbortController()
+  const cancel = () => controller.abort(new Error('附件上传已取消'))
+  signal?.addEventListener('abort', cancel, { once: true })
+  const deadline = setTimeout(() => controller.abort(new Error('上传附件超时，可补发本次广播。')), UPLOAD_TIMEOUT_MS)
+  try {
+    const cancelled = new Promise<never>((_, reject) => {
+      controller.signal.addEventListener('abort', () => reject(controller.signal.reason), { once: true })
+    })
+    const mediaType = imageMediaType(file.type)
+    return await Promise.race([cancelled, mediaType
+      ? service.uploadImage(sessionId, file, mediaType, file.name || undefined, controller.signal)
+      : service.upload(sessionId, file, file.name || undefined, controller.signal)])
+  } finally {
+    clearTimeout(deadline)
+    signal?.removeEventListener('abort', cancel)
+  }
+}
+
 export async function prepareBroadcastAttachments(
   service: FileUploadService | undefined,
   targets: readonly { id: string; sessionId: string }[],
   files: readonly BroadcastFile[],
   signal?: AbortSignal,
   onProgress?: (completed: number, total: number) => void,
+  onTargetReady?: (id: string, receipts?: string[], error?: string) => void,
 ): Promise<{ attachmentReceipts: Record<string, string[]>; errors: Record<string, string> }> {
   const attachmentReceipts: Record<string, string[]> = Object.create(null)
   const errors: Record<string, string> = Object.create(null)
@@ -47,12 +69,7 @@ export async function prepareBroadcastAttachments(
         if (!service) throw new Error(platformName() + ' 附件上传不可用')
         if (files.length > MAX_BROADCAST_FILES) throw new Error(`最多发送 ${MAX_BROADCAST_FILES} 个附件`)
         for (const attachment of files) {
-          if (signal?.aborted) throw new Error('附件上传已取消')
-          const { file } = attachment
-          const mediaType = imageMediaType(file.type)
-          const result = mediaType
-            ? await service.uploadImage(target.sessionId, file, mediaType, file.name || undefined, signal)
-            : await service.upload(target.sessionId, file, file.name || undefined, signal)
+          const result = await uploadAttachment(service, target.sessionId, attachment.file, signal)
           if (!result.ok) throw new Error(`${fileLabel(attachment)}：${result.error.message}`)
           if (!result.value.receiptId) throw new Error(`${fileLabel(attachment)}：${platformName()} 未返回上传凭据`)
           receipts.push(result.value.receiptId)
@@ -62,6 +79,7 @@ export async function prepareBroadcastAttachments(
       } catch (error) {
         errors[target.id] = error instanceof Error ? error.message : String(error)
       }
+      onTargetReady?.(target.id, attachmentReceipts[target.id], errors[target.id])
     }
   }
   // Native receipts are session-scoped. Limit concurrent upload lanes as the stock composer does.
@@ -133,6 +151,7 @@ export interface BroadcastComposerProps {
   text: string
   files: readonly BroadcastFile[]
   busy: boolean
+  sendBlocked?: string
   recipients: readonly { id: string; title: string; sessionId?: string }[]
   selectedPaneIds: readonly string[]
   audienceLabel?: string
@@ -190,7 +209,7 @@ export function createBroadcastComposer(React: ReactHost, suggestions?: Broadcas
   }
 
   return function BroadcastComposer(props: BroadcastComposerProps): any {
-    const { text, files, busy, recipients, selectedPaneIds, attachmentProgress, audienceLabel, textOnly, nativeInput, onCollapse,
+    const { text, files, busy, sendBlocked, recipients, selectedPaneIds, attachmentProgress, audienceLabel, textOnly, nativeInput, onCollapse,
       compare, onOpenBroadcastHistory, onSelectRecipient, onTextChange, onFilesChange, onSend } = props
     const compareLabel = compare?.scope === 'latest' ? '对比最新结果' : '对比本轮'
     const chooser = React.useRef<any>(null)
@@ -227,7 +246,7 @@ export function createBroadcastComposer(React: ReactHost, suggestions?: Broadcas
     const sessions = token ? selectedPaneIds.map(id => recipients.find(item => item.id === id)?.sessionId) : []
     const key = token && sessions.length && sessions.every(Boolean) ? JSON.stringify([token, sessions]) : ''
     const open = Boolean(key && key !== dismissed)
-    const enabled = !open && !busy && !voiceActive && selectedPaneIds.length > 0 && (text.trim() !== '' || files.length > 0)
+    const enabled = !open && !busy && !sendBlocked && !voiceActive && selectedPaneIds.length > 0 && (text.trim() !== '' || files.length > 0)
     const current = open && matches?.key === key ? matches : undefined
     const items = current?.items ?? []
     const rowId = (index: number) => menuId.current + '-' + index
@@ -424,7 +443,7 @@ export function createBroadcastComposer(React: ReactHost, suggestions?: Broadcas
             h('span', null, pane.title)))),
         VoiceInput && voiceSession && h('div', {className: cls('voice'), 'data-broadcast-voice': '', 'data-active': voiceActive || undefined},
           h(VoiceInput, {sessionId: voiceSession, locked: busy, onActiveChange: setVoiceActive, inputActions})),
-        h('button', { type: 'submit', className: cls('send'), title: textOnly ? sendLabel : `${sendLabel}（排队）`, 'aria-label': sendLabel,
+        h('button', { type: 'submit', className: cls('send'), title: sendBlocked ?? (textOnly ? sendLabel : `${sendLabel}（排队）`), 'aria-label': sendLabel,
           disabled: !enabled }, icon('send'))),
     ))
   }

@@ -15,14 +15,14 @@ test('native image and file uploads create ordered, session-specific receipts', 
     async upload(sessionId, file, name, requestSignal) {
       assert.equal(file, document.file)
       assert.equal(name, 'notes.txt')
-      assert.equal(requestSignal, signal)
+      assert.ok(requestSignal instanceof AbortSignal && !requestSignal.aborted)
       return receipt(`${sessionId}-document`)
     },
     async uploadImage(sessionId, file, mediaType, name, requestSignal) {
       assert.equal(file, image.file)
       assert.equal(mediaType, 'image/png')
       assert.equal(name, 'example.png')
-      assert.equal(requestSignal, signal)
+      assert.ok(requestSignal instanceof AbortSignal && !requestSignal.aborted)
       return receipt(`${sessionId}-image`)
     },
   }, targets, [image, document], signal, (...args) => progress.push(args))
@@ -44,6 +44,23 @@ test('a failed upload omits the pane instead of exposing a partial attachment li
   }, targets, [image, document])
   assert.deepEqual({ ...result.attachmentReceipts }, { p1: ['session-1-image', 'p1-document'] })
   assert.deepEqual({ ...result.errors }, { p2: 'notes.txt：upload denied' })
+})
+
+test('an aborted upload settles even when the host never returns a receipt', async () => {
+  const controller = new AbortController()
+  let nativeSignal
+  const sending = prepareBroadcastAttachments({
+    upload(_sessionId, _file, _name, signal) {
+      nativeSignal = signal
+      return new Promise(() => {})
+    },
+  }, targets.slice(0, 1), [document], controller.signal)
+  assert.equal(nativeSignal.aborted, false)
+  controller.abort()
+  const result = await sending
+  assert.equal(nativeSignal.aborted, true)
+  assert.equal(result.errors.p1, '附件上传已取消')
+  assert.deepEqual({...result.attachmentReceipts}, {})
 })
 
 const Composer = createBroadcastComposer({

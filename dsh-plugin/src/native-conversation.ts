@@ -1,5 +1,6 @@
 /** Mount the Host's conversation factory inside a controller-owned Session scope. */
 import type { ComparisonModel } from './comparison-types.js'
+import { browserLink } from '../../workbench-ui/src/adapters.js'
 
 export const NATIVE_SLOT_CHILDREN = {
   'multipane.session-anchor': { kind: 'single', scope: 'session' },
@@ -37,6 +38,13 @@ interface NativeConversationProps extends NativeConversationKit {
   taskModelManaged?: boolean
   historyOnly?: boolean
   onReady?(): void
+  nativeLinkSidebar?: boolean
+}
+
+interface NativeSidebar {
+  opensWebInSidebar(): boolean
+  select(sessionId: string): boolean
+  afterSelection(sessionId: string, run: () => void): void
 }
 
 type ModelSnapshot = { current?: ComparisonModel | null; routable?: boolean | null; retainedEffort?: string }
@@ -73,9 +81,49 @@ const conversationFrame = {
   overflow: 'hidden',
 }
 
-export function createNativeConversation(React: ReactHost, sessions: Sessions | undefined, layoutModels?: LayoutModelPicker) {
+function nativeLink(event: MouseEvent | KeyboardEvent): { element: HTMLElement; web: boolean } | undefined {
+  if (event.defaultPrevented) return
+  const element = (event.target as HTMLElement | null)?.closest?.<HTMLElement>('a[href], button')
+  if (!element?.closest('[data-chat-flow]') || !(event.currentTarget as HTMLElement)?.contains(element)) return
+  if (element.matches('a[href][target="_blank"]:not([download])') && browserLink(element.getAttribute('href'))) {
+    return { element, web: true }
+  }
+  if (element.matches('button:not([data-ref-chip])') &&
+      Array.from(element.classList).some(name => name.startsWith('_fileLink_') || name.startsWith('_fileMention_'))) {
+    return { element, web: false }
+  }
+}
+
+export function createNativeConversation(React: ReactHost, sessions: Sessions | undefined, layoutModels?: LayoutModelPicker,
+  sidebar?: NativeSidebar) {
   const h = React.createElement
   const modelLeases = new WeakMap<ModelDirectory, { count: number; release(): void }>()
+  const replaying = new WeakSet<HTMLElement>()
+
+  function routeLink(event: MouseEvent, sessionId: string): void {
+    if (!sidebar || event.button !== 0) return
+    const link = nativeLink(event)
+    if (!link || replaying.has(link.element)) return
+    if (link.web && (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || !sidebar.opensWebInSidebar())) return
+    event.preventDefault()
+    event.stopPropagation()
+    sidebar.afterSelection(sessionId, () => {
+      if (!link.element.isConnected) return
+      // Execute DSH's own Markdown handler after its sidebar belongs to this pane.
+      // Its closure carries the original file path, line, attachment and viewer type.
+      replaying.add(link.element)
+      try { link.element.click() } finally { replaying.delete(link.element) }
+    })
+  }
+
+  function routeLinkMenu(event: MouseEvent | KeyboardEvent, sessionId: string): void {
+    if (event.type === 'keydown') {
+      const key = event as KeyboardEvent
+      if (key.repeat || key.altKey || key.ctrlKey || key.metaKey ||
+          !(key.key === 'ContextMenu' || (key.shiftKey && key.key === 'F10'))) return
+    }
+    if (nativeLink(event)) sidebar?.select(sessionId)
+  }
 
   function retainLayoutModels(sessionId: string, taskSelection?: { model?: ComparisonModel }): () => void {
     const picker = layoutModels
@@ -157,6 +205,7 @@ export function createNativeConversation(React: ReactHost, sessions: Sessions | 
 
   function RetainedConversation({
     sessions, sessionId, SessionProvider, renderFactorySlot, fallback, layoutManaged, taskModelManaged, historyOnly, onReady,
+    nativeLinkSidebar,
   }: NativeConversationProps & Required<NativeConversationKit> & { sessions: Sessions }): any {
     const [retention, setRetention] = React.useState<Retention>({ phase: 'opening' })
     const [attempt, setAttempt] = React.useState(0)
@@ -185,19 +234,22 @@ export function createNativeConversation(React: ReactHost, sessions: Sessions | 
         reference = retained
         if (retained.sessionId !== sessionId) throw new Error('宿主返回了不匹配的会话。')
         timeout = setTimeout(() => fail(new Error('打开会话超时。')), OPEN_TIMEOUT_MS)
-        void retained.ready.then(async () => {
+        const open = (selection?: { managed: boolean; model?: ComparisonModel }) => {
           if (!live) return
           try {
-            if (taskModelManaged) {
-              if (!layoutModels?.readTaskModel) throw new Error('当前 DSH 无法读取此窗口的模型。')
-              const selection = await layoutModels.readTaskModel(sessionId)
-              if (!live) return
-              if (selection.managed) releaseModels = retainLayoutModels(sessionId, selection)
-            } else if (layoutManaged) releaseModels = retainLayoutModels(sessionId)
+            if (selection?.managed) releaseModels = retainLayoutModels(sessionId, selection)
+            else if (layoutManaged && !taskModelManaged) releaseModels = retainLayoutModels(sessionId)
           } catch (error) { fail(error); return }
           clearTimeout(timeout)
           setRetention({ phase: 'open', reference: retained })
-        }, fail)
+        }
+        if (taskModelManaged) {
+          const model = Promise.resolve().then(() => {
+            if (!layoutModels?.readTaskModel) throw new Error('当前 DSH 无法读取此窗口的模型。')
+            return layoutModels.readTaskModel(sessionId)
+          })
+          void Promise.all([retained.ready, model]).then(([, selection]) => open(selection), fail)
+        } else void retained.ready.then(() => open(), fail)
       } catch (error) {
         fail(error)
       }
@@ -218,8 +270,12 @@ export function createNativeConversation(React: ReactHost, sessions: Sessions | 
         fallback,
       )
     }
+    const captureMenu = nativeLinkSidebar ? (event: MouseEvent | KeyboardEvent) => routeLinkMenu(event, sessionId) : undefined
     return h('div', { style: conversationFrame, 'data-multipane-native-conversation': sessionId,
-      'data-multipane-history-only': historyOnly || undefined },
+      'data-multipane-history-only': historyOnly || undefined,
+      onClickCapture: nativeLinkSidebar ? (event: MouseEvent) => routeLink(event, sessionId) : undefined,
+      onContextMenuCapture: captureMenu, onKeyDownCapture: captureMenu,
+    },
       h(SessionProvider, { session: retention.reference },
         renderFactorySlot(CONVERSATION_FACTORY, { variant: 'embedded', phase: 'active', hero: false }, {
           fallback: fallback ?? h('p', { role: 'status' }, 'DSH 原生对话暂不可用。'),

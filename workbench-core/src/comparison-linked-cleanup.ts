@@ -1,10 +1,11 @@
 import { createHash } from 'node:crypto'
 import { lstat, mkdir, readFile, readdir, realpath, rmdir } from 'node:fs/promises'
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
-import { assertManagedRouteUnused, type ManagedRoutePreview, type QuarantinedRoute } from './comparison-cleanup.js'
+import { assertManagedRouteUnused, readCleanupEntries, type ManagedRoutePreview, type QuarantinedRoute } from './comparison-cleanup.js'
 import { comparisonStorageGit, inspectSnapshotSource, readComparisonRepositoryIdentity, validateComparisonStorageId } from './comparison-snapshot.js'
 import type { ComparisonRoute } from './comparison-types.js'
 import { assertReservedNamedWorktree } from './worktree.js'
+import { registeredCheckouts } from './git-worktree-removal.js'
 
 export interface LinkedRouteTarget {
   allocation: NonNullable<ComparisonRoute['allocatedWorktree']>
@@ -133,32 +134,10 @@ interface DismissBranchProof extends LinkedWorktreeBranchProof {
   unmergedCommits: number
 }
 
-/** This proof is only for the explicitly discarded branch of an ended comparison. */
-export async function inspectDismissBranch(repo: string, branch: string, initialCommit: string,
-  retainedBranch?: string, path?: string): Promise<DismissBranchProof> {
-  const ref = 'refs/heads/' + branch
-  const retainedRef = retainedBranch ? 'refs/heads/' + retainedBranch : await comparisonStorageGit(repo, ['symbolic-ref', '--quiet', 'HEAD'])
-  if (ref === retainedRef || !retainedRef.startsWith('refs/heads/')) throw new Error('不能删除项目主线或合入目标分支。')
-  await Promise.all([ref, retainedRef].map(name => comparisonStorageGit(repo, ['check-ref-format', name])))
-  const [refs, worktrees, log] = await Promise.all([
-    comparisonStorageGit(repo, ['for-each-ref', '--format=%(refname)%00%(objectname)%00%(symref)', '--', ref, retainedRef]),
-    comparisonStorageGit(repo, ['worktree', 'list', '--porcelain', '-z'], {includeUserConfig: true}),
-    comparisonStorageGit(repo, ['reflog', 'show', '--date=raw', '--format=%H%x00%gD%x00%gn%x00%gs', ref]),
-  ])
-  const direct = refs.split('\n').map(entry => entry.split('\0'))
-  const commitId = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/
-  const resolve = (name: string) => direct.find(([key, oid, symref]) => key === name && commitId.test(oid) && !symref)?.[1]
-  const commit = resolve(ref)
-  const retainedCommit = resolve(retainedRef)
-  if (!commit || !retainedCommit) throw new Error('无法核对本地分支及其合入目标。')
-  const rows = worktrees.split('\0\0').map(entry => entry.split('\0'))
-  const checkouts = rows.filter(entry => entry.includes('branch ' + ref))
-  if (path ? checkouts.length !== 1 || !checkouts[0].includes('worktree ' + path) : checkouts.length) {
-    throw new Error('此分支的检出目录已变化，会保留分支。')
-  }
-  for (const row of rows) {
-    const checkout = row.find(field => field.startsWith('worktree '))?.slice('worktree '.length)
-    if (!checkout || checkout === path || row.includes('bare')) continue
+/** Other windows may share the same occupancy checks within a read-only preview. */
+export function createDismissBranchCheckoutCheck(read: () => ReturnType<typeof registeredCheckouts>) {
+  const operations = new Map<string, Promise<void>>()
+  const checkOperations = async (checkout: string) => {
     // Rebase, bisect and sequencer operations may reserve a ref with a detached HEAD.
     const gitDir = await comparisonStorageGit(checkout, ['rev-parse', '--absolute-git-dir'])
     if ((await Promise.all(['rebase-apply', 'rebase-merge', 'BISECT_START', 'sequencer']
@@ -166,6 +145,43 @@ export async function inspectDismissBranch(repo: string, branch: string, initial
       throw new Error('其他工作树正在进行 Git 操作，无法核对分支占用。')
     }
   }
+  return async (ref: string, path?: string) => {
+    const entries = await read()
+    const checkedOut = entries.filter(tree => tree.ref === ref)
+    if (path ? checkedOut.length !== 1 || checkedOut[0].path !== path : checkedOut.length) {
+      throw new Error('此分支的检出目录已变化，会保留分支。')
+    }
+    const others = entries.filter(tree => tree.path !== path && !tree.bare)
+    for (let offset = 0; offset < others.length; offset += 4) {
+      await Promise.all(others.slice(offset, offset + 4).map(({path}) => {
+        const existing = operations.get(path)
+        if (existing) return existing
+        const checking = checkOperations(path)
+        operations.set(path, checking)
+        return checking
+      }))
+    }
+  }
+}
+
+/** This proof is only for the explicitly discarded branch of an ended comparison. */
+export async function inspectDismissBranch(repo: string, branch: string, initialCommit: string,
+  retainedBranch?: string, path?: string, checkCheckouts = createDismissBranchCheckoutCheck(() => registeredCheckouts(repo))): Promise<DismissBranchProof> {
+  const ref = 'refs/heads/' + branch
+  const retainedRef = retainedBranch ? 'refs/heads/' + retainedBranch : await comparisonStorageGit(repo, ['symbolic-ref', '--quiet', 'HEAD'])
+  if (ref === retainedRef || !retainedRef.startsWith('refs/heads/')) throw new Error('不能删除项目主线或合入目标分支。')
+  await Promise.all([ref, retainedRef].map(name => comparisonStorageGit(repo, ['check-ref-format', name])))
+  const [refs, log] = await Promise.all([
+    comparisonStorageGit(repo, ['for-each-ref', '--format=%(refname)%00%(objectname)%00%(symref)', '--', ref, retainedRef]),
+    comparisonStorageGit(repo, ['reflog', 'show', '--date=raw', '--format=%H%x00%gD%x00%gn%x00%gs', ref]),
+    checkCheckouts(ref, path),
+  ])
+  const direct = refs.split('\n').map(entry => entry.split('\0'))
+  const commitId = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/
+  const resolve = (name: string) => direct.find(([key, oid, symref]) => key === name && commitId.test(oid) && !symref)?.[1]
+  const commit = resolve(ref)
+  const retainedCommit = resolve(retainedRef)
+  if (!commit || !retainedCommit) throw new Error('无法核对本地分支及其合入目标。')
   const entries = log.split('\n').filter(Boolean).map(entry => entry.split('\0'))
   const creation = entries.at(-1)
   if (!creation || creation[0] !== initialCommit || creation[3] !== 'branch: Created from ' + initialCommit ||
@@ -173,11 +189,15 @@ export async function inspectDismissBranch(repo: string, branch: string, initial
     throw new Error('无法核实此工作台创建的分支及其历史，会保留分支。')
   }
   const commits = [...new Set(entries.map(entry => entry[0]))]
-  if (await comparisonStorageGit(repo, ['rev-list', '--max-count=1', '--stdin'],
-    {input: [...commits, '--not', '--branches', '--tags', '--remotes'].join('\n') + '\n'})) {
+  const [unreferenced, unmerged] = await Promise.all([
+    comparisonStorageGit(repo, ['rev-list', '--max-count=1', '--stdin'],
+      {input: [...commits, '--not', '--branches', '--tags', '--remotes'].join('\n') + '\n'}),
+    comparisonStorageGit(repo, ['rev-list', '--count', retainedCommit + '..' + commit]),
+  ])
+  if (unreferenced) {
     throw new Error('分支历史还有无法从其他引用找回的旧提交，会保留分支。')
   }
-  const unmergedCommits = Number(await comparisonStorageGit(repo, ['rev-list', '--count', retainedCommit + '..' + commit]))
+  const unmergedCommits = Number(unmerged)
   if (!Number.isSafeInteger(unmergedCommits) || unmergedCommits < 0) throw new Error('无法核对未合入的提交数量。')
   return {ref, commit, retainedRef, retainedCommit, initialCommit,
     reflog: createHash('sha256').update(log).digest('hex'), unmergedCommits}
@@ -250,10 +270,8 @@ async function inventory(worktree: string, device: bigint, protectInventory?: tr
     )) {
       throw new Error('工作树内包含另一个 Git 仓库。')
     }
-    for (const name of names) {
-      if (directory === worktree && name === '.git') continue
-      const path = join(directory, name)
-      const stat = await lstat(path, {bigint: true})
+    const candidates = directory === worktree ? names.filter(name => name !== '.git') : names
+    for await (const {path, stat} of readCleanupEntries(directory, candidates)) {
       if (++entries > 200_000) throw new Error('工作树文件太多，暂无法确认回收范围。')
       if (stat.dev !== device) throw new Error('工作树内有其他文件系统挂载，无法回收。')
       if (protectInventory && !stat.isDirectory() && !stat.isSymbolicLink() && (!stat.isFile() || stat.nlink !== 1n)) {
@@ -270,19 +288,21 @@ async function inventory(worktree: string, device: bigint, protectInventory?: tr
 }
 
 async function worktreeMetadata(worktree: string) {
-  const directory = await comparisonStorageGit(worktree, ['rev-parse', '--absolute-git-dir'])
+  const [directory, headLog] = await Promise.all([
+    comparisonStorageGit(worktree, ['rev-parse', '--absolute-git-dir']),
+    comparisonStorageGit(worktree, ['reflog', '--format=%H', 'HEAD']),
+  ])
   const markers = ['MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'rebase-apply', 'rebase-merge',
     'sequencer', 'BISECT_START', 'index.lock', 'locked', 'config.worktree', 'info']
-  const [index, headLog, activeOperation] = await Promise.all([
-    readFile(join(directory, 'index')),
-    comparisonStorageGit(worktree, ['reflog', '--format=%H', 'HEAD']),
-    Promise.all(markers.map(marker => exists(join(directory, marker)))).then(results => results.some(Boolean)),
-  ])
   const commits = [...new Set(headLog.split('\n').filter(Boolean))]
   if (commits.some(commit => !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(commit))) throw new Error('无法核对工作树的 Git 历史。')
-  const hasUnreferencedCommit = commits.length > 0 && Boolean(await comparisonStorageGit(worktree,
-    ['rev-list', '--max-count=1', '--stdin'], {input: [...commits, '--not', '--branches', '--tags', '--remotes'].join('\n') + '\n'}))
-  return {activeOperation, hasUnreferencedCommit,
+  const [index, activeOperation, unreferenced] = await Promise.all([
+    readFile(join(directory, 'index')),
+    Promise.all(markers.map(marker => exists(join(directory, marker)))).then(results => results.some(Boolean)),
+    commits.length > 0 && comparisonStorageGit(worktree, ['rev-list', '--max-count=1', '--stdin'],
+      {input: [...commits, '--not', '--branches', '--tags', '--remotes'].join('\n') + '\n'}),
+  ])
+  return {activeOperation, hasUnreferencedCommit: Boolean(unreferenced),
     fingerprint: createHash('sha256').update(index).update(headLog).digest('hex')}
 }
 
@@ -310,9 +330,11 @@ export async function inspectLinkedRoute(target: LinkedRouteTarget, quarantinePa
     const contents = await readdir(quarantinePath)
     if (contents.length !== 1 || contents[0] !== basename(worktreePath)) throw new Error('回收区内有其他文件，请先核对。')
   }
-  await privateDirectory(worktreePath, parent.dev)
-  await assertReservedNamedWorktree(target.allocation, worktreePath, target.protectSavedChanges)
-  if (await realpath(cwd) !== cwd) throw new Error('窗口工作目录已变化。')
+  const [canonicalCwd] = await Promise.all([
+    realpath(cwd), privateDirectory(worktreePath, parent.dev),
+    assertReservedNamedWorktree(target.allocation, worktreePath, target.protectSavedChanges),
+  ])
+  if (canonicalCwd !== cwd) throw new Error('窗口工作目录已变化。')
   const [source, contents, uniqueEntries, metadata, discardSafety] = await Promise.all([
     inspectSnapshotSource(cwd, {includeUntracked: 'all'}), inventory(worktreePath, parent.dev, target.discardSavedChanges || target.protectSavedChanges),
     // Without exclude rules this also lists ignored files. --directory includes empty directories.
@@ -390,8 +412,11 @@ async function removeWorktree(target: LinkedRouteTarget, guard: WriteGuard, quar
   // The caller rechecks the saved result through beforeWrite. A single force also leaves Git's worktree lock protection intact.
   const args = target.discardSavedChanges && preview.dirty ? ['--force'] : []
   await comparisonStorageGit(paths.repo, ['worktree', 'remove', ...args, '--', preview.worktreePath])
-  const registered = await comparisonStorageGit(paths.repo, ['worktree', 'list', '--porcelain', '-z'], {includeUserConfig: true})
-  if (await exists(preview.worktreePath) || registered.split('\0').includes('worktree ' + preview.worktreePath)) {
+  const [registered, remaining] = await Promise.all([
+    comparisonStorageGit(paths.repo, ['worktree', 'list', '--porcelain', '-z'], {includeUserConfig: true}),
+    exists(preview.worktreePath),
+  ])
+  if (remaining || registered.split('\0').includes('worktree ' + preview.worktreePath)) {
     throw new Error('Git 未确认已移除工作树。')
   }
   return preview

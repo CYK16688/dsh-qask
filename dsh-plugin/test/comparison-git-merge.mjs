@@ -4,7 +4,7 @@ import { mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from 'node
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
-import { applyIntegration, applyWorkbenchMerge, previewWorkbenchMerge, previewIntegration } from '../lib/comparison-git-merge.js'
+import { applyIntegration, previewIntegration } from '../lib/comparison-git-merge.js'
 import { readComparisonRepositoryIdentity } from '../lib/comparison-snapshot.js'
 
 function git(cwd, ...args) {
@@ -56,130 +56,123 @@ async function fixture(t, autocrlf = false) {
   git(main, 'commit', '-qm', 'Initial commit')
   const base = git(main, 'rev-parse', 'HEAD')
   git(main, 'worktree', 'add', '-q', '-b', 'codex/adopted', adopted, base)
-  const source = { cwd: adopted, branch: 'codex/adopted' }
-  const target = { cwd: main, branch: 'main', repositoryIdentity: await readComparisonRepositoryIdentity(main) }
-  return { root, main, adopted, base, source, target }
+  const sources = () => [{ref: 'adopted', label: 'Adopted window', cwd: adopted, branch: 'codex/adopted', commit: head(adopted)}]
+  const target = {cwd: main, branch: 'main', head: base}
+  return {root, main, adopted, base, sources, target, identity: await readComparisonRepositoryIdentity(main)}
 }
 
-test('previews and fast-forwards only the reviewed adopted commit', async t => {
-  const { main, adopted, base, source, target } = await fixture(t)
+test('integration fast-forwards only the reviewed adopted commit', async t => {
+  const { main, adopted, base, sources, target, identity } = await fixture(t)
   await writeFile(join(adopted, 'readme'), 'changed\n')
   git(adopted, 'commit', '-qam', 'Adopted change')
-  const reviewed = git(adopted, 'rev-parse', 'HEAD')
-  const preview = await previewWorkbenchMerge(source, target)
+  const reviewed = head(adopted)
+  const selected = sources()
+  const preview = await previewIntegration(identity, target, selected, true)
   assert.equal(preview.canApply, true, preview.reason)
-  assert.deepEqual(preview.source, { ...source, head: reviewed })
+  assert.equal(preview.fastForward, true)
   assert.deepEqual(preview.target, { cwd: main, branch: 'main', head: base })
-  assert.deepEqual(preview.commits, [{ id: reviewed, subject: 'Adopted change' }])
-  assert.deepEqual(preview.files, ['readme'])
-  assert.equal(git(main, 'rev-parse', 'HEAD'), base)
-  const applied = await applyWorkbenchMerge(source, target, preview.fingerprint)
-  assert.equal(applied.applied, true, applied.reason)
-  assert.equal(git(main, 'rev-parse', 'HEAD'), reviewed)
+  assert.deepEqual(preview.steps[0].commits, [{ id: reviewed, subject: 'Adopted change' }])
+  assert.deepEqual(preview.steps[0].files, ['readme'])
+  assert.equal(head(main), base)
+  const applied = await applyIntegration(identity, target, selected, preview.fingerprint, undefined, true)
+  assert.equal(applied.applied, true, applied.error)
+  assert.equal(head(main), reviewed)
   assert.equal(git(main, 'branch', '--show-current'), 'main')
   assert.equal(await readFile(join(main, 'readme'), 'utf8'), 'changed\n')
-  assert.equal((await previewWorkbenchMerge(source, target)).status, 'already-merged')
+  const included = await previewIntegration(identity, applied.target, selected, true, true)
+  assert.equal(included.steps[0].status, 'included')
 })
 
-test('merges clean CRLF worktrees with the repository checkout configuration', async t => {
-  const { main, adopted, source, target } = await fixture(t, true)
+test('integrates clean CRLF worktrees with the repository checkout configuration', async t => {
+  const { main, adopted, sources, target, identity } = await fixture(t, true)
   await writeFile(join(adopted, 'readme'), 'committed route\r\n')
   git(adopted, 'commit', '-qam', 'Adopted change')
   assert.equal(git(main, 'status', '--porcelain'), '')
   assert.equal(git(adopted, 'status', '--porcelain'), '')
-  const preview = await previewWorkbenchMerge(source, target)
+  const selected = sources()
+  const preview = await previewIntegration(identity, target, selected, true)
   assert.equal(preview.canApply, true, preview.reason)
-  const result = await applyWorkbenchMerge(source, target, preview.fingerprint)
-  assert.equal(result.applied, true, result.reason)
+  const result = await applyIntegration(identity, target, selected, preview.fingerprint, undefined, true)
+  assert.equal(result.applied, true, result.error)
   assert.equal(result.warning, undefined)
   assert.equal(await readFile(join(main, 'readme'), 'utf8'), 'committed route\r\n')
   assert.equal(git(main, 'status', '--porcelain'), '')
 })
 
-for (const [change, porcelain, warning] of [
-  ['untracked', '?? editor-cache.txt', /出现了未跟踪文件/],
-  ['tracked', ' M readme', /分支已更新，工作区需要核对/],
-  ['staged', 'M  readme', /分支已更新，工作区需要核对/],
-]) {
-  test(`single-window merge separates the confirmed branch update from a post-merge ${change} change`, { skip: process.platform === 'win32' }, async t => {
-    const { root, main, adopted, source, target } = await fixture(t)
+for (const [change, porcelain] of [['tracked', ' M readme'], ['staged', 'M  readme']]) {
+  test(`integration separates the confirmed branch update from a post-merge ${change} change`, { skip: process.platform === 'win32' }, async t => {
+    const { root, main, adopted, sources, target, identity } = await fixture(t)
     await writeFile(join(adopted, 'readme'), 'changed\n')
     git(adopted, 'commit', '-qam', 'Adopted change')
-    const preview = await previewWorkbenchMerge(source, target)
+    const selected = sources()
+    const preview = await previewIntegration(identity, target, selected, true)
     assert.equal(preview.canApply, true, preview.reason)
-    const applied = await withWriteAfterMerge(root, change, () => applyWorkbenchMerge(source, target, preview.fingerprint))
-    assert.equal(applied.applied, true, applied.reason)
-    assert.match(applied.warning ?? '', warning)
-    assert.equal(applied.target.head, git(adopted, 'rev-parse', 'HEAD'))
+    const applied = await withWriteAfterMerge(root, change, () => applyIntegration(identity, target, selected, preview.fingerprint, undefined, true))
+    assert.equal(applied.applied, true, applied.error)
+    assert.match(applied.warning ?? '', /分支已更新，工作区需要核对/)
+    assert.equal(applied.target.head, head(adopted))
     assert.equal(git(main, 'rev-parse', 'refs/heads/main'), applied.target.head)
     assert.equal(git(main, 'status', '--porcelain'), porcelain)
-    if (change === 'untracked') assert.equal(await readFile(join(main, 'editor-cache.txt'), 'utf8'), 'cache\n')
   })
 }
 
-test('refuses changed previews, uncommitted work, divergence and switched target branches', async t => {
-  const { main, adopted, base, source, target } = await fixture(t)
+test('integration preserves uncommitted files and reports their checkout', async t => {
+  const { main, adopted, base, sources, target, identity } = await fixture(t)
   await writeFile(join(adopted, 'readme'), 'changed\n')
-  const sourceDirty = await previewWorkbenchMerge(source, target)
-  assert.equal(sourceDirty.status, 'source-dirty')
-  assert.deepEqual(sourceDirty.uncommitted, { files: ['readme'], truncated: false })
+  const sourceDirty = await previewIntegration(identity, target, sources(), true)
+  assert.equal(sourceDirty.canApply, false)
+  assert.deepEqual(sourceDirty.uncommitted, {cwd: adopted, files: ['readme'], truncated: false})
   git(adopted, 'commit', '-qam', 'Adopted change')
-  const preview = await previewWorkbenchMerge(source, target)
+  const selected = sources()
+  const preview = await previewIntegration(identity, target, selected, true)
   assert.equal(preview.canApply, true, preview.reason)
-  const changed = await applyWorkbenchMerge(source, target, preview.fingerprint, undefined, async () => {
+  const changed = await applyIntegration(identity, target, selected, preview.fingerprint, async () => {
     await writeFile(join(main, 'readme'), 'unsaved target edit\n')
-  })
+  }, true)
   assert.equal(changed.applied, false)
-  const targetDirty = await previewWorkbenchMerge(source, target)
-  assert.equal(targetDirty.status, 'target-dirty')
-  assert.deepEqual(targetDirty.uncommitted, { files: ['readme'], truncated: false })
-  assert.equal(git(main, 'rev-parse', 'HEAD'), base)
+  const targetDirty = await previewIntegration(identity, target, selected, true)
+  assert.equal(targetDirty.canApply, false)
+  assert.deepEqual(targetDirty.uncommitted, {cwd: main, files: ['readme'], truncated: false})
+  assert.equal(head(main), base)
   assert.equal(await readFile(join(main, 'readme'), 'utf8'), 'unsaved target edit\n')
-  git(main, 'commit', '-qam', 'Target changed separately')
-  assert.equal((await previewWorkbenchMerge(source, target)).status, 'diverged')
-  git(main, 'switch', '-q', '-c', 'other', base)
-  const switched = await previewWorkbenchMerge(source, target)
-  assert.equal(switched.status, 'target-unavailable')
-  assert.ok(switched.targets.some(tree => tree.branch === 'other' && tree.cwd === main))
-  assert.equal((await previewWorkbenchMerge(source, target, 'other')).canApply, true)
-  assert.equal((await previewWorkbenchMerge(source, target, 'codex/adopted')).canApply, false)
 })
 
-test('refuses an existing Git reference lock before updating target files', async t => {
-  const { main, adopted, base, source, target } = await fixture(t)
+test('integration refuses an existing Git reference lock before updating target files', async t => {
+  const { main, adopted, base, sources, target, identity } = await fixture(t)
   await writeFile(join(adopted, 'readme'), 'changed\n')
   git(adopted, 'commit', '-qam', 'Adopted change')
-  const preview = await previewWorkbenchMerge(source, target)
+  const selected = sources()
+  const preview = await previewIntegration(identity, target, selected, true)
   assert.equal(preview.canApply, true, preview.reason)
   await writeFile(join(main, '.git/refs/heads/main.lock'), '')
-  assert.equal((await applyWorkbenchMerge(source, target, preview.fingerprint)).applied, false)
+  assert.equal((await applyIntegration(identity, target, selected, preview.fingerprint, undefined, true)).applied, false)
   assert.equal(await readFile(join(main, 'readme'), 'utf8'), 'original\n')
-  assert.equal(git(main, 'rev-parse', 'HEAD'), base)
+  assert.equal(head(main), base)
 })
 
-test('requires manual review for changes to Git submodule entries', async t => {
-  const { main, adopted, base, source, target } = await fixture(t)
+test('integration requires manual review for changes to Git submodule entries', async t => {
+  const { main, adopted, base, sources, target, identity } = await fixture(t)
   git(adopted, 'update-index', '--add', '--cacheinfo', `160000,${base},vendor`)
   git(adopted, 'commit', '-qm', 'Add Git submodule entry')
   await mkdir(join(adopted, 'vendor'))
-  const preview = await previewWorkbenchMerge(source, target)
-  assert.deepEqual(preview.files, ['vendor'])
-  assert.equal(preview.status, 'target-unavailable')
+  const preview = await previewIntegration(identity, target, sources(), true)
   assert.equal(preview.canApply, false)
-  assert.equal(git(main, 'rev-parse', 'HEAD'), base)
+  assert.match(preview.steps[0].reason ?? '', /Git 子模块/)
+  assert.equal(head(main), base)
 })
 
-test('fast-forward preserves ignored target files that would otherwise be overwritten', async t => {
-  const { main, adopted, base, source, target } = await fixture(t)
+test('integration preserves ignored target files that would otherwise be overwritten', async t => {
+  const { main, adopted, base, sources, target, identity } = await fixture(t)
   await writeFile(join(adopted, 'local.txt'), 'proposed tracked file\n')
   git(adopted, 'add', '-f', '--', 'local.txt')
   git(adopted, 'commit', '-qm', 'Adopted tracked file')
-  const preview = await previewWorkbenchMerge(source, target)
+  const selected = sources()
+  const preview = await previewIntegration(identity, target, selected, true)
   assert.equal(preview.canApply, true, preview.reason)
   await writeFile(join(main, 'local.txt'), 'private ignored file\n')
-  assert.equal((await applyWorkbenchMerge(source, target, preview.fingerprint)).applied, false)
+  assert.equal((await applyIntegration(identity, target, selected, preview.fingerprint, undefined, true)).applied, false)
   assert.equal(await readFile(join(main, 'local.txt'), 'utf8'), 'private ignored file\n')
-  assert.equal(git(main, 'rev-parse', 'HEAD'), base)
+  assert.equal(head(main), base)
 })
 
 async function integrationFixture(t) {
@@ -324,6 +317,15 @@ test('applies several window branches in order with one merge commit each', asyn
   const preview = await previewIntegration(identity, target, sources)
   assert.equal(preview.canApply, true, preview.reason)
   const branchesBefore = branchRefs(main)
+
+  const draft = join(b, 'draft.txt')
+  const refused = await applyIntegration(identity, target, sources, preview.fingerprint, () => writeFile(draft, 'new local edit\n'))
+  assert.equal(refused.applied, false)
+  assert.match(refused.error ?? '', /未提交改动/)
+  assert.deepEqual(branchRefs(main), branchesBefore)
+  assert.equal(git(main, 'status', '--porcelain'), '')
+  assert.equal(await readFile(draft, 'utf8'), 'new local edit\n')
+  await rm(draft)
 
   const applied = await applyIntegration(identity, target, sources, preview.fingerprint)
   assert.equal(applied.applied, true, applied.error)

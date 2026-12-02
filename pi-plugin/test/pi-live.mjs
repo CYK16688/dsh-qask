@@ -143,23 +143,36 @@ test('the workbench reads and writes the same running Pi session via the package
     return connectFromNotice(since)
   }
   const { url, sessionId, api } = await openWorkbench('workbench')
-  const state = () => api('api/session/get')
-  assert.ok((await state()).events.some(event => event.text === 'original turn'))
-  assert.equal((await state()).model.model, 'fixture')
+  const state = historyRevision => api('api/session/get', { historyRevision })
+  const original = await state()
+  assert.ok(original.events.some(event => event.text === 'original turn'))
+  assert.equal(original.model.model, 'fixture')
+  const unchanged = await state(original.historyRevision)
+  assert.equal(unchanged.historyRevision, original.historyRevision)
+  assert.equal(Object.hasOwn(unchanged, 'events'), false)
+  assert.equal(unchanged.connection, 'connected')
   await api('api/session/model', { selection: { provider: 'qask-live-test', model: 'second-fixture' } })
-  assert.equal((await state()).model.model, 'second-fixture')
+  const modelOnly = await state(original.historyRevision)
+  assert.equal(modelOnly.model.model, 'second-fixture')
+  assert.equal(Object.hasOwn(modelOnly, 'events'), false)
 
   assert.equal((await api('api/session/send', { text: 'browser first' })).accepted, true)
-  await until(state, result => result.streaming.includes('回答 browser first'), 'browser-visible native stream')
+  const streaming = await until(state, result => result.streaming.includes('回答 browser first'), 'browser-visible native stream')
+  const streamingPoll = await state(streaming.historyRevision)
+  assert.equal(Object.hasOwn(streamingPoll, 'events'), false)
+  assert.ok(streamingPoll.streaming.includes('回答 browser first'))
+  assert.equal(streamingPoll.status, 'running')
   assert.ok(events.some(event => event.type === 'message_end' && event.message?.role === 'user' &&
     event.message.content.some(block => block.text === 'browser first')))
   assert.equal((await api('api/session/send', { text: 'browser cancel' })).accepted, true)
-  const queued = await until(state, result => result.queue.length === 1, 'browser follow-up queue')
+  const queued = await until(() => state(streaming.historyRevision), result => result.queue.length === 1, 'browser follow-up queue')
+  assert.equal(Object.hasOwn(queued, 'events'), false)
   assert.equal(await api('api/session/cancel', { itemId: queued.queue[0].id }), true)
   assert.equal((await api('api/session/send', { text: 'browser follow-up' })).accepted, true)
   heldPrompts.get('browser first').release()
-  await until(state, result => result.status === 'idle' && result.events.some(event =>
+  const completed = await until(() => state(streaming.historyRevision), result => result.status === 'idle' && result.events?.some(event =>
     event.text === '回答 browser follow-up 已完成'), 'browser follow-up on native Pi')
+  assert.notEqual(completed.historyRevision, streaming.historyRevision)
   assert.deepEqual(calls, [
     { model: 'fixture', prompt: 'original turn' },
     { model: 'second-fixture', prompt: 'browser first' },
@@ -201,7 +214,7 @@ test('the workbench reads and writes the same running Pi session via the package
   await assert.rejects(fetch(url))
   const reconnected = await openWorkbench('workbench-reconnect')
   assert.equal(reconnected.sessionId, sessionId)
-  assert.ok((await reconnected.api('api/session/get')).events.some(event =>
+  assert.ok((await reconnected.api('api/session/get', { historyRevision: comparison.historyRevision })).events.some(event =>
     event.text === '回答 new native turn 已完成'))
 
   const entries = await rpc('native-entries', 'get_entries')
@@ -228,7 +241,7 @@ test('the workbench reads and writes the same running Pi session via the package
   assert.equal((await resumedBranch.api('api/session/get')).connection, 'disconnected')
   const afterCompaction = await openWorkbench('workbench-compacted')
   assert.notEqual(afterCompaction.sessionId, resumedBranch.sessionId)
-  const compactedState = await afterCompaction.api('api/session/get')
+  const compactedState = await afterCompaction.api('api/session/get', { historyRevision: branch.historyRevision })
   assert.equal(compactedState.connection, 'connected')
   assert.ok(compactedState.events.some(event => event.text.includes('was compacted into the following summary')))
 

@@ -72,21 +72,26 @@ export function sourceWorkbenchTitle(events: readonly ComparisonNativeEvent[]): 
 
 export function workbenchMembers(run: ComparisonRun, archived: ReadonlySet<string>): WorkbenchMember[] {
   const members = new Map<string, WorkbenchMember>()
-  const append = (sessionId: string, title: string, unavailable = false, createdByWorkbench = false) => {
+  const append = (member: WorkbenchMember) => {
+    const {sessionId} = member
     if (members.has(sessionId)) return
-    members.set(sessionId, {sessionId, title, ...(unavailable ? {unavailable: true} : {}),
+    members.set(sessionId, {...member,
       ...(archived.has(sessionId) ? {archived: true} : {}),
-      ...(run.workbenchStandaloneSessionIds?.includes(sessionId) ? {showSeparately: true} : {}),
-      ...(createdByWorkbench ? {createdByWorkbench: true} : {})})
+      ...(run.workbenchStandaloneSessionIds?.includes(sessionId) ? {showSeparately: true} : {})})
   }
   if (run.entry !== 'standalone' && run.mainline) {
-    append(run.mainline.sessionId, '主线', run.mainline.phase === 'unavailable')
+    append({sessionId: run.mainline.sessionId, title: '主线', generatedTitle: true,
+      ...(run.mainline.phase === 'unavailable' ? {unavailable: true} : {})})
   }
   for (const [index, route] of run.routes.entries()) {
     if (route.detachedAt || (run.nativeWorkbench && route.cleanedAt)) continue
     const created = route.sessionId !== run.sourceSessionId && isWorkbenchRouteSession(route, route.sessionId)
-    append(route.sessionId, workbenchTitleLine(route.title) || `窗口 ${index + 1}`,
-      !route.cwd || Boolean(route.cleanedAt || route.purgedAt), created)
+    const title = workbenchTitleLine(route.title)
+    const generatedTitle = title ? route.generatedTitle : true
+    append({sessionId: route.sessionId, title: title || `窗口 ${index + 1}`,
+      ...(generatedTitle ? {generatedTitle} : {}),
+      ...(!route.cwd || route.cleanedAt || route.purgedAt ? {unavailable: true} : {}),
+      ...(created ? {createdByWorkbench: true} : {})})
   }
   return [...members.values()]
 }
@@ -108,7 +113,7 @@ export function workbenchGroup(run: ComparisonRun, members: WorkbenchMember[],
         earliest = dispatch
       }
     }
-    title = workbenchTitleLine(earliest?.question) || `${members.length} 窗口工作台`
+    title = workbenchTitleLine(earliest?.question)
   }
   return {id: run.id, entry, nativeWorkbench: run.nativeWorkbench, sourceSessionId: run.sourceSessionId, sourceCwd: run.sourceCwd,
     ...(workspaceId ? {workspaceId} : {}),
@@ -116,7 +121,8 @@ export function workbenchGroup(run: ComparisonRun, members: WorkbenchMember[],
     dismissedAt: run.dismissedAt, selectedRouteId: run.selection?.routeId, canForget,
     ...(run.archivedAt ? {archivedAt: run.archivedAt} : {}),
     ...(run.workbenchDeletion ? {deletionPending: true} : {}),
-    ...(pendingPreparation ? {pendingPreparation} : {hasConversation: true}), title, members}
+    ...(pendingPreparation ? {pendingPreparation} : {hasConversation: true}),
+    ...(title ? {title} : {title: `${members.length} 窗口工作台`, generatedTitle: true}), members}
 }
 
 export function forgetRunBlocker(run: ComparisonRun, db: ComparisonDatabase, dissolve = false): string | undefined {

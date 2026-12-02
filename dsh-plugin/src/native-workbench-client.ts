@@ -3,6 +3,15 @@ import { installNativeWorktreeSkills } from './native-worktree-input.js'
 
 const G: any = globalThis
 
+/** Read the host's Chat preference at the time a Markdown link is activated. */
+export function nativeSidebarLinkOpening(ctx: any): boolean {
+  try {
+    const settings = ctx.get?.('configForms')?.get?.('ui-chat')
+    const tabs = ctx.get?.('sidebarRightTabs')
+    return settings?.getSnapshot?.()?.value?.linkOpening !== 'new-tab' && (!tabs || tabs.get('browser') !== undefined)
+  } catch { return true }
+}
+
 /** Resolve broadcast catalogs and register native skill lookups for restored worktrees. */
 export function installNativeWorkbenchInput(ctx: any, prepare: (sessionId: string, signal: AbortSignal) => Promise<boolean>,
   rankByName?: Parameters<typeof installNativeWorktreeSkills>[4]): BroadcastCatalogs {

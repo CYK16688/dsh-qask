@@ -316,6 +316,16 @@ test('the authenticated native sidebar can delete ordinary and grouped sessions 
     await Promise.all([writeFile(path, 'chat'), writeFile(join(directory, 'artifact.txt'), 'keep me')])
     files.set(id, {path, header: {id, cwd: f.workspace}})
   }
+  const activeSession = {header: files.get(ordinary).header}
+  const activeAgent = {id: ordinary, session: activeSession, status: 'idle', inbox: {hasPending: false}}
+  const effect = {label: `agentLoop.lifecycle(${ordinary})`}
+  let sessionLoaded = true
+  const dispose = Object.assign(async () => { sessionLoaded = false }, {[Symbol.for('cordis.effect')]: effect})
+  f.ctx.sessions.get = id => sessionLoaded && id === ordinary ? activeSession : undefined
+  f.ctx.agents.get = id => sessionLoaded && id === ordinary ? activeAgent : undefined
+  f.ctx.sessionController.agents = {ctx: {fiber: {
+    _disposables: new Set([dispose]), getEffects: () => sessionLoaded ? [effect] : [],
+  }}}
   const groupId = 'native-sidebar-delete-group'
   const now = new Date().toISOString()
   await store.update(db => {
@@ -338,6 +348,7 @@ test('the authenticated native sidebar can delete ordinary and grouped sessions 
     locate(header) { return {path: files.get(header.id).path} },
     async acquireLease(id) {
       assert.equal(leases.has(id), false)
+      if (id === ordinary) assert.equal(sessionLoaded, false, 'the original DSH lifecycle releases the session before deletion')
       leases.add(id)
       return { async release() { leases.delete(id) } }
     },
@@ -379,6 +390,7 @@ test('the authenticated native sidebar can delete ordinary and grouped sessions 
   running.add(ordinary)
   assert.equal((await sidebarRequest('', {sessionId: ordinary, token: ordinaryToken})).json.error.code, 'busy')
   assert.equal(await readFile(ordinaryPath, 'utf8'), 'chat edited after preview')
+  assert.equal(sessionLoaded, true)
   running.delete(ordinary)
   assert.equal((await sidebarRequest('', {sessionId: ordinary, token: ordinaryToken})).json.value.status, 'removed')
   assert.equal((await sidebarRequest('.preview', {sessionId: ordinary})).status, 404)

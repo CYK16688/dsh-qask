@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { createNativeSessionDeletion } from '../lib/session-delete-native.js'
-import { createWorkbenchSessionDeletion } from '../lib/session-deletion.js'
+import { createSessionDeletion, createWorkbenchSessionDeletion } from '../lib/session-deletion.js'
 import { ComparisonService } from '../lib/comparison.js'
 import { ComparisonStore } from '../lib/comparison-store.js'
 
@@ -83,6 +83,33 @@ test('removes every verified chat generation and indices, preserving both kinds 
   assert.deepEqual(f.state, { busy: false, live: false, archived: false, linked: false, lease: false,
     cache: false, indexed: false, emitted: [['api-session/removed', f.id]] })
   await f.deletion.remove(f.id, { expectedRevision: preview.revision })
+})
+
+test('ordinary deletion blocks a retained session and completes the same legacy approval when the session is released', async t => {
+  const f = await fixture(t)
+  const directory = join(f.root, 'pending')
+  const jobPath = join(directory, f.id + '.json')
+  const deletion = createSessionDeletion(f.deletion, {
+    sessionRemovalImpact: async () => ({directories: [], workbenches: []}),
+    forgetSession: async (id, remove) => { assert.equal(id, f.id); await remove() },
+  }, directory)
+  const preview = await deletion.preview(f.id)
+  f.state.live = true
+  await assert.rejects(deletion.preview(f.id), {code: 'busy', message: /无法释放/})
+  await assert.rejects(deletion.remove(f.id, preview.token), {code: 'busy', message: /无法释放/})
+  assert.equal(f.state.archived, false)
+  assert.equal(lstatSync(jobPath, {throwIfNoEntry: false}), undefined)
+  assert.equal(await readFile(f.path, 'utf8'), 'current chat')
+
+  const {revision} = await f.deletion.preview(f.id)
+  await mkdir(directory)
+  await writeFile(jobPath, JSON.stringify({sessionId: f.id, revision}))
+  f.state.live = false
+  const confirmed = await deletion.preview(f.id)
+  assert.deepEqual(await deletion.remove(f.id, confirmed.token), {status: 'removed'})
+  assert.equal(lstatSync(jobPath, {throwIfNoEntry: false}), undefined)
+  assert.equal(lstatSync(f.path, {throwIfNoEntry: false}), undefined)
+  assert.equal(await readFile(f.artifact, 'utf8'), 'uncommitted worktree result')
 })
 
 test('deleting an adopted group keeps shared chats, Git commits, worktrees and saved artifacts', async t => {
@@ -170,7 +197,7 @@ test('deleting an adopted group keeps shared chats, Git commits, worktrees and s
   assert.equal(await readFile(f.localArtifact, 'utf8'), '<svg/>')
 })
 
-test('a confirmed group deletion resumes after releasing the writer and rejects changed histories', async t => {
+test('group deletion blocks retained sessions, and recovery rechecks a confirmed history and writer lease', async t => {
   const f = await fixture(t, 'session-comparison-owned-1')
   const store = new ComparisonStore(join(f.root, 'comparisons'))
   const setup = () => {
@@ -186,10 +213,17 @@ test('a confirmed group deletion resumes after releasing the writer and rejects 
   f.state.live = f.state.busy = true
   await assert.rejects(first.deletion.preview('legacy-group'), {code: 'busy'})
   f.state.busy = false
+  await assert.rejects(first.deletion.preview('legacy-group'), {code: 'busy', message: /无法释放/})
+  f.state.live = false
   const initial = await first.deletion.preview('legacy-group')
-  assert.equal(initial.requiresRestart, true)
-  assert.deepEqual(await first.deletion.remove('legacy-group', initial.token), {status: 'pending'})
+  f.state.live = true
+  await assert.rejects(first.deletion.remove('legacy-group', initial.token), {code: 'busy', message: /无法释放/})
+  assert.deepEqual(await first.comparisons.pendingWorkbenchDeletions(), [])
   assert.equal(f.state.archived, false)
+
+  // An older installation could persist this approval while the writer was live.
+  const {revision} = await f.deletion.preview(f.id)
+  await store.update(db => { db.runs[0].workbenchDeletion = [{sessionId: f.id, revision}] })
   await assert.rejects(first.comparisons.get('legacy-group'), {code: 'busy'})
   f.state.live = false
   await writeFile(f.path, 'a new message after confirmation')
@@ -198,10 +232,13 @@ test('a confirmed group deletion resumes after releasing the writer and rejects 
   await restarted.deletion.resume(error => errors.push(error.code))
   assert.deepEqual(errors, ['stale'])
   assert.equal(await readFile(f.path, 'utf8'), 'a new message after confirmation')
-  f.state.live = true
   const retry = await restarted.deletion.preview('legacy-group')
+  const acquire = f.ctx.sessionPersistence.acquireLease
+  f.ctx.sessionPersistence.acquireLease = async () => {
+    throw Object.assign(new Error('writer still holds the lease'), {name: 'SessionAlreadyOwnedError'})
+  }
   assert.deepEqual(await restarted.deletion.remove('legacy-group', retry.token), {status: 'pending'})
-  f.state.live = false
+  f.ctx.sessionPersistence.acquireLease = acquire
   const secondRestart = setup()
   await secondRestart.deletion.resume(error => errors.push(error.code))
   assert.deepEqual(errors, ['stale'])

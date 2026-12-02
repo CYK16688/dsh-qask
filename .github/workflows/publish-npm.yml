@@ -57,7 +57,7 @@ jobs:
       - name: Verify and package from source
         id: pack
         run: |
-          node scripts/verify-plugin-package.mjs "$PLUGIN" "$RUNNER_TEMP/packages"
+          bash .github/scripts/verify-linux-package.sh "$PLUGIN" "$RUNNER_TEMP/packages"
           echo "filename=$(basename "$RUNNER_TEMP"/packages/*.tgz)" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:

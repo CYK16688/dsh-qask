@@ -155,7 +155,8 @@ function runtimeImport(node) {
 async function moduleGraph(entry) {
   const modules = new Map()
   async function visit(file) {
-    if (modules.has(file.fileName) || file.fileName === localeModule) return
+    // TypeScript uses forward slashes in fileName, including on Windows.
+    if (modules.has(file.fileName) || resolve(file.fileName) === localeModule) return
     modules.set(file.fileName, file)
     for (const node of file.statements) {
       if (!runtimeImport(node)) continue
@@ -204,7 +205,7 @@ export function localizeClient(messages) {
     name: 'qask-localize-client',
     setup(build) {
       build.onLoad({ filter: /\.tsx?$/ }, async args => {
-        if (args.path === localeModule || /[\\/]node_modules[\\/]/.test(args.path)) return
+        if (resolve(args.path) === localeModule || /[\\/]node_modules[\\/]/.test(args.path)) return
         const source = await readFile(args.path, 'utf8')
         const file = sourceFile(args.path, source)
         const expressions = new Map()

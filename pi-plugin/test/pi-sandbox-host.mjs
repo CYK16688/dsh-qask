@@ -178,7 +178,8 @@ test('applied result', () => assert.equal(readFileSync('result.txt', 'utf8'), 'a
   await waitFor(readCurrent, run => run.appliedResult?.verification?.status === 'passed')
 
   const initial = await core('cleanup.preview', { runId })
-  assert.deepEqual(initial.items.filter(item => item.canRemove).map(item => item.routeId), [spare.id])
+  assert.deepEqual(initial.items.filter(item => item.canRemove).map(item => item.routeId), [spare.id],
+    JSON.stringify(initial.items.map(({ routeId, reason }) => ({ routeId, reason }))))
   const extraFile = join(spare.cwd, 'unfrozen.txt')
   await writeFile(extraFile, 'changed after preview')
   const stale = await request('multipane/api/comparison.cleanup.apply', { runId, fingerprint: initial.fingerprint })

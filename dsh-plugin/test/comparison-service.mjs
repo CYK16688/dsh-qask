@@ -2656,7 +2656,8 @@ test('a failed historical restore does not get processed as a new prompt by the 
     restoring.then(() => { throw new Error('Historical restore failed before invoking native creation') }),
   ])
   const ticking = service.tick()
-  try { await Promise.race([ticking, delay(500, undefined, { ref: false })]) }
+  // This timer releases the mock native operation when tick waits on its lock.
+  try { await Promise.race([ticking, delay(500)]) }
   finally { release() }
   const failed = await restoring
   await ticking

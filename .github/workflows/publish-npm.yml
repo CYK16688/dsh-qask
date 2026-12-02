@@ -3,30 +3,47 @@ name: Publish to npm
 on:
   workflow_dispatch:
     inputs:
+      package:
+        description: Plugin to package
+        required: true
+        type: choice
+        default: dsh-qask
+        options: [dsh-qask, pi-qask-workbench]
       version:
-        description: Version in package.json
+        description: Exact version in the selected package.json
         required: true
         type: string
       publish:
-        description: Publish this version to the npm latest tag
-        required: false
+        description: Publish the verified tarball to npm latest
+        default: false
+        type: boolean
+      github_release:
+        description: Publish the verified tarball as a GitHub Release
+        default: false
+        type: boolean
+      check_trust:
+        description: Check the npm trusted publisher connection
         default: false
         type: boolean
 
+permissions:
+  contents: read
+
 concurrency:
-  group: publish-npm
+  group: publish-npm-${{ inputs.package }}
   cancel-in-progress: false
 
 jobs:
-  npm:
+  package:
     if: github.repository == 'CYK16688/dsh-qask' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    timeout-minutes: 10
-    permissions:
-      contents: read
-      id-token: write
+    timeout-minutes: 45
     env:
+      PLUGIN: ${{ inputs.package == 'pi-qask-workbench' && 'pi-plugin' || 'dsh-plugin' }}
+      PACKAGE: ${{ inputs.package }}
       EXPECTED_VERSION: ${{ inputs.version }}
+    outputs:
+      filename: ${{ steps.pack.outputs.filename }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -34,37 +51,49 @@ jobs:
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
           node-version: '24'
+          package-manager-cache: false
+      - name: Check package and version
+        working-directory: ${{ env.PLUGIN }}
+        run: |
+          node -e "const assert = require('node:assert/strict'), pkg = require('./package.json'); assert.equal(pkg.name, process.env.PACKAGE); assert.equal(pkg.version, process.env.EXPECTED_VERSION)"
+      - run: npm ci
+        working-directory: ${{ env.PLUGIN }}
+      - name: Verify and package from source
+        id: pack
+        run: |
+          bash .github/scripts/verify-linux-package.sh "$PLUGIN" "$RUNNER_TEMP/packages"
+          echo "filename=$(basename "$RUNNER_TEMP"/packages/*.tgz)" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ${{ steps.pack.outputs.filename }}
+          path: ${{ runner.temp }}/packages/*.tgz
+          if-no-files-found: error
+          compression-level: 0
+
+  npm:
+    needs: package
+    if: inputs.publish || inputs.check_trust
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      PACKAGE: ${{ inputs.package }}
+      FILENAME: ${{ needs.package.outputs.filename }}
+    steps:
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24'
           registry-url: https://registry.npmjs.org
           package-manager-cache: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: ${{ needs.package.outputs.filename }}
+          path: ${{ runner.temp }}/packages
 
-      - name: Pack and verify the plugin
-        run: |
-          node --input-type=module <<'JS'
-          import assert from 'node:assert/strict';
-          import { readFileSync } from 'node:fs';
-
-          const manifest = JSON.parse(readFileSync('package.json', 'utf8'));
-          assert.equal(manifest.name, 'dsh-qask');
-          assert.equal(manifest.version, process.env.EXPECTED_VERSION);
-          JS
-          npm pack --ignore-scripts --pack-destination "$RUNNER_TEMP"
-          mkdir "$RUNNER_TEMP/npm-package"
-          tar -xzf "$RUNNER_TEMP/dsh-qask-$EXPECTED_VERSION.tgz" -C "$RUNNER_TEMP/npm-package"
-          cd "$RUNNER_TEMP/npm-package/package"
-          test -f cordis.patch.yml
-          test -f LICENSE
-          test -f release-source/dsh-plugin/package.json
-          node release-source/dsh-plugin/scripts/sync-metadata.mjs --check-distribution .
-          node --check lib/dsh-client.js
-          node --input-type=module <<'JS'
-          import assert from 'node:assert/strict';
-
-          const plugin = await import('./lib/index.js');
-          assert.equal(typeof plugin.apply, 'function');
-          JS
-
-      - name: Verify npm's OIDC trust without publishing
-        if: ${{ !inputs.publish }}
+      - name: Verify npm's OIDC trust
+        if: inputs.check_trust
         run: |
           node --input-type=module <<'JS'
           const url = new URL(process.env.ACTIONS_ID_TOKEN_REQUEST_URL);
@@ -77,16 +106,50 @@ jobs:
           const { value } = await identity.json();
           if (!value) throw new Error('GitHub did not return an OIDC token');
 
-          const exchange = await fetch('https://registry.npmjs.org/-/npm/v1/oidc/token/exchange/package/dsh-qask', {
+          const exchange = await fetch('https://registry.npmjs.org/-/npm/v1/oidc/token/exchange/package/' + process.env.PACKAGE, {
             method: 'POST',
             headers: { Authorization: 'Bearer ' + value },
             signal: AbortSignal.timeout(15_000),
           });
           if (exchange.status !== 201) throw new Error('npm OIDC token exchange failed (HTTP ' + exchange.status + ')');
           await exchange.body?.cancel();
-          console.log('npm accepted the GitHub Actions identity for dsh-qask.');
+          console.log('npm accepted the GitHub Actions identity for ' + process.env.PACKAGE);
           JS
 
       - name: Publish the verified package
         if: inputs.publish
-        run: npm publish "$RUNNER_TEMP/dsh-qask-$EXPECTED_VERSION.tgz" --ignore-scripts --access public --tag latest
+        run: npm publish "$RUNNER_TEMP/packages/$FILENAME" --ignore-scripts --access public --tag latest
+
+  github-release:
+    needs: package
+    if: inputs.github_release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TARBALL: ${{ needs.package.outputs.filename }}
+      PACKAGE: ${{ inputs.package }}
+      VERSION: ${{ inputs.version }}
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: ${{ needs.package.outputs.filename }}
+          path: ${{ runner.temp }}/packages
+      - name: Create a versioned release with the verified tarball
+        working-directory: ${{ runner.temp }}/packages
+        run: |
+          sha256sum "$TARBALL" > "$TARBALL.sha256"
+          tag="$PACKAGE-v$VERSION"
+          refs="repos/$GITHUB_REPOSITORY/git"
+          existing=$(gh api "$refs/matching-refs/tags/$tag" | jq -r --arg ref "refs/tags/$tag" '.[] | select(.ref == $ref) | .object.sha')
+          if [[ -z "$existing" ]]; then
+            gh api -X POST "$refs/refs" -f ref="refs/tags/$tag" -f sha="$GITHUB_SHA" > /dev/null
+          elif [[ "$existing" != "$GITHUB_SHA" ]]; then
+            echo "Tag $tag already points to another object" >&2
+            exit 1
+          fi
+          gh release create "$tag" --repo "$GITHUB_REPOSITORY" \
+            --verify-tag --title "$PACKAGE $VERSION" --latest=false \
+            --notes "Install the attached tarball. The matching source is included in the package." \
+            "$TARBALL" "$TARBALL.sha256"

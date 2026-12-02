@@ -1,0 +1,59 @@
+{
+  "name": "pi-qask-workbench",
+  "version": "0.1.0",
+  "description": "从 Pi 打开「请外援」多会话工作台",
+  "type": "module",
+  "license": "AGPL-3.0-or-later",
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "files": [
+    "extension.mjs",
+    "dist",
+    "README.md",
+    "LICENSE",
+    "NOTICE",
+    "COMMERCIAL-LICENSE.md",
+    "THIRD-PARTY-NOTICES.txt",
+    "release-source/"
+  ],
+  "keywords": [
+    "pi-package",
+    "pi-extension",
+    "qask"
+  ],
+  "pi": {
+    "extensions": [
+      "./extension.mjs"
+    ]
+  },
+  "dependencies": {
+    "@earendil-works/pi-coding-agent": "1.5.2",
+    "@earendil-works/pi-agent-core": "1.5.2",
+    "@earendil-works/pi-ai": "1.5.2",
+    "@earendil-works/pi-tui": "1.5.2",
+    "react": "19.2.8",
+    "react-dom": "19.2.8"
+  },
+  "devDependencies": {
+    "esbuild": "0.25.12"
+  },
+  "scripts": {
+    "build": "node build.mjs",
+    "prepack": "npm run build && node scripts/stage-source.mjs",
+    "test": "npm run build && node scripts/test-isolated.mjs test/*.mjs",
+    "verify": "npm run build && node --test ../workbench-core/test/portability-guard.mjs && node scripts/test-isolated.mjs test/*.mjs"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/CYK16688/dsh-qask.git",
+    "directory": "pi-plugin"
+  },
+  "homepage": "https://github.com/CYK16688/dsh-qask/tree/main/pi-plugin#readme",
+  "bugs": {
+    "url": "https://github.com/CYK16688/dsh-qask/issues"
+  },
+  "publishConfig": {
+    "access": "public"
+  }
+}

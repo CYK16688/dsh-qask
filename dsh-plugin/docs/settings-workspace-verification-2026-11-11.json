@@ -1,0 +1,84 @@
+{
+  "date": "2026-11-11",
+  "app": "DSH Desktop 0.2.2-rc.1",
+  "profile": "isolated test profile, installed macOS Desktop binary",
+  "automatedTests": {
+    "passed": 127,
+    "failed": 0
+  },
+  "runId": "ec589524-ffb1-4adb-8bac-20476f59c662",
+  "entry": "standalone",
+  "sourceCwd": "/tmp/qask-comparison-acceptance.qa/settings-acceptance",
+  "worktreePreferences": {
+    "location": "custom",
+    "nameTemplate": "assist-{project}-{window}",
+    "branchPrefix": "codex/settings",
+    "directory": "/tmp/qask-comparison-acceptance.qa/settings-worktrees"
+  },
+  "testCommand": "printf SETTINGS-VERIFY",
+  "windows": [
+    {
+      "title": "窗口 1",
+      "model": {
+        "provider": "magpie",
+        "model": "auto/deepseek-v4.1-flash"
+      },
+      "cwd": "/tmp/qask-comparison-acceptance.qa/settings-worktrees/assist-settings-acceptance-窗口-1-de83ce9f6dedbf1a5fd5/settings-acceptance",
+      "branch": "codex/settings-de83ce9f6dedbf1a5fd5",
+      "delivery": "native",
+      "replies": [
+        "SETTINGS-W1 我已准备好，将按只读规划模式为你说明方案、范围、风险与验证方式（验证命令 `printf SETTINGS-VERIFY` 仅作说明、暂不执行）。"
+      ]
+    },
+    {
+      "title": "窗口 2",
+      "model": {
+        "provider": "magpie",
+        "model": "auto/glm-5.3"
+      },
+      "cwd": "/tmp/qask-comparison-acceptance.qa/settings-worktrees/assist-settings-acceptance-窗口-2-674756013daa4ea40816/settings-acceptance",
+      "branch": "codex/settings-674756013daa4ea40816",
+      "delivery": "broadcast",
+      "replies": [
+        "SETTINGS-W2：我已准备好，将在只读方案阶段按「核心做法、改动范围、风险、验证方法」给出具体方案并说明如何用 `printf SETTINGS-VERIFY` 验证，不实施、不调用工具。"
+      ]
+    }
+  ],
+  "cleanup": {
+    "runId": "ec589524-ffb1-4adb-8bac-20476f59c662",
+    "sourceIndexUnchanged": true,
+    "recycled": [
+      {
+        "title": "窗口 1",
+        "path": "/tmp/qask-comparison-acceptance.qa/settings-worktrees/.dsh-quarantine/base-ec589524-ffb1-4adb-8bac-20476f59c662-dff2f63f-4c35-4da0-88b9-27bd9ce04519/ef609abb-b858-4329-b75c-83b08d4f835f-1/e4c7360e-1bd1-44c4-a8fb-0499f586f814"
+      },
+      {
+        "title": "窗口 2",
+        "path": "/tmp/qask-comparison-acceptance.qa/settings-worktrees/.dsh-quarantine/base-ec589524-ffb1-4adb-8bac-20476f59c662-dff2f63f-4c35-4da0-88b9-27bd9ce04519/0d551757-f1ab-4524-9b12-f957ea0faf5b-1/410e8989-4e12-4a79-902c-6d7f4efd7306"
+      }
+    ],
+    "restoredPath": "/tmp/qask-comparison-acceptance.qa/settings-worktrees/assist-settings-acceptance-窗口-1-de83ce9f6dedbf1a5fd5/settings-acceptance"
+  },
+  "projectMenu": {
+    "runId": "5d8de6ee-7ba3-4c69-b59e-1d83a9a146a8",
+    "sourceCwd": "~/Documents/deepseek-harness/default-workspace",
+    "entry": "standalone",
+    "routeTitles": [
+      "窗口 1",
+      "窗口 2"
+    ],
+    "hasMainline": false,
+    "worktree": {
+      "location": "custom",
+      "nameTemplate": "assist-{project}-{window}",
+      "branchPrefix": "codex/settings",
+      "directory": "/tmp/qask-comparison-acceptance.qa/settings-worktrees"
+    }
+  },
+  "boundaries": [
+    "Native directory-picker bridge detected; OS chooser dialog not operated in this acceptance.",
+    "Custom worktree directory and quarantine verified on the current macOS data volume; separate physical volume not exercised.",
+    "Read-only planning replies validated preset instructions; no test command execution claimed.",
+    "Existing user Desktop process and settings left running unchanged."
+  ]
+}

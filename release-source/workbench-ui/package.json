@@ -1,7 +1,0 @@
-{
-  "name": "@qask/workbench-ui",
-  "version": "0.1.0",
-  "private": true,
-  "type": "module",
-  "description": "Shared workbench components and layout; host conversations, browser bridge and theme are injected."
-}

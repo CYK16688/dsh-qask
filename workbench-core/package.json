@@ -1,0 +1,8 @@
+{
+  "name": "@qask/workbench-core",
+  "version": "0.1.0",
+  "private": true,
+  "license": "AGPL-3.0-or-later",
+  "type": "module",
+  "description": "Shared workbench workflows and persistence; host capabilities are injected."
+}

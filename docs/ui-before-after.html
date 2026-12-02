@@ -1,0 +1,83 @@
+<!doctype html><html lang="zh"><head><meta charset="utf-8">
+<title>请外援 · 改前/改后对照</title>
+<style>
+:root{--qask-line:#e3e3e8;--qask-muted:#8a8a96;--qask-hover:#f4f4f7;--qask-accent:#5b5bd6;--qask-bg:#fff;--qask-text:#1c1c22}
+body{font:14px/1.6 -apple-system,system-ui,"PingFang SC",sans-serif;background:#fafafb;color:var(--qask-text);margin:0;padding:24px}
+h1{font-size:18px;margin:0 0 4px}.sub{color:var(--qask-muted);margin:0 0 20px}
+.wrap{display:grid;grid-template-columns:1fr 1fr;gap:18px;max-width:1100px;margin:auto}
+.card{background:var(--qask-bg);border:1px solid var(--qask-line);border-radius:12px;padding:16px}
+.tag{display:inline-block;font-size:11px;font-weight:600;padding:2px 8px;border-radius:99px;margin-bottom:10px}
+.before{background:#fff0f0;color:#c0392b}.after{background:#eafaf1;color:#1e8449}
+.muted{color:var(--qask-muted)}
+.chip{border:1px solid var(--qask-line);border-radius:8px;padding:2px 8px;font-size:12px;color:var(--qask-muted);margin-right:6px;display:inline-block}
+.stat2{display:inline-block;padding:2px 8px;border-radius:6px;font-size:12px;background:var(--qask-hover);margin-right:6px}
+.advanced{border:1px solid var(--qask-line);border-radius:8px;padding:8px 12px;margin-top:10px}
+.advanced>summary{cursor:pointer;color:var(--qask-muted);font-size:12px;list-style:none}
+.advanced>summary::-webkit-details-marker{display:none}
+.advanced>summary::before{content:'▸ '}.advanced[open]>summary::before{content:'▾ '}
+.summary-table{display:flex;flex-direction:column;border:1px solid var(--qask-line);border-radius:8px;overflow:hidden;font-size:12px;margin-top:10px}
+.summary-row{display:grid;grid-template-columns:1.2fr 1.4fr .8fr 1fr .7fr;gap:8px;padding:6px 10px;align-items:center}
+.summary-row:not(:first-child){border-top:1px solid var(--qask-line)}
+.summary-head{background:var(--qask-hover);font-weight:600;color:var(--qask-muted)}
+.summary-status{color:var(--qask-accent)}
+.guide{border:1px solid var(--qask-line);border-radius:8px;padding:10px 12px;background:var(--qask-hover);margin-top:10px;position:relative}
+.guide ol{margin:0;padding-inline-start:18px;color:var(--qask-muted);font-size:12px}
+.guide-dismiss{position:absolute;top:8px;right:10px;background:none;border:none;color:var(--qask-accent);cursor:pointer;font-size:12px}
+.tabs{display:flex;gap:6px;flex-wrap:wrap;margin-top:6px}.tab{padding:4px 10px;border-radius:8px;font-size:12px;background:var(--qask-hover)}
+.tab.on{background:var(--qask-accent);color:#fff}
+textarea{width:100%;box-sizing:border-box;border:1px solid var(--qask-line);border-radius:8px;padding:8px;font:inherit;resize:vertical}
+.btn{background:var(--qask-accent);color:#fff;border:none;border-radius:8px;padding:7px 16px;font:inherit;cursor:pointer;margin-top:8px}
+</style></head><body>
+<h1>请外援 · 改前 / 改后对照</h1>
+<p class="sub">左侧是优化前，右侧是优化后。基于真实组件结构与新增样式还原。</p>
+<div class="wrap">
+
+<!-- 1 status -->
+<div class="card"><span class="tag before">改前 · 状态</span>
+  <div>路线状态：<span class="chip">已提交引导</span><span class="chip">状态未确认</span><span class="chip">已排队</span><span class="chip">等待准备</span></div>
+  <p class="muted">13 个技术阶段直接显示，用户需自行理解。</p></div>
+<div class="card"><span class="tag after">改后 · 状态</span>
+  <div>路线状态：<span class="stat2">准备中</span><span class="stat2">在回答</span><span class="stat2">完成</span><span class="stat2">需要你处理</span></div>
+  <p class="muted">四个词一眼看懂；细节放在悬停提示（tooltip）里。</p></div>
+
+<!-- 2 start form -->
+<div class="card"><span class="tag before">改前 · 发起表单</span>
+  <div class="muted" style="font-size:12px;margin-bottom:6px">对话起点 · 运行方式 · 新增窗口 · 预设 · 模型槽 ×2 · 代码起点 · 验收命令 · 开始对比</div>
+  <div class="chip">运行方式</div><div class="chip">新增窗口</div><div class="chip">预设</div><div class="chip">窗口1模型</div><div class="chip">窗口2模型</div><div class="chip">代码起点</div><div class="chip">验收命令</div>
+  <p class="muted">十几个控件平铺，第一次用有畏难感。</p></div>
+<div class="card"><span class="tag after">改后 · 发起表单</span>
+  <textarea rows="2" placeholder="让新增路线处理什么？"></textarea>
+  <button class="btn">开始对比</button>
+  <details class="advanced"><summary>高级选项</summary>
+    <div class="chip">运行方式</div><div class="chip">新增窗口</div><div class="chip">预设</div><div class="chip">模型</div><div class="chip">代码起点</div></details>
+  <p class="muted">默认只露「问题 + 开始」，其余收进「高级选项」。</p></div>
+
+<!-- 3 settings -->
+<div class="card"><span class="tag before">改前 · 设置</span>
+  <div class="tabs"><span class="tab">工作台</span><span class="tab">任务内唤起</span><span class="tab on">工作树</span><span class="tab">协同行为</span></div>
+  <p class="muted">4 个平级 tab，含极少用到的「工作树 / 协同行为」。</p></div>
+<div class="card"><span class="tag after">改后 · 设置</span>
+  <div class="tabs"><span class="tab">工作台</span><span class="tab">任务内唤起</span><span class="tab on">高级</span></div>
+  <p class="muted">3 个 tab；工作树 / 协同 / 专用预设统一收进「高级」。</p></div>
+
+<!-- 4 result table -->
+<div class="card"><span class="tag before">改前 · 结果对比</span>
+  <p class="muted" style="font-size:12px">需逐张卡阅读：本轮至少 3 个文件 · 累计 5 个文件 · 2 项测试通过 · 1 项测试未确认 · 无测试记录…</p></div>
+<div class="card"><span class="tag after">改后 · 结果对比</span>
+  <div class="summary-table">
+    <div class="summary-row summary-head"><span>窗口</span><span>模型</span><span>改动</span><span>测试</span><span>状态</span></div>
+    <div class="summary-row"><span>窗口 1</span><span>deepseek-v4.1</span><span>3 个文件</span><span>通过 2 · 失败 0</span><span class="summary-status">完成</span></div>
+    <div class="summary-row"><span>窗口 2</span><span>glm-5.3</span><span>2 个文件</span><span>通过 1 · 失败 1</span><span class="summary-status">完成</span></div>
+  </div>
+  <p class="muted">一眼对比模型/改动/测试/状态，3 秒选一路。</p></div>
+
+<!-- 5 guide -->
+<div class="card"><span class="tag before">改前 · 首次使用</span>
+  <p class="muted">打开后直接面对完整表单，不知道怎么开始。</p></div>
+<div class="card"><span class="tag after">改后 · 首次使用</span>
+  <div class="guide"><button class="guide-dismiss">知道了</button>
+    <strong style="font-size:13px">三步开始对比</strong>
+    <ol><li>写下要问的问题</li><li>几个窗口各自回答（默认模型已配好）</li><li>看完并排结果，选一路继续</li></ol></div>
+  <p class="muted">一次性引导，关闭后不再打扰。</p></div>
+
+</div></body></html>

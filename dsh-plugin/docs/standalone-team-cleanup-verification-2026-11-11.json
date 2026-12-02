@@ -1,0 +1,43 @@
+{
+  "at": "2026-11-11T03:21:30.121Z",
+  "desktopVersion": "0.2.2-rc.1",
+  "standaloneRunId": "cc98c05d-fa23-476a-81d0-75ee2a73b3d8",
+  "standaloneNoMainline": true,
+  "selectedResult": "2ea909a0-7d3d-4ee5-b010-877481942049",
+  "selectedTestRuns": 3,
+  "selectedTest": "\n> test\n> node test.js\n\n3/3 passed\n",
+  "taskRunId": "04d9fc07-1fc2-4dbb-a29d-0cf72f281d7c",
+  "taskContextAt": 62,
+  "taskContextPartial": false,
+  "taskMainline": "session-59ab8286-7f2b-4343-8b33-8fc15a6d2180",
+  "taskOriginalProposalsInheritedChildReport": true,
+  "subtreeArchivedAndRestored": {
+    "restored": true,
+    "adoptedUnchanged": true,
+    "sessions": [
+      {
+        "sessionId": "session-comparison-55eca236-499c-49f5-aa6c-1f7068ba8085-1",
+        "archived": false
+      },
+      {
+        "sessionId": "b52894e6-c31a-4d16-a7fa-a134615583a1",
+        "archived": false
+      }
+    ],
+    "tests": "\n> test\n> node test.js\n\n3/3 passed\n"
+  },
+  "subtreePurge": {
+    "routeId": "55eca236-499c-49f5-aa6c-1f7068ba8085",
+    "purgedAt": "2026-11-11T03:21:29.989Z",
+    "replyAndSnapshotPreserved": true,
+    "selectedRoutePreserved": true
+  },
+  "sourceHead": "9e28c048f3437893db7d89b31e75dcb6fe253c91",
+  "sourceIndexSha256": "8d78f334d560fe81c8749a7494da1def21184fea34a8d44cfa6e5d5701ee2fa4",
+  "sourceStatus": "M  README.md\n",
+  "restoredAfterPurgeRun": "54db7710-9746-44b6-8172-237934bd32fb",
+  "tests": {
+    "passed": 116,
+    "failed": 0
+  }
+}

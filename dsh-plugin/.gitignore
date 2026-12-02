@@ -1,0 +1,13 @@
+node_modules/
+lib/
+output/
+.tmp/
+*.log
+dist-pkg/
+*.tgz
+.testhome/
+.build-*/
+/LICENSE
+/NOTICE
+/COMMERCIAL-LICENSE.md
+/release-source/

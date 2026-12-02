@@ -1,0 +1,130 @@
+{
+  "closed": {
+    "viewport": [
+      1280,
+      820
+    ],
+    "pane": {
+      "x": 4,
+      "y": 43,
+      "width": 634,
+      "height": 697,
+      "top": 43,
+      "right": 638,
+      "bottom": 740,
+      "left": 4
+    },
+    "header": {
+      "x": 0,
+      "y": 0,
+      "width": 1280,
+      "height": 39,
+      "top": 0,
+      "right": 1280,
+      "bottom": 39,
+      "left": 0
+    },
+    "broadcast": {
+      "x": 4,
+      "y": 744,
+      "width": 1272,
+      "height": 72,
+      "top": 744,
+      "right": 1276,
+      "bottom": 816,
+      "left": 4
+    },
+    "settingsButton": {
+      "x": 1156,
+      "y": 5,
+      "width": 28,
+      "height": 28,
+      "top": 5,
+      "right": 1184,
+      "bottom": 33,
+      "left": 1156
+    }
+  },
+  "open": {
+    "viewport": [
+      1280,
+      820
+    ],
+    "pane": {
+      "x": 4,
+      "y": 43,
+      "width": 634,
+      "height": 697,
+      "top": 43,
+      "right": 638,
+      "bottom": 740,
+      "left": 4
+    },
+    "header": {
+      "x": 0,
+      "y": 0,
+      "width": 1280,
+      "height": 39,
+      "top": 0,
+      "right": 1280,
+      "bottom": 39,
+      "left": 0
+    },
+    "broadcast": {
+      "x": 4,
+      "y": 744,
+      "width": 1272,
+      "height": 72,
+      "top": 744,
+      "right": 1276,
+      "bottom": 816,
+      "left": 4
+    },
+    "settingsButton": {
+      "x": 1156,
+      "y": 5,
+      "width": 28,
+      "height": 28,
+      "top": 5,
+      "right": 1184,
+      "bottom": 33,
+      "left": 1156
+    }
+  },
+  "focusContained": true,
+  "escapeDiscardsAndRestoresFocus": true,
+  "nativeSaveButton": true,
+  "width960": {
+    "width": 960,
+    "dialog": {
+      "x": 70,
+      "y": 80,
+      "width": 820,
+      "height": 560,
+      "top": 80,
+      "right": 890,
+      "bottom": 640,
+      "left": 70
+    },
+    "bodyOverflow": 0,
+    "footerBottom": 639,
+    "navOverflow": 0
+  },
+  "width600": {
+    "width": 600,
+    "dialog": {
+      "x": 24,
+      "y": 80,
+      "width": 552,
+      "height": 560,
+      "top": 80,
+      "right": 576,
+      "bottom": 640,
+      "left": 24
+    },
+    "bodyOverflow": 0,
+    "footerBottom": 639,
+    "navOverflow": 0
+  },
+  "darkBackground": "rgb(44, 44, 46)"
+}

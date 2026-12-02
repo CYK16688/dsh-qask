@@ -1,0 +1,88 @@
+{
+  "before": {
+    "x": 4,
+    "y": 43,
+    "width": 634,
+    "height": 697,
+    "top": 43,
+    "right": 638,
+    "bottom": 740,
+    "left": 4
+  },
+  "windows": [
+    {
+      "name": "窗口 1 的工作树",
+      "title": "独立工作树 · codex/settings-35bd97f759b475e02ec4 · /tmp/qask-comparison-acceptance.qa/settings-worktrees/assist-settings-acceptance-窗口-1-35bd97f759b475e02ec4/settings-acceptance",
+      "width": 26,
+      "height": 26
+    },
+    {
+      "name": "窗口 2 的工作树",
+      "title": "独立工作树 · codex/settings-d48b5d2ea200287a4c16 · /tmp/qask-comparison-acceptance.qa/settings-worktrees/assist-settings-acceptance-窗口-2-d48b5d2ea200287a4c16/settings-acceptance",
+      "width": 26,
+      "height": 26
+    }
+  ],
+  "window1": {
+    "path": "/tmp/qask-comparison-acceptance.qa/settings-worktrees/assist-settings-acceptance-窗口-1-35bd97f759b475e02ec4/settings-acceptance",
+    "branch": "codex/settings-35bd97f759b475e02ec4"
+  },
+  "window2": {
+    "path": "/tmp/qask-comparison-acceptance.qa/settings-worktrees/assist-settings-acceptance-窗口-2-d48b5d2ea200287a4c16/settings-acceptance",
+    "branch": "codex/settings-d48b5d2ea200287a4c16"
+  },
+  "width960": {
+    "popup": {
+      "x": 560,
+      "y": 76.75,
+      "width": 340,
+      "height": 270,
+      "top": 76.75,
+      "right": 900,
+      "bottom": 346.75,
+      "left": 560
+    },
+    "overflow": 0,
+    "headerOverflow": [
+      0,
+      0
+    ]
+  },
+  "width600": {
+    "popup": {
+      "x": 200,
+      "y": 76.75,
+      "width": 340,
+      "height": 270,
+      "top": 76.75,
+      "right": 540,
+      "bottom": 346.75,
+      "left": 200
+    },
+    "overflow": 0,
+    "headerOverflow": [
+      0,
+      0
+    ]
+  },
+  "darkColor": "rgb(44, 44, 46)",
+  "focusRestored": true,
+  "settingsDirect": true,
+  "paneSizeUnchanged": true,
+  "dailyDesktop": {
+    "pid": 79595,
+    "installedPath": "~/.dsh/local-plugins/dsh-multipane/fec2b7d42fc30718a6be4f559c0a86c7a26f2899a305e0775093a6e8dea26626",
+    "bundleSha256": "7ecfdf8338c7747f6a54ec3c2469bf9189a29d92c3da0947fa735536ac87c0b4",
+    "backup": "~/.dsh/backups/multipane-worktree-icon-20261111T075832Z",
+    "nativeUIVerified": [
+      "both header icons",
+      "existing standalone history reopened",
+      "shared readonly actual directory",
+      "direct worktree settings",
+      "close settings focus returns to window icon"
+    ],
+    "messagesSent": 0,
+    "settingsSaved": false
+  },
+  "latestWebBootCrash": "crash-2026-11-11T07-15-56-319Z-web-boot.log"
+}

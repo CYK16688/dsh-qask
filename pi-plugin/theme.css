@@ -1,0 +1,47 @@
+/* Pi owns its appearance independently of the DSH theme. */
+:root {
+  color-scheme: light dark;
+  color: var(--qask-text);
+  background: var(--qask-background);
+  font: var(--qask-font);
+  --qask-background: Canvas;
+  --qask-surface: color-mix(in srgb, var(--qask-text) 4%, var(--qask-background));
+  --qask-surface-raised: var(--qask-surface);
+  --qask-text: var(--pi-text, CanvasText);
+  --qask-muted: var(--pi-muted, color-mix(in srgb, var(--qask-text) 74%, var(--qask-background)));
+  --qask-placeholder: var(--qask-muted);
+  --qask-line: color-mix(in srgb, var(--pi-borderMuted, var(--qask-text)) 36%, transparent);
+  --qask-stroke: color-mix(in srgb, var(--pi-borderMuted, var(--qask-text)) 62%, transparent);
+  --qask-hover: color-mix(in srgb, var(--qask-text) 8%, transparent);
+  --qask-accent: var(--pi-accent, Highlight);
+  --qask-radius: 5px;
+  --qask-radius-medium: 8px;
+  --qask-radius-large: 10px;
+  --qask-radius-panel: 8px;
+  --qask-font: 13px/20px system-ui, sans-serif;
+  --qask-font-small: 12px/18px system-ui, sans-serif;
+  --qask-button-primary: var(--qask-accent);
+  --qask-on-primary: var(--qask-on-accent);
+  --qask-button-primary-hover: color-mix(in srgb, var(--qask-accent) 90%, var(--qask-on-accent));
+  --qask-focus: var(--pi-borderAccent, var(--qask-accent));
+  --qask-input: var(--qask-surface);
+  --qask-shadow: 0 6px 22px #0003;
+  --qask-platform-surface: var(--qask-hover);
+  --pi-default-error: #a92633;
+  --qask-danger: var(--pi-error, var(--pi-default-error));
+  --qask-shadow-soft: none;
+  --qask-shadow-prominent: 0 12px 48px #0003;
+  --qask-backdrop: #0005;
+  --qask-nav-active: var(--pi-selectedBg, var(--qask-hover));
+  --qask-content-font-size: 14px;
+  --qask-overlay-top: 24px;
+  --qask-on-accent: var(--pi-accentText, HighlightText);
+  --qask-dialog-backdrop: #0007;
+  --qask-radius-small: 4px;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root { --pi-default-error: #f2929b; }
+}
+
+::selection { color: var(--qask-on-accent); background: var(--qask-accent); }

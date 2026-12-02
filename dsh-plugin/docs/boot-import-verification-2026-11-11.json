@@ -1,0 +1,102 @@
+{
+  "app": "DSH Desktop 0.2.2-rc.1",
+  "date": "2026-11-11",
+  "originalCrash": "crash-2026-11-11T07-04-26-926Z-web-boot.log",
+  "originalShellPid": 64125,
+  "originalProcess": "isolated UI acceptance Desktop",
+  "stableReloadsBeforeRebuild": 3,
+  "rebuilds": [
+    {
+      "kind": "after-rebuild",
+      "n": 1,
+      "oldResources": [
+        {
+          "kind": "single",
+          "status": 404
+        },
+        {
+          "kind": "batch",
+          "status": 200
+        }
+      ]
+    },
+    {
+      "kind": "after-rebuild",
+      "n": 2,
+      "oldResources": [
+        {
+          "kind": "single",
+          "status": 404
+        },
+        {
+          "kind": "batch",
+          "status": 404
+        }
+      ]
+    }
+  ],
+  "reproducedError": "Error: web boot: 1 entry did not activate\ndsh-multipane: import failed (see console for the import error)",
+  "reproductionScope": "Only boot-plugin-fixture in the isolated profile was mutated. Daily source and profile were unchanged.",
+  "stableSnapshot": {
+    "sha256": "a27614162145e1754668e35c5432dedae05420d2310fdfeebe50bfd8d63a4a4e",
+    "independentDevelopmentUpdates": [
+      {
+        "kind": "after-rebuild",
+        "n": 1,
+        "oldResources": [
+          {
+            "kind": "single",
+            "status": 200
+          },
+          {
+            "kind": "batch",
+            "status": 200
+          }
+        ]
+      },
+      {
+        "kind": "after-rebuild",
+        "n": 2,
+        "oldResources": [
+          {
+            "kind": "single",
+            "status": 200
+          },
+          {
+            "kind": "batch",
+            "status": 200
+          }
+        ]
+      }
+    ],
+    "reloads": [
+      {
+        "reload": 1,
+        "ready": true
+      },
+      {
+        "reload": 2,
+        "ready": true
+      },
+      {
+        "reload": 3,
+        "ready": true
+      }
+    ],
+    "errors": [],
+    "dailyInstallation": {
+      "status": "installed-and-running",
+      "confirmedByUser": true,
+      "completedAt": "2026-11-11T07:30:05.612289+00:00",
+      "profile": "~/.dsh/profiles/desktop",
+      "installedPath": "~/.dsh/local-plugins/dsh-multipane/a27614162145e1754668e35c5432dedae05420d2310fdfeebe50bfd8d63a4a4e",
+      "backupPath": "~/.dsh/backups/multipane-stable-install-20261111T072647Z",
+      "dailyDesktopPid": 72496,
+      "otherProfileConfigurationUnchanged": true,
+      "nativeSettingsOpened": true,
+      "nativeConversationWindowsOpened": 2,
+      "newWebBootCrashReports": [],
+      "validation": "macOS native application UI; no model requests sent"
+    }
+  }
+}

@@ -1,0 +1,87 @@
+{
+  "before": {
+    "windows": 2,
+    "configurationPage": false,
+    "runs": 13
+  },
+  "width960": {
+    "width": 960,
+    "overflow": 0,
+    "panes": [
+      {
+        "width": 474,
+        "overflow": 0
+      },
+      {
+        "width": 474,
+        "overflow": 0
+      }
+    ],
+    "selectors": [
+      {
+        "width": 422,
+        "right": 452
+      },
+      {
+        "width": 422,
+        "right": 930
+      }
+    ]
+  },
+  "width600": {
+    "width": 600,
+    "overflow": 0,
+    "panes": [
+      {
+        "width": 294,
+        "overflow": 0
+      },
+      {
+        "width": 294,
+        "overflow": 0
+      }
+    ],
+    "selectors": [
+      {
+        "width": 242,
+        "right": 272
+      },
+      {
+        "width": 242,
+        "right": 570
+      }
+    ]
+  },
+  "created": {
+    "runId": "419a881a-cd23-443e-99d2-11ff2c27eba1",
+    "models": [
+      {
+        "provider": "magpie",
+        "model": "group/cheap-first"
+      },
+      {
+        "provider": "magpie",
+        "model": "group/group"
+      }
+    ],
+    "directories": [
+      "/tmp/qask-comparison-acceptance.qa/settings-worktrees/assist-settings-acceptance-窗口-1-8ca3529b0a21f4b7e2b8/settings-acceptance",
+      "/tmp/qask-comparison-acceptance.qa/settings-worktrees/assist-settings-acceptance-窗口-2-a01f42c8c812c96524b1/settings-acceptance"
+    ],
+    "nativeComposers": 2,
+    "broadcastReady": true,
+    "messagesSent": 0
+  },
+  "directoryRecoveryPreservesDraft": true,
+  "independentModelSelection": true,
+  "layoutNavigation": true,
+  "dailyDesktop": {
+    "pid": 84621,
+    "installedPath": "~/.dsh/local-plugins/dsh-multipane/9459af91759526d46bf9386741700833a6a6b380702d434251d42b71e9d2f719",
+    "bundleSha256": "2b01b7d148c878125ccb357ff212268fd60eec9dfe75b26a3dc8d7489eed1b85",
+    "nativeUIVerified": "点击侧栏请外援，直接显示两个待选模型窗口，标题栏目录入口与底部开始对话按钮可见；没有整页配置",
+    "settingsSaved": false,
+    "messagesSent": 0
+  },
+  "latestWebBootCrash": "crash-2026-11-11T07-15-56-319Z-web-boot.log"
+}

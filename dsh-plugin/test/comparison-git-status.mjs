@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, mkdir, readFile, realpath, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
 import { comparisonGitStatus, readGitStatus } from '../lib/comparison-git-status.js'
+import { gitWorktreeRoot } from '../lib/worktree.js'
 
 test('worktree summaries count paths once, preserve spaces, distinguish shared directories, and leave the index untouched', async () => {
   const cwd = await mkdtemp(join(tmpdir(), 'comparison-status-'))
@@ -23,6 +24,7 @@ test('worktree summaries count paths once, preserve spaces, distinguish shared d
     await writeFile(join(cwd, 'tracked file'), 'further changes\n')
     await mkdir(join(cwd, 'untracked'))
     await writeFile(join(cwd, 'untracked', 'with space'), 'new\n')
+    assert.equal(await gitWorktreeRoot(join(cwd, 'untracked')), await realpath(cwd))
     const index = await readFile(join(cwd, '.git', 'index'))
     const result = await comparisonGitStatus({ routes: [
       { sessionId: 'one', cwd }, { sessionId: 'two', cwd }, { sessionId: 'recycled', cwd, cleanedAt: 'done' },

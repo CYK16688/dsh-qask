@@ -17,7 +17,6 @@
  * config may apply, the stdin payload, the output limit and the timeout.
  */
 import { execFile, spawn } from 'node:child_process'
-import { devNull } from 'node:os'
 
 interface SafeGitOptions {
   /** Let the user's global/system git config apply (rare; only for reads that must honour it). */
@@ -42,9 +41,12 @@ const DEFAULT_TIMEOUT_MS = 180_000
  * core.fsmonitor=false stop a repository from running code on our behalf;
  * protectHFS/protectNTFS stop case/Unicode aliasing from escaping a path.
  */
+// Git for Windows maps /dev/null to its null device. Node's Windows device
+// namespace spelling is not a portable Git config filename.
+const GIT_NULL_DEVICE = '/dev/null'
 const GUARD_ARGS = [
   '-c', 'core.fsmonitor=false',
-  '-c', 'core.hooksPath=' + devNull,
+  '-c', 'core.hooksPath=' + GIT_NULL_DEVICE,
   '-c', 'core.protectHFS=true',
   '-c', 'core.protectNTFS=true',
   '-c', 'apply.ignoreWhitespace=no',
@@ -69,7 +71,7 @@ function safeGitEnv(options: SafeGitOptions = {}): NodeJS.ProcessEnv {
   }
   if (!options.includeUserConfig) {
     env.GIT_CONFIG_NOSYSTEM = '1'
-    env.GIT_CONFIG_GLOBAL = devNull
+    env.GIT_CONFIG_GLOBAL = GIT_NULL_DEVICE
   }
   env.GIT_NO_REPLACE_OBJECTS = '1'
   env.GIT_NO_LAZY_FETCH = '1'

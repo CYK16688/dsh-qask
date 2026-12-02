@@ -6165,7 +6165,7 @@ test('legacy Agent layout keeps direct launch and an explicit tool count applies
   end(fake.source, 'Opening the workbench.')
   await service.tick()
   assert.deepEqual(fake.createAttempts.map(attempt => attempt.layoutManaged), Array(5).fill(undefined))
-  assert.equal((await service.start({...input, clientRequestId: 'manual-after-tool'})).routes.length, 3)
+  assert.equal((await settledStart(service, {...input, clientRequestId: 'manual-after-tool'})).routes.length, 3)
 })
 
 test('task window counts follow the default preset, confirmed user changes and explicit tool requests', async t => {

@@ -17,6 +17,10 @@ on:
         description: Publish the verified tarball to npm latest
         default: false
         type: boolean
+      github_release:
+        description: Publish the verified tarball as a GitHub Release
+        default: false
+        type: boolean
       check_trust:
         description: Check the npm trusted publisher connection
         default: false
@@ -115,3 +119,37 @@ jobs:
       - name: Publish the verified package
         if: inputs.publish
         run: npm publish "$RUNNER_TEMP/packages/$FILENAME" --ignore-scripts --access public --tag latest
+
+  github-release:
+    needs: package
+    if: inputs.github_release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TARBALL: ${{ needs.package.outputs.filename }}
+      PACKAGE: ${{ inputs.package }}
+      VERSION: ${{ inputs.version }}
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: ${{ needs.package.outputs.filename }}
+          path: ${{ runner.temp }}/packages
+      - name: Create a versioned release with the verified tarball
+        working-directory: ${{ runner.temp }}/packages
+        run: |
+          sha256sum "$TARBALL" > "$TARBALL.sha256"
+          tag="$PACKAGE-v$VERSION"
+          refs="repos/$GITHUB_REPOSITORY/git"
+          existing=$(gh api "$refs/matching-refs/tags/$tag" | jq -r --arg ref "refs/tags/$tag" '.[] | select(.ref == $ref) | .object.sha')
+          if [[ -z "$existing" ]]; then
+            gh api -X POST "$refs/refs" -f ref="refs/tags/$tag" -f sha="$GITHUB_SHA" > /dev/null
+          elif [[ "$existing" != "$GITHUB_SHA" ]]; then
+            echo "Tag $tag already points to another object" >&2
+            exit 1
+          fi
+          gh release create "$tag" --repo "$GITHUB_REPOSITORY" \
+            --verify-tag --title "$PACKAGE $VERSION" --latest=false \
+            --notes "Install the attached tarball. The matching source is included in the package." \
+            "$TARBALL" "$TARBALL.sha256"

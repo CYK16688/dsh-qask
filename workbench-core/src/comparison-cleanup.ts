@@ -6,6 +6,7 @@ import {
 } from 'node:fs'
 import { lstat, open, readdir, readFile, readlink, realpath } from 'node:fs/promises'
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
+import { setTimeout as delay } from 'node:timers/promises'
 import { TextDecoder } from 'node:util'
 import {
   comparisonGitRecords, comparisonRouteLayoutPath, comparisonRouteLocation, comparisonRouteOwnsDirectory,
@@ -519,7 +520,7 @@ function processUsingRoute(pid: string): Error {
 async function assertLinuxRouteUnused(path: string): Promise<void> {
   const uid = process.getuid!()
   const processes = (await readdir('/proc')).filter(name => /^\d+$/.test(name))
-  const checkProcess = async (pid: string) => {
+  const checkProcess = async (pid: string, retry = true): Promise<void> => {
     const directory = join('/proc', pid)
     const descriptors = join(directory, 'fd')
     try {
@@ -546,13 +547,19 @@ async function assertLinuxRouteUnused(path: string): Promise<void> {
         } catch (statusError) {
           if (absent(statusError) || (statusError as NodeJS.ErrnoException)?.code === 'ESRCH') return
         }
+        // /proc can revoke access during exec/exit before status reports Z or the PID vanishes.
+        // Rescan this PID once; a persistent unreadable process still blocks the operation.
+        if (retry) {
+          await delay(50)
+          return checkProcess(pid, false)
+        }
       }
       throw error
     }
   }
   const batchSize = 8
   for (let offset = 0; offset < processes.length; offset += batchSize) {
-    await Promise.all(processes.slice(offset, offset + batchSize).map(checkProcess))
+    await Promise.all(processes.slice(offset, offset + batchSize).map(pid => checkProcess(pid)))
   }
 }
 

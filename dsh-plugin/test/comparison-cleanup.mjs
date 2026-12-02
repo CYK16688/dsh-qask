@@ -7,6 +7,7 @@ import { syncBuiltinESMExports } from 'node:module'
 import { tmpdir } from 'node:os'
 import { basename, dirname, join } from 'node:path'
 import { test } from 'node:test'
+import { setTimeout as delay } from 'node:timers/promises'
 import {
   cleanupManagedRoute, findQuarantinedRoute, inspectManagedRoute, inspectQuarantinedRoute, purgeManagedRoute, restoreManagedRoute,
 } from '../lib/comparison-cleanup.js'
@@ -195,6 +196,38 @@ test('a local process holding the route as cwd or an open file prevents cleanup'
   }
   await cleanupManagedRoute({ ...target, expectedFingerprint: preview.fingerprint, beforeWrite: approve })
   await assert.rejects(lstat(preview.wrapperPath), { code: 'ENOENT' })
+})
+
+test('a fully exited Linux process awaiting reaping cannot hold a worktree', {skip: process.platform !== 'linux'}, async (t) => {
+  const { root, target, route } = await fixture(t)
+  const preview = await inspectManagedRoute(target)
+  const release = join(root, 'reap-child')
+  const parent = spawn(process.execPath, ['-e', `
+    const fs = require('node:fs')
+    const child = require('node:child_process').spawn(process.execPath, ['-e', ''], {
+      cwd: process.argv[1], stdio: 'ignore',
+    })
+    fs.writeSync(1, String(child.pid))
+    const signal = new Int32Array(new SharedArrayBuffer(4))
+    while (!fs.existsSync(process.argv[2])) Atomics.wait(signal, 0, 0, 10)
+  `, route.cwd, release], {cwd: root})
+  const exited = once(parent, 'exit')
+  try {
+    const [output] = await once(parent.stdout, 'data')
+    const pid = output.toString()
+    assert.match(pid, /^\d+$/)
+    let state
+    for (let n = 0; n < 300; n++) {
+      state = await readFile('/proc/' + pid + '/status', 'utf8')
+      if (/^State:\s+Z\s/m.test(state)) break
+      await delay(10)
+    }
+    assert.match(state, /^State:\s+Z\s/m)
+    await cleanupManagedRoute({...target, expectedFingerprint: preview.fingerprint, beforeWrite: approve})
+  } finally {
+    await writeFile(release, '')
+    await exited
+  }
 })
 
 test('an interrupted permanent deletion resumes from its approved inventory and refuses new files', async (t) => {

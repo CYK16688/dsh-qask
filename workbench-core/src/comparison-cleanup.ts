@@ -4,7 +4,7 @@ import {
   accessSync, closeSync, constants, fsyncSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, realpathSync,
   renameSync, rmdirSync, unlinkSync, writeFileSync, type BigIntStats,
 } from 'node:fs'
-import { lstat, open, readdir, readlink, realpath } from 'node:fs/promises'
+import { lstat, open, readdir, readFile, readlink, realpath } from 'node:fs/promises'
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { TextDecoder } from 'node:util'
 import {
@@ -534,7 +534,20 @@ async function assertLinuxRouteUnused(path: string): Promise<void> {
         }
       }
     } catch (error) {
-      if (!absent(error) && (error as NodeJS.ErrnoException)?.code !== 'ESRCH') throw error
+      const code = (error as NodeJS.ErrnoException)?.code
+      if (absent(error) || code === 'ESRCH') return
+      if (code === 'EACCES' || code === 'EPERM') {
+        // An unreaped process has released its files, but /proc may deny access to
+        // fd. A zombie group leader with live sibling threads can still hold files.
+        try {
+          const status = await readFile(join(directory, 'status'), 'utf8')
+          if (/^State:\s+[ZX]\s/m.test(status) && /^Threads:\s+1$/m.test(status) &&
+              /^Tgid:\s+(\d+)$/m.exec(status)?.[1] === pid) return
+        } catch (statusError) {
+          if (absent(statusError) || (statusError as NodeJS.ErrnoException)?.code === 'ESRCH') return
+        }
+      }
+      throw error
     }
   }
   const batchSize = 8

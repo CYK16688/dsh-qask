@@ -6186,7 +6186,7 @@ test('task window counts follow the default preset, confirmed user changes and e
   assert.equal(mainlineOnly.layout, 'single')
   assert.deepEqual(mainlineOnly.routes.filter(route => !route.detachedAt).map(route => route.sessionId), [sourceId])
   const restarted = new ComparisonService({}, options)
-  assert.equal((await restarted.start({...input, clientRequestId: 'reopen-remembered'})).routes.length, 4)
+  assert.equal((await settledStart(restarted, {...input, clientRequestId: 'reopen-remembered'})).routes.length, 4)
 
   begin(fake.source, '这次开五个窗口')
   toolCall(fake.source, 'model-count')
@@ -6206,7 +6206,7 @@ test('task window counts follow the default preset, confirmed user changes and e
   const direct = await restarted.start({...input, windowCount: 2}, {...trigger, key: 'direct-two'})
   assert.equal(direct.phase, 'waiting_source')
   assert.equal(direct.routes.length, 2)
-  assert.equal((await restarted.start({...input, clientRequestId: 'after-direct'})).routes.length, 6)
+  assert.equal((await settledStart(restarted, {...input, clientRequestId: 'after-direct'})).routes.length, 6)
 })
 
 test('one completed window can merge independently, then all remaining branches can merge together', async t => {

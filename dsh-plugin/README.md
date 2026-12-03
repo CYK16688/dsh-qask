@@ -32,6 +32,6 @@ macOS 桌面验收使用 DSH Desktop 0.2.2-rc.5。Linux 已运行回归和打包
 
 ## 许可证
 
-[AGPL-3.0-or-later](https://github.com/CYK16688/dsh-qask/blob/main/LICENSE) · [归属声明](https://github.com/CYK16688/dsh-qask/blob/main/NOTICE) · [商业授权](https://github.com/CYK16688/dsh-qask/blob/main/COMMERCIAL-LICENSE.md)
+[AGPL-3.0-or-later](https://github.com/CYK16688/qask-plugins/blob/main/LICENSE) · [归属声明](https://github.com/CYK16688/qask-plugins/blob/main/NOTICE) · [商业授权](https://github.com/CYK16688/qask-plugins/blob/main/COMMERCIAL-LICENSE.md)
 
 发布包的 `release-source/` 包含对应源码和构建脚本。

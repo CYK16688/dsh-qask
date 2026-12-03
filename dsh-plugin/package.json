@@ -86,12 +86,12 @@
   },
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/CYK16688/dsh-qask.git",
+    "url": "git+https://github.com/CYK16688/qask-plugins.git",
     "directory": "dsh-plugin"
   },
-  "homepage": "https://github.com/CYK16688/dsh-qask#readme",
+  "homepage": "https://github.com/CYK16688/qask-plugins#readme",
   "bugs": {
-    "url": "https://github.com/CYK16688/dsh-qask/issues"
+    "url": "https://github.com/CYK16688/qask-plugins/issues"
   },
   "author": "iCreator",
   "publishConfig": {

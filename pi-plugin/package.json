@@ -46,12 +46,12 @@
   },
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/CYK16688/dsh-qask.git",
+    "url": "git+https://github.com/CYK16688/qask-plugins.git",
     "directory": "pi-plugin"
   },
-  "homepage": "https://github.com/CYK16688/dsh-qask/tree/main/pi-plugin#readme",
+  "homepage": "https://github.com/CYK16688/qask-plugins/tree/main/pi-plugin#readme",
   "bugs": {
-    "url": "https://github.com/CYK16688/dsh-qask/issues"
+    "url": "https://github.com/CYK16688/qask-plugins/issues"
   },
   "publishConfig": {
     "access": "public"

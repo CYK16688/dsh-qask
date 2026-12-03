@@ -1,6 +1,6 @@
 # 请外援的构建与发布
 
-`CYK16688/dsh-qask` 同时维护 DSH 插件和 Pi 扩展。日常开发在同一仓库进行，发布时选择其中一个包。Qask 桌面应用在 [Qask 仓库](https://github.com/CYK16688/Qask) 单独构建和发布。
+`CYK16688/qask-plugins` 同时维护 DSH 插件和 Pi 扩展。日常开发在同一仓库进行，发布时选择其中一个包。Qask 桌面应用在 [Qask 仓库](https://github.com/CYK16688/Qask) 单独构建和发布。
 
 ## 安装
 
@@ -18,7 +18,7 @@ dsh plugin --profile desktop add dsh-qask
 
 此前通过 `add github:CYK16688/dsh-qask` 安装的用户，升级时请改用上述 npm 命令，或把最后一个参数换成经过验证的本地 `.tgz` 路径。GitHub 的 `main` 现在同时存放两个插件的源码。使用其他 profile 时，将 `desktop` 换成相应名称。旧包 `dsh-multipane` 的用户可在新版安装成功后，在同一 profile 执行 `dsh plugin --profile desktop remove dsh-multipane`。
 
-**Pi**　从源码安装见 [Pi 安装与用法](https://github.com/CYK16688/dsh-qask/tree/main/pi-plugin#readme)。拿到 Actions 构建的 Pi tarball 后，也可以将它解压到长期保留的空目录，安装运行依赖，再把该目录交给 Pi。例如在存放 tarball 的目录运行以下命令，将文件名换成实际版本：
+**Pi**　从源码安装见 [Pi 安装与用法](https://github.com/CYK16688/qask-plugins/tree/main/pi-plugin#readme)。拿到 Actions 构建的 Pi tarball 后，也可以将它解压到长期保留的空目录，安装运行依赖，再把该目录交给 Pi。例如在存放 tarball 的目录运行以下命令，将文件名换成实际版本：
 
 ```sh
 mkdir -p "$HOME/.local/share/pi-qask-workbench"
@@ -43,12 +43,12 @@ DSH 的版本和中文简介取自 `dsh-plugin/package.json`，构建同步 READ
 ## 维护者发布流程
 
 1. 在目标插件目录更新包版本和锁文件，将修改合入 `main`，等待插件 CI 通过。两个包使用各自的版本号。
-2. 打开 [npm 发布工作流](https://github.com/CYK16688/dsh-qask/actions/workflows/publish-npm.yml)，选 `main`，将 `package` 设为 `dsh-qask` 或 `pi-qask-workbench`，在 `version` 填该包清单中的版本。保留所有复选框的默认值即可运行验证，从本次运行的 Artifacts 下载并解压得到 tarball。单独勾选 `check_trust` 可在不发布新版本的情况下验证目标包的 npm OIDC 授权。
-3. 需要长期公开的下载地址时，勾选 `github_release`。工作流将本轮验证的 tarball 和 SHA-256 上传至 [GitHub Releases](https://github.com/CYK16688/dsh-qask/releases)，标签为 `包名-v版本号`。两个插件分别打标签。已有版本发布后若代码变化，应先升版。
+2. 打开 [npm 发布工作流](https://github.com/CYK16688/qask-plugins/actions/workflows/publish-npm.yml)，选 `main`，将 `package` 设为 `dsh-qask` 或 `pi-qask-workbench`，在 `version` 填该包清单中的版本。保留所有复选框的默认值即可运行验证，从本次运行的 Artifacts 下载并解压得到 tarball。单独勾选 `check_trust` 可在不发布新版本的情况下验证目标包的 npm OIDC 授权。
+3. 需要长期公开的下载地址时，勾选 `github_release`。工作流将本轮验证的 tarball 和 SHA-256 上传至 [GitHub Releases](https://github.com/CYK16688/qask-plugins/releases)，标签为 `包名-v版本号`。两个插件分别打标签。已有版本发布后若代码变化，应先升版。
 4. 要发布到 npm，再运行同一工作流并勾选 `publish`。只有明确选择的包会发布。DSH 沿用 npm 包 `dsh-qask`；`pi-qask-workbench` 首次公开发布后，Pi 用户也可用 `pi install npm:pi-qask-workbench` 安装。
 
-npm 的可信发布授权按包配置。为目标包绑定 GitHub 所有者 `CYK16688`、仓库 `dsh-qask`、工作流 `publish-npm.yml`，并允许直接发布。Pi 首次上架时，如果包名尚未归属维护者，可由有权限的 npm 账号首次发布已验证 tarball，随后在该包设置中绑定可信发布。DSH 的授权只适用于 DSH 包。[npm 可信发布说明](https://docs.npmjs.com/trusted-publishers/)
+npm 的可信发布授权按包配置。为目标包绑定 GitHub 所有者 `CYK16688`、仓库 `qask-plugins`、工作流 `publish-npm.yml`，并允许直接发布。Pi 首次上架时，如果包名尚未归属维护者，可由有权限的 npm 账号首次发布已验证 tarball，随后在该包设置中绑定可信发布。DSH 的授权只适用于 DSH 包。[npm 可信发布说明](https://docs.npmjs.com/trusted-publishers/)
 
 ## 验证范围
 
-DSH 桌面验收基线为 macOS 0.2.2-rc.5。Windows 的构建和部分 Git 行为由 CI 检查，桌面交互仍需实机验证。Pi 的宿主版本与平台能力见 [Pi 使用说明](https://github.com/CYK16688/dsh-qask/tree/main/pi-plugin#readme)。
+DSH 桌面验收基线为 macOS 0.2.2-rc.5。Windows 的构建和部分 Git 行为由 CI 检查，桌面交互仍需实机验证。Pi 的宿主版本与平台能力见 [Pi 使用说明](https://github.com/CYK16688/qask-plugins/tree/main/pi-plugin#readme)。

@@ -7,7 +7,7 @@ workbench is licensed under the GNU Affero General Public License, version
 3 or later (AGPL-3.0-or-later). See LICENSE. For commercial licensing
 inquiries, see COMMERCIAL-LICENSE.md.
 
-The source repository for both plugins is https://github.com/CYK16688/dsh-qask.
+The source repository for both plugins is https://github.com/CYK16688/qask-plugins.
 Published plugin packages include the corresponding project sources in
 release-source/ alongside their build inputs and dependency lockfiles.
 

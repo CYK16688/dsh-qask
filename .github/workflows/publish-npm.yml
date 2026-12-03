@@ -35,7 +35,7 @@ concurrency:
 
 jobs:
   package:
-    if: github.repository == 'CYK16688/dsh-qask' && github.ref == 'refs/heads/main'
+    if: github.repository_id == '1476371050' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 45
     env:

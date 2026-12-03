@@ -7,8 +7,8 @@
 需要 Node.js 22.19+ 和 Pi。克隆源码后安装本地扩展。扩展加载和当前会话接续已在 Pi 1.5.2 与 1.6.0 上验证。
 
 ```sh
-git clone https://github.com/CYK16688/dsh-qask.git
-cd dsh-qask
+git clone https://github.com/CYK16688/qask-plugins.git
+cd qask-plugins
 npm ci --prefix pi-plugin
 npm run build --prefix pi-plugin
 pi install "$(pwd)/pi-plugin"
@@ -50,4 +50,4 @@ pi install "$(pwd)/pi-plugin"
 
 工作台记录和上传附件保存在 `~/.qask-workbench/pi`。可用 `QASK_WORKBENCH_DATA_DIR` 指定独立数据目录。Pi 当前会话的原始记录仍由 Pi 保存。
 
-插件与共享工作台源码位于 [dsh-qask 仓库](https://github.com/CYK16688/dsh-qask)。Pi 安装包的 `release-source/` 同时附带此版本的源码、构建脚本和锁文件。可在其中的 `pi-plugin/` 运行 `npm ci && npm run build` 重建。[架构说明](https://github.com/CYK16688/dsh-qask/blob/main/docs/workbench-architecture.md) · [AGPL-3.0-or-later](https://github.com/CYK16688/dsh-qask/blob/main/LICENSE)
+插件与共享工作台源码位于 [qask-plugins 仓库](https://github.com/CYK16688/qask-plugins)。Pi 安装包的 `release-source/` 同时附带此版本的源码、构建脚本和锁文件。可在其中的 `pi-plugin/` 运行 `npm ci && npm run build` 重建。[架构说明](https://github.com/CYK16688/qask-plugins/blob/main/docs/workbench-architecture.md) · [AGPL-3.0-or-later](https://github.com/CYK16688/qask-plugins/blob/main/LICENSE)

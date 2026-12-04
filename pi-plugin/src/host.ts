@@ -1,4 +1,6 @@
-import { join } from 'node:path'
+import { mkdir, realpath } from 'node:fs/promises'
+import { isAbsolute, join, relative, sep } from 'node:path'
+import type { ToolDefinition } from '@earendil-works/pi-coding-agent'
 import { ComparisonStore } from '../../workbench-core/src/comparison-store.js'
 import { ComparisonService } from '../../workbench-core/src/comparison.js'
 import { isWorkbenchRouteSession } from '../../workbench-core/src/comparison-helpers.js'
@@ -7,33 +9,66 @@ import type { WorkbenchProject } from '../../workbench-core/src/host.js'
 import { createComparisonHandlers, createSessionManagementHandlers } from '../../workbench-core/src/api.js'
 import { createWorkbenchHttpHandler, WORKBENCH_API_PREFIX } from '../../workbench-core/src/api-transport.js'
 import { createSessionDeletion, createWorkbenchSessionDeletion } from '../../workbench-core/src/session-deletion.js'
-import { createComparisonTools, comparisonToolContext } from '../../workbench-core/src/comparison-tools.js'
-import { createPiNative } from './pi-native.js'
-import { withWorkbenchDataHome } from '../../workbench-core/src/data-home.js'
+import { createComparisonTools, comparisonToolContext, type WorkbenchToolExecution } from '../../workbench-core/src/comparison-tools.js'
+import { createPiNative, type PiSystemContext, type PiToolExecution, type PiToolGuard } from './pi-native.js'
+import { createWorkbenchDataScope } from '../../workbench-core/src/data-home.js'
 import { setPlatformName } from '../../workbench-core/src/platform.js'
 import { scanComparisonWorktree } from '../../workbench-core/src/comparison-snapshot.js'
-import { createPiRuntime, type PiRuntimeAgent } from './pi-runtime.js'
+import {createPiTestHooks} from './pi-test-checkout.js'
+import { createPiRuntime, type PiRuntimeAgent, type PiRuntimeOptions } from './pi-runtime.js'
 import { createPiProjectRegistry } from './pi-projects.js'
 import { createPiSessionDeletion } from './pi-session-deletion.js'
 import { createPiTeam } from './pi-team.js'
+import { piWorkbenchAdoption } from './workbench-adoption.js'
 import { createWorkspaceApprovalBroker, createWorkspaceWriteTools, probeWorkspaceSandbox } from './pi-sandbox.js'
+import { mapPiHostError } from './host-errors.js'
 
-export async function createHost(options, registerRoute) {
+interface PiTool {
+  name: string
+  description: string
+  parameters: Record<string, unknown>
+  execute(args: Record<string, unknown>, execution: PiToolExecution): unknown
+}
+
+export interface PiWorkbenchRoute {
+  kind: 'prefix'
+  path: string
+  handler: ReturnType<typeof createWorkbenchHttpHandler>
+}
+
+function containsDirectory(parent: string, child: string): boolean {
+  const path = relative(parent, child)
+  return !isAbsolute(path) && path !== '..' && !path.startsWith('..' + sep)
+}
+
+export async function createHost(options: Pick<PiRuntimeOptions, 'agentDir' | 'dataDir'>,
+  registerRoute: (route: PiWorkbenchRoute) => () => unknown) {
   // Shared-core text and generated commit messages name the host; pi is not DSH.
   setPlatformName('Pi')
+  const storage = join(options.dataDir, 'plugin-data', 'dsh-multipane')
+  const paths = [join(storage, 'comparisons'), join(storage, 'comparison')]
+  const [stateDirectory, snapshotVault] = await Promise.all(paths.map(async path => {
+    await mkdir(path, { recursive: true, mode: 0o700 })
+    return realpath(path)
+  }))
+  if (containsDirectory(stateDirectory, snapshotVault) || containsDirectory(snapshotVault, stateDirectory)) {
+    throw new Error('工作台状态目录和快照目录必须分开。')
+  }
   const workspaceSandbox = await probeWorkspaceSandbox()
   const approvals = createWorkspaceApprovalBroker()
-  const runtime = createPiRuntime({ ...options, workspaceSandbox, scanWorktree: scanComparisonWorktree })
-  const team = createPiTeam(runtime)
   const disposers: Array<() => unknown> = []
-  const scope = <T>(callback: () => T): T => withWorkbenchDataHome(options.dataDir, callback)
-  const store = scope(() => new ComparisonStore(join(options.dataDir, 'plugin-data', 'dsh-multipane', 'comparisons')))
+  const data = createWorkbenchDataScope({
+    stateDirectory, snapshotVault,
+    sessionDeletionDirectory: join(storage, 'session-deletions'),
+    legacyPanesDirectory: storage,
+  })
+  const scope = data.run
+  const store = new ComparisonStore(data, { coordinateProcesses: true })
+  const runtime = createPiRuntime({ ...options, workspaceSandbox, scanWorktree: scanComparisonWorktree,
+    createTestHooks: record => createPiTestHooks(() => scope(() => store.readMergeTestTargets()), record) })
+  const team = createPiTeam(runtime)
   const projectRegistry = createPiProjectRegistry(options.dataDir)
   const pendingNativePrompts = new Map<symbol, {sessionId: string; cwd: string}>()
-  const workingDirectory = {
-    get: (session) => runtime.observe(session.header.id).projections.values.workingDirectory,
-    set: (agent, cwd) => runtime.setDirectory(agent.session, cwd),
-  }
   const workspaceRegistry = {
     async list(): Promise<WorkbenchProject[]> {
       const [{ runs, projectWorktrees }, registered] = await Promise.all([store.read(), projectRegistry.list()])
@@ -80,17 +115,17 @@ export async function createHost(options, registerRoute) {
     },
     get archivedSessionIds() { return runtime.listSessions().filter((item) => item.archived).map((item) => item.id) },
   }
-  const tools = new Map()
-  const guards: Array<(execution: { agent: PiRuntimeAgent; name: string; arguments: unknown; callId: string; signal?: AbortSignal }) => string | undefined | Promise<string | undefined>> = []
-  const contexts: Array<{ text(context: {agent: PiRuntimeAgent}): string }> = []
+  const tools = new Map<string, PiTool>()
+  const guards: PiToolGuard[] = []
+  const contexts: PiSystemContext[] = []
   const toolHost = {
     tools: {
-      register: (tool) => tools.set(tool.name, tool),
-      guard: (guard) => guards.push(guard),
+      register: (tool: PiTool) => tools.set(tool.name, tool),
+      guard: (guard: PiToolGuard) => guards.push(guard),
     },
-    systemPrompt: { context: (context) => contexts.push(context) },
+    systemPrompt: { context: (context: PiSystemContext) => contexts.push(context) },
   }
-  async function guardTool(agent, name, callId, args, signal) {
+  async function guardTool(agent: PiRuntimeAgent, name: string, callId: string, args: unknown, signal?: AbortSignal) {
     signal?.throwIfAborted()
     const execution = { name, arguments: args, agent, callId, signal }
     for (const guard of guards) {
@@ -99,17 +134,18 @@ export async function createHost(options, registerRoute) {
     }
     return execution
   }
-  function executeTool(agent, name, callId, args, signal) {
+  function executeTool(agent: PiRuntimeAgent, name: string, callId: string, args: unknown, signal?: AbortSignal) {
     return scope(async () => {
       const tool = tools.get(name)
       if (!tool) throw new Error('Pi 工作台工具不可用')
       const execution = await guardTool(agent, name, callId, args, signal)
-      const result = await tool.execute(args, execution)
+      if (!args || typeof args !== 'object' || Array.isArray(args)) throw new Error('工作台工具需要对象参数')
+      const result = await tool.execute(args as Record<string, unknown>, execution)
       return { content: [{ type: 'text' as const, text: JSON.stringify(result) }], details: result }
     })
   }
   runtime.setTools((agent) => {
-    const configured = [...tools.values()].map((tool) => ({
+    const configured = [...tools.values()].map((tool): ToolDefinition => ({
       name: tool.name,
       label: tool.name,
       description: tool.description,
@@ -118,11 +154,11 @@ export async function createHost(options, registerRoute) {
     }))
     if (!workspaceSandbox || runtime.policy(agent.session).mode !== 'workspace-write') return configured
     const sandboxed = createWorkspaceWriteTools({
-      cwd: workingDirectory.get(agent.session),
+      cwd: runtime.observe(agent.session.header.id).projections.values.workingDirectory,
       workspaceRoot: agent.session.header.cwd,
       approve: (request, signal) => approvals.request(agent.session.id, request, signal),
     })
-    return [...configured, ...sandboxed.map((tool) => ({
+    return [...configured, ...sandboxed.map((tool: ToolDefinition): ToolDefinition => ({
       ...tool,
       async execute(callId, args, signal, update, ctx) {
         return scope(async () => {
@@ -132,7 +168,7 @@ export async function createHost(options, registerRoute) {
       },
     }))]
   })
-  const systemContext = (agent) => scope(async () => {
+  const systemContext = (agent: PiRuntimeAgent) => scope(async () => {
     const context = { agent }
     const contextText = await comparisonToolContext(comparisons, agent.session.id, agent.session.header.origin === 'subagent')
     return [...contexts.map(entry => entry.text(context)), contextText].filter(Boolean).join('\n\n')
@@ -149,12 +185,15 @@ export async function createHost(options, registerRoute) {
     sessionTitle: id => runtime.listSessions().find(row => row.id === id)?.title,
     workspaceChanges: runtime.workspaceChanges,
     requiresTrialSandbox: true,
+    enableSnapshotCleanup: true,
+    validateWorkbenchGitBeforeCreation: true,
+    manageProjectGitWorktrees: true,
     workbenchCleanupActions,
-    continueInheritedWorkbenchResult: true,
+    adoption: piWorkbenchAdoption,
   }, { store, native, validateModel: async model => { await runtime.requireModel(model) }, models: () => runtime.models() }))
-  const sessionDeletion = scope(() => createSessionDeletion(nativeDeletion, comparisons))
-  const workbenchDeletion = createWorkbenchSessionDeletion(nativeDeletion, comparisons)
-  const handlers = createComparisonHandlers(comparisons, { workbenchCleanupActions })
+  const sessionDeletion = createSessionDeletion(nativeDeletion, comparisons, data.paths.sessionDeletionDirectory)
+  const workbenchDeletion = createWorkbenchSessionDeletion(nativeDeletion, comparisons, data.paths.legacyPanesDirectory)
+  const handlers = createComparisonHandlers(comparisons, { workbenchCleanupActions, isolateNextRound: piWorkbenchAdoption.isolateNextRound })
   for (const [method, handler] of createSessionManagementHandlers(comparisons, sessionDeletion, workbenchDeletion)) {
     handlers.set(method, handler)
   }
@@ -167,7 +206,10 @@ export async function createHost(options, registerRoute) {
   })
   scope(() => {
     native.activateTools(toolHost)
-    for (const tool of createComparisonTools(comparisons)) toolHost.tools.register({ ...tool,
+    const comparisonTools: Array<Omit<PiTool, 'execute'> & {
+      execute(args: Record<string, unknown>, execution: WorkbenchToolExecution): unknown
+    }> = createComparisonTools(comparisons)
+    for (const tool of comparisonTools) toolHost.tools.register({ ...tool,
       execute: (args, execution) => tool.execute(args, {
         sessionId: execution.agent.session.id,
         events: execution.agent.session.snapshotEvents(),
@@ -176,7 +218,8 @@ export async function createHost(options, registerRoute) {
       }),
     })
     disposers.push(comparisons.activate())
-    disposers.push(registerRoute({ kind: 'prefix', path: WORKBENCH_API_PREFIX, handler: createWorkbenchHttpHandler(handlers) }))
+    disposers.push(registerRoute({ kind: 'prefix', path: WORKBENCH_API_PREFIX,
+      handler: createWorkbenchHttpHandler(handlers, {mapError: mapPiHostError}) }))
   })
   return {
     runtime,
@@ -198,13 +241,15 @@ export async function createHost(options, registerRoute) {
       try { return await comparisons.withWorktreeContinuation(cwd, send, true) }
       finally { pendingNativePrompts.delete(token) }
     },
-    executeLiveTool(id, name, callId, args, signal) {
-      if (runtime.connectionState(id) !== 'connected') throw new Error('Pi 当前会话未连接')
-      return executeTool(runtime.get(id), name, callId, args, signal)
+    executeLiveTool(id: string, name: string, callId: string, args: unknown, signal?: AbortSignal) {
+      const agent = runtime.connectionState(id) === 'connected' ? runtime.get(id) : undefined
+      if (!agent) throw new Error('Pi 当前会话未连接')
+      return executeTool(agent, name, callId, args, signal)
     },
-    liveSystemContext(id) {
-      if (runtime.connectionState(id) !== 'connected') return ''
-      return systemContext(runtime.get(id))
+    liveSystemContext(id: string) {
+      const agent = runtime.connectionState(id) === 'connected' ? runtime.get(id) : undefined
+      if (!agent) return ''
+      return systemContext(agent)
     },
     async close() {
       approvals.close()

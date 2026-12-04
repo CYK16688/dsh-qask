@@ -1,4 +1,4 @@
-import { workbenchDataHome } from './data-home.js'
+import { workbenchDataPaths } from './data-home.js'
 import { platformName } from './platform.js'
 import { createHash, randomUUID } from 'node:crypto'
 import {
@@ -186,7 +186,7 @@ async function prospectiveRealpath(path: string): Promise<string> {
 }
 
 function configuredStore(): string {
-  return resolve(workbenchDataHome(), 'plugin-data', 'dsh-multipane', 'comparison')
+  return workbenchDataPaths().snapshotVault
 }
 
 async function privateStore(sourceRoot: string): Promise<string> {
@@ -369,6 +369,12 @@ async function readSourceFile(root: string, path: string, {absolute, stat: befor
   } finally {
     await file.close()
   }
+}
+
+export async function readWorkbenchFile(root: string, path: string) {
+  validatePath(path)
+  const located = await locateSourceFile(root, path)
+  return located && readSourceFile(root, path, located)
 }
 
 async function* readSourceFiles(root: string, paths: readonly string[]) {

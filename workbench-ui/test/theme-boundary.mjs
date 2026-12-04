@@ -1,29 +1,65 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { readFile, readdir } from 'node:fs/promises'
+import { existsSync } from 'node:fs'
+import { readFile } from 'node:fs/promises'
+import { join } from 'node:path'
+import {
+  hostModuleFiles, hostPlugins, importsFrom, moduleReferences, sourceFiles, typescriptForBoundaryTests, ui,
+} from '../../workbench-core/test/support/module-boundaries.mjs'
 
-const read = path => readFile(new URL(path, import.meta.url), 'utf8')
-const files = await readdir(new URL('../src/', import.meta.url))
-const shared = (await Promise.all(files.map(name => read('../src/' + name)))).join('\n')
-const styles = (await Promise.all(files.filter(name => name.endsWith('.css')).map(name => read('../src/' + name)))).join('\n')
-const dsh = await read('../../dsh-plugin/src/theme.css')
-const pi = await read('../../pi-plugin/theme.css')
+function withoutComments(css) {
+  return css.replace(/\/\*[\s\S]*?\*\//g, '')
+}
 
-test('shared UI does not depend on a DSH implementation or theme', () => {
-  assert.doesNotMatch(shared, /(?:from|import\s*\()\s*['"][^'"]*dsh-plugin/)
-  assert.doesNotMatch(shared, /--dsw-|--dsh-|dshDesktop/)
-  assert.doesNotMatch(pi, /--dsw-|--dsh-|dsh-plugin/)
-  assert.match(dsh, /--dsw-/)
-})
+function references(css) {
+  return [...css.matchAll(/var\(\s*(--[\w-]+)/g)].map(match => match[1])
+}
 
-test('both themes supply all shared appearance tokens', () => {
-  const required = new Set([...styles.matchAll(/var\((--qask-[\w-]+)/g)].map(match => match[1]))
-  // Grid columns and rows are passed by the component, the rest must resolve
-  // from shared layout declarations or the selected host theme.
-  required.delete('--qask-columns')
-  required.delete('--qask-rows')
-  for (const [host, theme] of [['DSH', dsh], ['Pi', pi]]) {
-    const declared = new Set([...`${styles}\n${theme}`.matchAll(/(--qask-[\w-]+)\s*:/g)].map(match => match[1]))
-    for (const token of required) assert.ok(declared.has(token), `${host} does not resolve ${token}`)
+function declarations(css) {
+  return [...css.matchAll(/(--[\w-]+)\s*:/g)].map(match => match[1])
+}
+
+const inline = new Set(['--qask-columns', '--qask-rows', '--comparison-columns', '--diff-matrix-columns'])
+
+test('shared UI supplies its own layout variables and injects host appearance via --qask-*', async () => {
+  for (const file of await sourceFiles(ui)) {
+    assert.doesNotMatch(await readFile(file, 'utf8'), /\bdshDesktop\b/, file)
+  }
+  const styles = await sharedStyles()
+  const local = new Set(declarations(styles))
+  for (const token of new Set(references(styles))) {
+    assert.ok(token.startsWith('--qask-') || local.has(token) || inline.has(token),
+      'shared UI reads an undeclared host token ' + token)
   }
 })
+
+test('each plugin using the shared UI supplies the appearance contract', async () => {
+  const hosts = await hostPlugins()
+  assert.ok(hosts.length, 'No host plugin found')
+  const styles = await sharedStyles()
+  const ts = await typescriptForBoundaryTests()
+  for (const { name, directory } of hosts) {
+    const themes = [join(directory, 'theme.css'), join(directory, 'src', 'theme.css')].filter(existsSync)
+    if (!themes.length && !await importsSharedUi(ts, directory)) continue
+    assert.equal(themes.length, 1, name + ' must provide a single theme.css in its root or src when it uses the shared UI')
+    const theme = withoutComments(await readFile(themes[0], 'utf8'))
+    const available = new Set([...declarations(styles), ...declarations(theme), ...inline])
+    const required = new Set([...references(styles), ...references(theme)].filter(token => token.startsWith('--qask-')))
+    const missing = [...required].filter(token => !available.has(token)).sort()
+    assert.deepEqual(missing, [], name + ' has unresolved appearance tokens: ' + missing.join(', '))
+  }
+})
+
+async function importsSharedUi(ts, directory) {
+  for (const file of await hostModuleFiles(directory)) {
+    const source = await readFile(file, 'utf8')
+    if (moduleReferences(ts, file, source).some(({ specifier }) => importsFrom(file, specifier, ui))) return true
+  }
+  return false
+}
+
+async function sharedStyles() {
+  const shared = await sourceFiles(ui, /\.css$/)
+  assert.ok(shared.length, 'No shared UI styles found')
+  return withoutComments((await Promise.all(shared.map(file => readFile(file, 'utf8')))).join('\n'))
+}

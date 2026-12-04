@@ -5,7 +5,7 @@ import {dirname, join} from 'node:path'
 import {test} from 'node:test'
 import {ComparisonService} from '../lib/comparison.js'
 import {ComparisonStore} from '../lib/comparison-store.js'
-import {withWorkbenchDataHome} from '../lib/data-home.js'
+import {dshWorkbenchData} from '../lib/workbench-data.js'
 import {storePath} from '../lib/store.js'
 
 const date = '2026-11-12T07:00:00Z'
@@ -19,7 +19,7 @@ const route = (id, sessionId, cwd, reply) => {
 test('permanent removal clears transcript copies and legacy workbench references without touching outputs', async t => {
   const root = await mkdtemp(join(tmpdir(), 'qask-delete-session-'))
   t.after(() => rm(root, {recursive: true, force: true}))
-  await withWorkbenchDataHome(join(root, 'dsh'), async () => {
+  await dshWorkbenchData(join(root, 'dsh')).run(async () => {
     const cwd = join(root, 'project')
     const mainline = route('mainline', 'source', cwd, 'exclusive mainline reply')
     const candidate = route('candidate', 'candidate', join(root, 'worktree'), 'candidate reply')
@@ -99,7 +99,7 @@ test('permanent removal clears transcript copies and legacy workbench references
 test('malformed retired records preserve recognizable links without blocking unrelated session removal', async t => {
   const root = await mkdtemp(join(tmpdir(), 'qask-malformed-legacy-'))
   t.after(() => rm(root, {recursive: true, force: true}))
-  await withWorkbenchDataHome(join(root, 'dsh'), async () => {
+  await dshWorkbenchData(join(root, 'dsh')).run(async () => {
     const service = new ComparisonService({}, {store: new ComparisonStore(join(root, 'state')), native: {}})
     const broken = storePath(root, 'old-hub')
     const unsupported = storePath(root, 'another-hub')
@@ -124,7 +124,7 @@ test('malformed retired records preserve recognizable links without blocking unr
 test('removing an unselected predecessor preserves the adopted mainline and clears only its undo link', async t => {
   const root = await mkdtemp(join(tmpdir(), 'qask-delete-predecessor-'))
   t.after(() => rm(root, {recursive: true, force: true}))
-  await withWorkbenchDataHome(join(root, 'dsh'), async () => {
+  await dshWorkbenchData(join(root, 'dsh')).run(async () => {
     const store = new ComparisonStore(join(root, 'state'))
     const service = new ComparisonService({}, {store, native: {allowComparisonSource() {}}})
     const mainline = route('mainline', 'source', join(root, 'project'), 'mainline history')

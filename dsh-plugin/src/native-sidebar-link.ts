@@ -19,17 +19,18 @@ export function createNativeSidebarLink(ctx: any, selectSession: (sessionId: str
     pending = undefined
   }
 
-  function afterSelection(sessionId: string, run: () => void): void {
+  function afterSelection(sessionId: string, run: () => void, revealSession = false): boolean {
     cancel()
     const sidebar = ctx.get?.('sidebarRight')
     const notify = () => ctx.get?.('contextMenus')?.notify?.(translateMessage('无法打开原生侧边栏。'))
     if (!sessionId || typeof sidebar?.mounted?.getSnapshot !== 'function') {
       notify()
-      return
+      return false
     }
 
     const request: NonNullable<typeof pending> = {}
     const deadline = Date.now() + mountWait
+    let sawSelection = false
     pending = request
 
     function fail(): void {
@@ -41,7 +42,10 @@ export function createNativeSidebarLink(ctx: any, selectSession: (sessionId: str
     function check(): void {
       if (pending !== request) return
       // `mounted` publishes before React adopts the Session's sidebar store.
-      if (sidebar.mounted.getSnapshot() === sessionId && hasNativeSidebarSeat(sessionId)) {
+      const selected = sidebar.mounted.getSnapshot() === sessionId
+      if (sawSelection && !selected) { cancel(); return }
+      sawSelection = selected
+      if (selected && hasNativeSidebarSeat(sessionId)) {
         cancel()
         try { run() } catch { notify() }
         return
@@ -51,9 +55,14 @@ export function createNativeSidebarLink(ctx: any, selectSession: (sessionId: str
     }
 
     try {
-      if (sidebar.mounted.getSnapshot() !== sessionId && !selectSession(sessionId)) { fail(); return }
-    } catch { fail(); return }
+      if ((revealSession || sidebar.mounted.getSnapshot() !== sessionId) && !selectSession(sessionId)) {
+        fail()
+        return false
+      }
+      sawSelection = sidebar.mounted.getSnapshot() === sessionId
+    } catch { fail(); return false }
     if (pending === request) request.timer = setTimeout(check, 0)
+    return true
   }
 
   return { afterSelection, cancel }

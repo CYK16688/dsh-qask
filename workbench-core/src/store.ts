@@ -1,4 +1,3 @@
-import { workbenchDataHome } from './data-home.js'
 import { createHash, randomUUID } from 'node:crypto'
 import { realpathSync } from 'node:fs'
 import { readFile, readdir, rename, rm, unlink, writeFile } from 'node:fs/promises'
@@ -18,10 +17,9 @@ interface PanesFile {
   broadcasts?: BroadcastBatch[]
 }
 
-export function storePath(workspace: string, hubSessionId: string): string {
+export function storePath(root: string, workspace: string, hubSessionId: string): string {
   const key = createHash('sha256').update(realpathSync.native(workspace)).digest('hex')
-  const dshHome = workbenchDataHome()
-  return resolve(dshHome, 'plugin-data', 'dsh-multipane', key, `${hubSessionId}.json`)
+  return resolve(root, key, `${hubSessionId}.json`)
 }
 
 function parsePanes(raw: string, hubSessionId: string): PanesFile | undefined {
@@ -61,8 +59,8 @@ async function readPrivateState(path: string, hubSessionId: string): Promise<Pan
 const writes = new Map<string, Promise<void>>()
 
 /** Enumerate host-private records used by the reference checks. */
-async function ordinaryWorkbenchFiles(): Promise<string[]> {
-  const root = join(workbenchDataHome(), 'plugin-data', 'dsh-multipane')
+async function ordinaryWorkbenchFiles(root: string | undefined): Promise<string[]> {
+  if (!root) return []
   const folders = await readdir(root, {withFileTypes: true}).catch((error: NodeJS.ErrnoException) => {
     if (error.code === 'ENOENT') return []
     throw error
@@ -91,11 +89,11 @@ function withoutSession(file: PanesFile, sessionId: string): boolean {
   return true
 }
 
-export async function panesSessionRemovalImpact(sessionId: string): Promise<{directories: string[]; workbenchCount: number}> {
+export async function panesSessionRemovalImpact(root: string | undefined, sessionId: string): Promise<{directories: string[]; workbenchCount: number}> {
   const directories = new Set<string>()
   const serializedSessionId = JSON.stringify(sessionId)
   let workbenchCount = 0
-  for (const path of await ordinaryWorkbenchFiles()) {
+  for (const path of await ordinaryWorkbenchFiles(root)) {
     await writes.get(path)
     const hubSessionId = basename(path, '.json')
     const file = await readPrivateState(path, hubSessionId)
@@ -115,8 +113,8 @@ export async function panesSessionRemovalImpact(sessionId: string): Promise<{dir
   return {directories: [...directories], workbenchCount}
 }
 
-export async function forgetPanesSession(sessionId: string): Promise<void> {
-  for (const path of await ordinaryWorkbenchFiles()) {
+export async function forgetPanesSession(root: string | undefined, sessionId: string): Promise<void> {
+  for (const path of await ordinaryWorkbenchFiles(root)) {
     await serializePanesWrite(path, async () => {
       const file = await readPrivateState(path, basename(path, '.json'))
       if (!file || typeof file === 'string' || !withoutSession(file, sessionId)) return

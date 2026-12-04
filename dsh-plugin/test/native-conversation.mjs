@@ -40,7 +40,12 @@ const sessions = {
 }
 
 const factoryCalls = []
-const NativeConversation = createNativeConversation(React, sessions)
+const preserved = []
+const NativeConversation = createNativeConversation(React, sessions, undefined, undefined, id => {
+  assert.equal(leases.findLast(lease => lease.sessionId === id).released, 0)
+  preserved.push(id)
+  return true
+})
 const SessionProvider = () => null
 const renderFactorySlot = (...args) => {
   factoryCalls.push(args)
@@ -86,12 +91,14 @@ assert.deepEqual(factoryCalls[0], [
 ])
 
 first.unmount()
+assert.deepEqual(preserved, [])
 leases[0].resolve()
 await Promise.resolve()
 assert.equal(leases[0].released, 1)
 assert.equal(leases[1].released, 0)
 assert.equal(factoryCalls.length, 1)
 second.unmount()
+assert.deepEqual(preserved, ['second'])
 assert.equal(leases[1].released, 1)
 
 const retry = mount('retry')
@@ -111,8 +118,9 @@ assert.equal(leases[3].released, 1)
 const nativeDefault = { provider: 'provider', model: 'default' }
 let selected
 const baseState = { current: nativeDefault, routable: true, retainedEffort: 'High' }
+const storeMethods = { subscribe: () => () => {}, update() {}, set() {} }
 const directory = {
-  store: { getSnapshot: () => baseState },
+  store: { ...storeMethods, getSnapshot: () => baseState },
   projected: { getSnapshot: () => ({ next: selected }) },
   sessions: { selectModel: () => assert.fail('scoped selection must use the comparison endpoint') },
 }
@@ -144,6 +152,37 @@ assert.equal(directory.store, originalStore)
 assert.equal(directory.sessions, originalSessions)
 assert.deepEqual(baseState, { current: nativeDefault, routable: true, retainedEffort: 'High' })
 
+let rejectsSessionPatch = true
+const patchedTarget = {store: originalStore, sessions: originalSessions, projected: directory.projected}
+const incompatible = new Proxy(patchedTarget, {
+  defineProperty(target, key, descriptor) {
+    return !(key === 'sessions' && rejectsSessionPatch) && Reflect.defineProperty(target, key, descriptor)
+  },
+})
+let recoveredReady = 0
+const RecoverableConversation = createNativeConversation(React, sessions, {
+  directoryFor: () => incompatible,
+  selectModel: async () => {},
+})
+const degraded = mount('layout-degraded', RecoverableConversation, {layoutManaged: true, onReady: () => { recoveredReady++ }})
+leases.at(-1).resolve()
+await Promise.resolve()
+const degradedTree = degraded.render()
+assert.equal(degradedTree.props['data-multipane-history-only'], true)
+assert.equal(degradedTree.children[0].type, SessionProvider, 'the native transcript stays mounted')
+assert.equal(recoveredReady, 0, 'an unavailable model does not trigger pending composer actions')
+assert.equal(patchedTarget.store, originalStore, 'a failed second property patch rolls back the first')
+assert.equal(patchedTarget.sessions, originalSessions)
+rejectsSessionPatch = false
+degradedTree.children[1].children[1].props.onClick()
+degraded.render()
+leases.at(-1).resolve()
+await Promise.resolve()
+assert.equal(degraded.render().props['data-multipane-history-only'], undefined)
+assert.equal(recoveredReady, 1)
+degraded.unmount()
+assert.equal(patchedTarget.store, originalStore)
+
 console.log('native conversation scopes, retain/release and fallback OK')
 
 // Forked task history contains a model, but only the child's suffix selects its model.
@@ -151,7 +190,7 @@ let ownTaskModel
 let rejectSelection = false
 const sourceSnapshot = { current: nativeDefault, routable: true, retainedEffort: 'High' }
 const taskDirectory = {
-  store: { getSnapshot: () => sourceSnapshot, subscribe: () => () => {} },
+  store: { ...storeMethods, getSnapshot: () => sourceSnapshot },
   projected: { getSnapshot: () => ({ next: nativeDefault }) },
   sessions: { selectModel: () => assert.fail('managed tasks select through their scoped endpoint') },
 }
@@ -172,6 +211,17 @@ const TaskConversation = createNativeConversation(React, sessions, {
     ownTaskModel = selection
   },
 })
+const archivedTask = mount('archived-task', TaskConversation, {
+  taskModelManaged: true, historyOnly: true, onReady: () => assert.fail('read-only history has no ready composer'),
+})
+leases.at(-1).resolve()
+await new Promise(setImmediate)
+const archivedTaskView = archivedTask.render()
+assert.equal(taskLookupStarted, false, 'read-only history skips the task model lookup')
+assert.equal(archivedTaskView.props['data-multipane-native-conversation'], 'archived-task')
+assert.equal(archivedTaskView.props['data-multipane-history-only'], true)
+assert.equal(taskDirectory.store, taskStore)
+archivedTask.unmount()
 const taskPane = mount('task-child', TaskConversation, { taskModelManaged: true })
 await Promise.resolve()
 assert.equal(taskLookupStarted, true, 'task model lookup starts without waiting for the conversation reference')
@@ -215,6 +265,58 @@ assert.equal(taskDirectory.store, taskStore)
 assert.equal(taskDirectory.sessions, taskSessions)
 oldTask.unmount()
 
+// A slow or stale model response cannot evict history or enable the wrong picker.
+const originalSetTimeout = globalThis.setTimeout
+const originalClearTimeout = globalThis.clearTimeout
+const timeouts = new Map()
+globalThis.setTimeout = (callback, delay) => {
+  const id = Symbol()
+  timeouts.set(id, {callback, delay})
+  return id
+}
+globalThis.clearTimeout = id => { timeouts.delete(id) }
+try {
+  const lookups = []
+  let slowReady = 0
+  const SlowConversation = createNativeConversation(React, sessions, {
+    directoryFor: () => taskDirectory,
+    selectModel: () => assert.fail('not layout'),
+    readTaskModel(_id, signal) {
+      return new Promise(resolve => lookups.push({resolve, signal}))
+    },
+    selectTaskModel: () => assert.fail('no selection during the model lookup'),
+  })
+  const slow = mount('slow-task', SlowConversation, { taskModelManaged: true, onReady: () => { slowReady++ } })
+  const reference = leases.at(-1)
+  reference.resolve()
+  await new Promise(setImmediate)
+  assert.equal(slow.render().props['data-multipane-history-only'], true)
+  assert.equal(slow.render().children[0].props.session, reference)
+  assert.deepEqual([...timeouts.values()].map(x => x.delay), [35_000], 'retention deadline ended when history was ready')
+  const [modelDeadline] = timeouts.values()
+  modelDeadline.callback()
+  assert.equal(lookups[0].signal.aborted, true)
+  assert.equal(reference.released, 0)
+  assert.equal(slowReady, 0)
+  slow.render().children[1].children[1].props.onClick()
+  await new Promise(setImmediate)
+  lookups[0].resolve({ managed: true, model: nativeDefault })
+  await new Promise(setImmediate)
+  assert.equal(slow.render().props['data-multipane-history-only'], true)
+  assert.equal(taskDirectory.store, taskStore)
+  lookups[1].resolve({ managed: true, model: ownSelection })
+  await new Promise(setImmediate)
+  assert.equal(slow.render().props['data-multipane-history-only'], undefined)
+  assert.equal(slowReady, 1)
+  assert.equal(leases.at(-1), reference)
+  assert.deepEqual(taskDirectory.store.getSnapshot().current, ownSelection)
+  slow.unmount()
+  assert.equal(reference.released, 1)
+} finally {
+  globalThis.setTimeout = originalSetTimeout
+  globalThis.clearTimeout = originalClearTimeout
+}
+
 // Execute the installed host's actual select() implementation against the adapter.
 // It must settle both pending state and the menu's result.ok close contract.
 let fixtureState = { current: nativeDefault, routable: true, status: 'ready', pending: null, error: null }
@@ -226,6 +328,7 @@ const fixtureDirectory = {
   store: {
     getSnapshot: () => fixtureState,
     update(change) { const next = { ...fixtureState }; change(next); fixtureState = next },
+    set(snapshot) { fixtureState = snapshot },
     subscribe: () => () => {},
   },
   projected: { getSnapshot: () => ({ next: nativeDefault }) },

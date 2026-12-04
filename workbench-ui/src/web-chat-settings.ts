@@ -12,6 +12,10 @@ function siteName(url: string): string {
   return new (globalThis as any).URL(url).hostname
 }
 
+function defaultWebChatSettings(layout: Layout = 'dual'): WebChatSettings {
+  return { layout, sites: webChatPresets.map(site => ({ ...site, id: `preset-${siteName(site.url)}` })) }
+}
+
 export function readWebChatSettings(): WebChatSettings {
   try {
     const saved = JSON.parse(browserStorage()?.getItem(storageKey) ?? 'null')
@@ -30,9 +34,11 @@ export function readWebChatSettings(): WebChatSettings {
         const url = browserLink(value)
         if (url) sites.push({ id: `legacy-${index}`, url, name: siteName(url) })
       }
+    } else {
+      return defaultWebChatSettings(layout)
     }
     return { layout, sites }
-  } catch { return { layout: 'dual', sites: [] } }
+  } catch { return defaultWebChatSettings() }
 }
 
 export function saveWebChatSettings(change: Partial<WebChatSettings>): WebChatSettings {

@@ -1,8 +1,7 @@
 import assert from 'node:assert/strict'
-import { mkdtemp, rm, writeFile } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
+import { writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
-import { test } from 'node:test'
+import { fixtureRoot, testWithWorkbenchData as test } from './fixtures/workbench-data.mjs'
 import { ComparisonService } from '../lib/comparison.js'
 import { ComparisonStore } from '../lib/comparison-store.js'
 import { registerComparisonTools } from '../lib/comparison-tools.js'
@@ -15,6 +14,7 @@ const models = [
 ]
 
 function register(service) {
+  const comparisons = service.store ? service : { ...service, store: new ComparisonStore() }
   const registered = new Map()
   const options = new Map()
   const contexts = new Map()
@@ -28,7 +28,7 @@ function register(service) {
   registerComparisonTools({
     get: (name) => services[name],
     on: (name, listener) => listeners.set(name, listener),
-  }, service)
+  }, comparisons)
   assert.deepEqual([...registered.keys()], ['start_comparison', 'get_comparison'])
   return {
     start: registered.get('start_comparison'), get: registered.get('get_comparison'), contexts, listeners,
@@ -51,6 +51,35 @@ function execution(id = sourceId, events = activeEvents(), callId = 'call-id') {
   return { agent: { session: { header: { id }, snapshotEvents: () => events } },
     callId, signal: new AbortController().signal }
 }
+
+test('Cordis tools-only scopes register without optional prompt and workspace services', () => {
+  const strictScope = (services = {}) => new Proxy({
+    get: name => services[name],
+    effect() {},
+    on() {},
+  }, {
+    get(target, key, receiver) {
+      if (Reflect.has(target, key)) return Reflect.get(target, key, receiver)
+      throw new Error(`cannot get property "${String(key)}" without inject`)
+    },
+  })
+  const nativeService = new ComparisonService(strictScope(), {validateModel: async () => {}})
+  assert.deepEqual(nativeService.host.listProjects(), [])
+  assert.equal(nativeService.host.archivedSessionIds(), undefined)
+  assert.equal(nativeService.host.sessionTitle('session-source'), undefined)
+  assert.equal(nativeService.host.workspaceChanges, undefined)
+  assert.equal(nativeService.native.capabilities().plan, false)
+  const names = []
+  let guards = 0
+  const scope = strictScope({tools: {
+    guard() { guards += 1 },
+    register(tool) { names.push(tool.name) },
+  }})
+  registerComparisonTools(scope, nativeService)
+  assert.equal(guards, 1)
+  assert.deepEqual(names, ['start_comparison', 'get_comparison'])
+  assert.equal(nativeService.native.capabilities().plan, false, 'missing prompt preserves the capability gate')
+})
 
 test('tool source and deduplication key come from the current durable user request', async () => {
   const starts = []
@@ -125,8 +154,7 @@ test('native child delegation cannot authorize comparison while an ordinary fork
 })
 
 test('registered start honors real stored settings, preset choice, and candidate recursion rules', async (t) => {
-  const directory = await mkdtemp(join(tmpdir(), 'qask-comparison-tools-'))
-  t.after(() => rm(directory, { recursive: true, force: true }))
+  const directory = fixtureRoot(t)
   const store = new ComparisonStore(directory)
   const observed = []
   const native = {
@@ -220,8 +248,7 @@ test('query presents bounded source-owned result material and excludes unrelated
 })
 
 test('DSH admits comparison tools per model step without injecting saved presets into the prompt', async (t) => {
-  const directory = await mkdtemp(join(tmpdir(), 'qask-comparison-tool-access-'))
-  t.after(() => rm(directory, { recursive: true, force: true }))
+  const directory = fixtureRoot(t)
   const store = new ComparisonStore(directory)
   const native = {
     activateTools() {},
@@ -301,8 +328,7 @@ test('DSH admits comparison tools per model step without injecting saved presets
 })
 
 test('DSH resolves a unique presetName to its saved ID and rejects missing or ambiguous names before start', async (t) => {
-  const directory = await mkdtemp(join(tmpdir(), 'qask-comparison-preset-name-'))
-  t.after(() => rm(directory, { recursive: true, force: true }))
+  const directory = fixtureRoot(t)
   const store = new ComparisonStore(directory)
   const calls = []
   const native = { activateTools() {}, canCreateWorkbench: () => true }

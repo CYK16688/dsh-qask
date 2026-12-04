@@ -366,6 +366,19 @@
 }
 .dsh-comparison__workbench-notice > .dsh-multipane__actions { margin-inline-start: auto; }
 
+.dsh-comparison__round-progress {
+  display: flex;
+  flex: none;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+  padding: 4px 12px;
+  border-block-end: 1px solid var(--qask-line);
+  font: var(--qask-font-small);
+}
+.dsh-comparison__round-progress > span { overflow-wrap: anywhere; }
+.dsh-comparison__round-progress > progress { inline-size: 5em; block-size: 0.5em; accent-color: var(--qask-accent); }
+
 /* The window's effective write permission, shown as a fact (not a control). */
 .dsh-comparison__pane-permission {
   display: inline-flex;
@@ -604,14 +617,6 @@
 }
 .dsh-comparison__worktree .dsh-comparison__git-count[data-conflict='true'] { color: var(--qask-danger); }
 .dsh-comparison__git-details { padding: 6px 8px; color: var(--qask-muted); }
-.dsh-comparison__git-details ul {
-  list-style: none;
-  padding: 0;
-  margin: 5px 0 0;
-}
-.dsh-comparison__git-details li { display: flex; justify-content: space-between; gap: 8px; }
-.dsh-comparison__git-details li code { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.dsh-comparison__git-details li small { flex: none; }
 .dsh-comparison__worktree-feedback {
   margin: 6px 8px;
 }
@@ -1020,11 +1025,6 @@ dialog.dsh-comparison__settings-modal::backdrop { background: var(--qask-backdro
   border: 1px solid var(--qask-line);
   border-radius: var(--qask-radius);
 }
-.dsh-comparison__slot--worktree > .dsh-comparison__worktree {
-  grid-column: 1 / -1;
-  max-width: min(100%, 170px);
-}
-
 .dsh-comparison__child-tasks {
   min-width: 0;
   max-width: 100%;
@@ -1277,6 +1277,25 @@ dialog.dsh-comparison__settings-modal::backdrop { background: var(--qask-backdro
   padding: 6px 10px;
   border-block-end: 1px solid var(--qask-line);
   font-size: 12px;
+}
+.dsh-comparison__released-worktree {
+  display: flex;
+  flex: none;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin: auto 8px 8px;
+  padding: 8px 10px;
+  border: 1px solid var(--qask-line);
+  border-radius: var(--qask-radius);
+  background: var(--qask-surface);
+  color: var(--qask-muted);
+  overflow-wrap: anywhere;
+}
+.dsh-comparison__released-worktree > [role='alert'] {
+  flex-basis: 100%;
+  color: var(--qask-danger);
 }
 .dsh-comparison__results-heading .dsh-comparison__mainline-notice {
   padding: 8px 10px;

@@ -74,6 +74,18 @@ test('a newer link supersedes a pending selection and leaving the workbench canc
   assert.deepEqual(helper.notices, [])
 })
 
+test('navigating away during a changes review cancels it even when the earlier session reopens', t => {
+  const helper = fixture(t, 'candidate')
+  assert.equal(helper.afterSelection('candidate', () => assert.fail('stale changes review'), true), true)
+  assert.deepEqual(helper.selected, ['candidate'], 'review enters the native session from the embedded workbench')
+  helper.publish('main')
+  t.mock.timers.tick(0)
+  helper.publish('candidate')
+  helper.render({id: 'candidate'})
+  t.mock.timers.tick(3_001)
+  assert.deepEqual(helper.notices, [])
+})
+
 test('an already selected native session runs on a fresh turn without navigating', t => {
   const helper = fixture(t, 'current')
   helper.render({ id: 'current' })

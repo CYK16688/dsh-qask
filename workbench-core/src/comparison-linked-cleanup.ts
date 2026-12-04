@@ -137,9 +137,30 @@ interface DismissBranchProof extends LinkedWorktreeBranchProof {
 /** Other windows may share the same occupancy checks within a read-only preview. */
 export function createDismissBranchCheckoutCheck(read: () => ReturnType<typeof registeredCheckouts>) {
   const operations = new Map<string, Promise<void>>()
-  const checkOperations = async (checkout: string) => {
+  let linkedGitDirs: Promise<Map<string, string>> | undefined
+  async function readLinkedGitDirs(primary: string) {
+    const directory = await comparisonStorageGit(primary, ['rev-parse', '--path-format=absolute', '--git-path', 'worktrees'])
+    const byCheckout = new Map<string, string>()
+    for (const entry of await readdir(directory, {withFileTypes: true})) {
+      if (!entry.isDirectory() && !entry.isSymbolicLink()) continue
+      const gitDir = join(directory, entry.name)
+      const backlink = await readFile(join(gitDir, 'gitdir'), 'utf8').catch(error => {
+        if (!isAbsent(error)) throw error
+      })
+      if (!backlink) continue
+      const checkout = dirname(resolve(gitDir, backlink.replace(/\n$/, '')))
+      if (byCheckout.has(checkout)) throw new Error('无法核对 Git 工作树登记，会保留分支。')
+      byCheckout.set(checkout, gitDir)
+    }
+    return byCheckout
+  }
+  async function checkOperations(checkout: string, prunable: boolean, primary: string) {
+    // Git keeps the operation state even when the checkout directory disappears.
+    const gitDir = prunable
+      ? (await (linkedGitDirs ??= readLinkedGitDirs(primary))).get(checkout)
+      : await comparisonStorageGit(checkout, ['rev-parse', '--absolute-git-dir'])
+    if (!gitDir) throw new Error('无法核对 Git 工作树登记，会保留分支。')
     // Rebase, bisect and sequencer operations may reserve a ref with a detached HEAD.
-    const gitDir = await comparisonStorageGit(checkout, ['rev-parse', '--absolute-git-dir'])
     if ((await Promise.all(['rebase-apply', 'rebase-merge', 'BISECT_START', 'sequencer']
       .map(name => exists(join(gitDir, name))))).some(Boolean)) {
       throw new Error('其他工作树正在进行 Git 操作，无法核对分支占用。')
@@ -148,15 +169,15 @@ export function createDismissBranchCheckoutCheck(read: () => ReturnType<typeof r
   return async (ref: string, path?: string) => {
     const entries = await read()
     const checkedOut = entries.filter(tree => tree.ref === ref)
-    if (path ? checkedOut.length !== 1 || checkedOut[0].path !== path : checkedOut.length) {
+    if (path ? checkedOut.length !== 1 || checkedOut[0].path !== path || checkedOut[0].prunable : checkedOut.length) {
       throw new Error('此分支的检出目录已变化，会保留分支。')
     }
     const others = entries.filter(tree => tree.path !== path && !tree.bare)
     for (let offset = 0; offset < others.length; offset += 4) {
-      await Promise.all(others.slice(offset, offset + 4).map(({path}) => {
+      await Promise.all(others.slice(offset, offset + 4).map(({path, prunable}) => {
         const existing = operations.get(path)
         if (existing) return existing
-        const checking = checkOperations(path)
+        const checking = checkOperations(path, prunable, entries[0].path)
         operations.set(path, checking)
         return checking
       }))

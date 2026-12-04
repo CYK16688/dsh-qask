@@ -21,7 +21,7 @@ export function Approvals() {
     try {
       await value('api/approval/decide', { id, approved })
       setRequests((current) => current.filter((request) => request.id !== id))
-    } catch (error) { setError(error.message) }
+    } catch (error) { setError(error instanceof Error ? error.message : String(error)) }
     finally { setPending('') }
   }
   if (!requests.length && !error) return null

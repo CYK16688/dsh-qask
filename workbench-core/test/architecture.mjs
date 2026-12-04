@@ -1,26 +1,37 @@
 import assert from 'node:assert/strict'
-import { readFile, readdir } from 'node:fs/promises'
+import { readFile } from 'node:fs/promises'
+import { relative } from 'node:path'
 import { test } from 'node:test'
-const root = new URL('../../', import.meta.url)
-async function sources(directory) {
-  const base = new URL(directory + '/', root)
-  return Promise.all((await readdir(base)).filter(name => /\.(?:ts|tsx)$/.test(name))
-    .map(async name => [name, await readFile(new URL(name, base), 'utf8')]))
-}
-test('shared core never imports a host or UI and receives host operations explicitly', async () => {
-  for (const [name, source] of await sources('workbench-core/src')) {
-    assert.doesNotMatch(source, /(?:from|import\s*\()\s*['"][^'"]*(?:dsh-plugin|pi-plugin|workbench-adapters|workbench-ui)/, name)
-    assert.doesNotMatch(source, /(?:ctx|scope)\.get\??\./, name)
+import { core, hostImportAllowed, hostModuleFiles, hostPlugins, moduleReferences, root, sourceFiles, typescriptForBoundaryTests } from './support/module-boundaries.mjs'
+
+test('shared core receives host operations explicitly', async () => {
+  for (const file of await sourceFiles(core)) {
+    assert.doesNotMatch(await readFile(file, 'utf8'), /\b(?:ctx|scope)\.get(?:\?\.)?\s*\(/, relative(root, file))
   }
 })
-test('Pi owns its adapter and build without DSH implementation or theme imports', async () => {
-  for (const [name, source] of await sources('pi-plugin/src')) {
-    assert.doesNotMatch(source, /(?:from|import\s*\()\s*['"][^'"]*dsh-plugin/, name)
+
+test('each plugin owns its source and build independently of other host adapters', async () => {
+  const ts = await typescriptForBoundaryTests()
+  const hosts = await hostPlugins()
+  assert.ok(hosts.length, 'No host plugin found')
+  const problems = []
+  for (const host of hosts) {
+    const siblings = hosts.filter(candidate => candidate !== host)
+    for (const file of await hostModuleFiles(host.directory)) {
+      const source = await readFile(file, 'utf8')
+      for (const { specifier, line } of moduleReferences(ts, file, source)) {
+        if (!hostImportAllowed(file, specifier, host, siblings)) {
+          problems.push(relative(root, file) + ':' + line + ' cannot import ' + specifier)
+        }
+      }
+    }
   }
-  const build = await readFile(new URL('pi-plugin/build.mjs', root), 'utf8')
-  assert.doesNotMatch(build, /dsh-plugin|dshStyles/)
-  const manifest = JSON.parse(await readFile(new URL('pi-plugin/package.json', root)))
-  assert.deepEqual(manifest.pi.extensions, ['./extension.mjs'])
-  const dsh = JSON.parse(await readFile(new URL('dsh-plugin/package.json', root)))
-  assert.equal(dsh.main, 'lib/index.js')
+  assert.deepEqual(problems, [], 'cross-host dependencies:\n' + problems.join('\n'))
+})
+
+test('the DSH and Pi manifests declare their installed entry points', async () => {
+  for (const { manifest } of await hostPlugins()) {
+    if (manifest.dsh) assert.equal(manifest.main, 'lib/index.js')
+    if (manifest.pi) assert.deepEqual(manifest.pi.extensions, ['./extension.mjs'])
+  }
 })

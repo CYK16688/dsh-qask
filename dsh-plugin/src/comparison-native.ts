@@ -1,7 +1,12 @@
 import { mergeTestExecution } from './merge-test-execution.js'
 import { createNativeSessionDeletion, NativeSessionDeleteError, type NativeSessionDeletionLifecycle } from './session-delete-native.js'
-import { latestSafeBoundary, validateBoundary } from '../../workbench-core/src/native-events.js'
-import { ADOPTION_CONTEXT_RECORD, adoptionContextText, type AdoptionContextInput } from '../../workbench-core/src/host.js'
+import { optionalDshService } from './optional-host-service.js'
+import { dshModelConfigError, missingSession, unavailableModel } from './host-errors.js'
+import { ComparisonError } from '../../workbench-core/src/comparison-helpers.js'
+import { hasPendingNativeInput, validateBoundary } from '../../workbench-core/src/native-events.js'
+import { ADOPTION_CONTEXT_RECORD, adoptionContextText, type AdoptionContextInput,
+  type CandidateArchiveInput, type CandidateArchiveOptions, type CandidateConfiguration, type CandidateIdentity, type CandidateInput,
+  type ComparisonNativeEvent, type ComparisonNativeObservation, type Delivery, type DeliveryInput } from '../../workbench-core/src/host.js'
 import { AsyncLocalStorage } from 'node:async_hooks'
 export { latestSafeBoundary, validateBoundary } from '../../workbench-core/src/native-events.js'
 import { lstatSync, readlinkSync, realpathSync } from 'node:fs'
@@ -9,121 +14,72 @@ import { realpath, stat } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { basename, dirname, isAbsolute, relative, resolve, sep } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
-import type { PersistedEvent } from './broadcast-results.js'
 import type { ComparisonChild, ComparisonMode, ComparisonModel } from './comparison-types.js'
 
-export type ComparisonNativeEvent = PersistedEvent & {
-  type: string
-  seq: number
-  time: number
-  data: NonNullable<PersistedEvent['data']> & Record<string, any>
-  surfaceOp?: 'append' | { op: 'replace'; startSeq: number; endSeq: number }
-  ignorable?: true
-}
+export type { ComparisonNativeEvent, ComparisonNativeObservation } from '../../workbench-core/src/host.js'
 
 // DSH's Gateway resolves a Remote method from its service instance for each
 // invocation. Keep its receiver (including the authenticated invocation scope)
 // and restore the exact descriptor when the plugin unloads.
+type NativeMethodLease = (() => void) & { isInstalledOn(service: object | undefined): boolean }
+
 export function wrapNativeWorktreeMethod(
   service: object | undefined,
   name: string,
   intercept: (args: unknown[], next: () => Promise<unknown>) => Promise<unknown>,
-): (() => void) | undefined {
+): NativeMethodLease | undefined {
   if (!service) return
-  const own = Object.getOwnPropertyDescriptor(service, name)
-  const original: unknown = own?.value ?? Reflect.get(Object.getPrototypeOf(service) ?? {}, name)
-  if (typeof original !== 'function' || own?.configurable === false) return
-  const delegate = original
-  function wrapped(this: unknown, ...args: unknown[]) {
-    return intercept(args, async () => Reflect.apply(delegate, this, args))
-  }
-  Object.defineProperty(service, name, {value: wrapped, configurable: true, writable: true, enumerable: own?.enumerable ?? false})
-  return () => {
-    if (Object.getOwnPropertyDescriptor(service, name)?.value !== wrapped) return
-    if (own) Object.defineProperty(service, name, own)
-    else Reflect.deleteProperty(service, name)
+  try {
+    const own = Reflect.getOwnPropertyDescriptor(service, name)
+    if (own?.configurable === false || (!own && !Reflect.isExtensible(service))) return
+    let inherited: PropertyDescriptor | undefined
+    if (!own) {
+      for (let parent = Reflect.getPrototypeOf(service); parent; parent = Reflect.getPrototypeOf(parent)) {
+        inherited = Reflect.getOwnPropertyDescriptor(parent, name)
+        if (inherited) break
+      }
+    }
+    const original: unknown = (own ?? inherited)?.value
+    if (typeof original !== 'function') return
+    const delegate = original
+    function wrapped(this: unknown, ...args: unknown[]) {
+      return intercept(args, async () => Reflect.apply(delegate, this, args))
+    }
+    if (!Reflect.defineProperty(service, name, {value: wrapped, configurable: true, writable: true, enumerable: own?.enumerable ?? false})) return
+    const isInstalledOn = (current: object | undefined) => {
+      try { return !!current && Reflect.getOwnPropertyDescriptor(current, name)?.value === wrapped }
+      catch { return false }
+    }
+    const dispose = () => {
+      try {
+        if (!isInstalledOn(service)) return
+        if (own) Reflect.defineProperty(service, name, own)
+        else Reflect.deleteProperty(service, name)
+      } catch { /* A replacement host instance owns its own lifecycle. */ }
+    }
+    return isInstalledOn(service) ? Object.assign(dispose, {isInstalledOn}) : undefined
+  } catch {
+    // A different host can make this method immutable. Leave its native route available.
+    return
   }
 }
 
-type PermissionMode = 'read-only' | 'workspace-write' | 'danger-full-access'
-type Target = 'next-turn' | 'next-step'
+type ApprovalPolicy = 'ask' | 'never'
+
+function hasPublicApprovalPolicy(approval: any): boolean {
+  return typeof approval?.overrideOf === 'function' && Boolean(approval.config && typeof approval.config === 'object')
+}
+
+function liveApprovalPolicy(approval: any, session: unknown): ApprovalPolicy | undefined {
+  try {
+    // The host publishes the session override and default separately.
+    const policy = hasPublicApprovalPolicy(approval) ? approval.overrideOf(session) ?? approval.config.policy ?? 'ask' :
+      typeof approval?.effectivePolicy === 'function' ? approval.effectivePolicy(session) : undefined
+    return policy === 'ask' || policy === 'never' ? policy : undefined
+  } catch { return undefined }
+}
+
 type PendingMessage = { id: string; source?: { kind?: string; rpcId?: string } }
-type Inbox = Record<Target, PendingMessage[]>
-
-export interface ComparisonNativeObservation {
-  sessionId: string
-  cwd: string
-  events: ComparisonNativeEvent[]
-  activeTurnStartSeq: number | null
-  latestCompletedSeq: number | null
-  queued: boolean
-  model?: ComparisonModel
-  agentPreset?: string
-  status?: string
-  permissionMode?: PermissionMode
-  origin?: string
-  parentSessionId?: string
-  children?: ComparisonChild[]
-  childrenKnown?: boolean
-  childSettlements?: Array<{ sessionId: string; seq: number; time: number; outcome?: 'completed' | 'failed' }>
-}
-
-interface CandidateConfiguration {
-  instruction?: string
-  testCommand?: string
-}
-
-interface CandidateInput extends CandidateConfiguration {
-  sessionId: string
-  sourceSessionId: string
-  atSeq: number
-  cwd: string
-  repoRoot?: string
-  model?: ComparisonModel
-  mode: ComparisonMode
-  title: string
-  runId: string
-  standalone?: boolean
-  implementationContinuation?: true
-  mergeContinuation?: true
-  workspaceContinuation?: true
-  layoutManaged?: boolean
-  restoredPlan?: boolean
-  nativeWorkbench?: true
-  taskMode?: ComparisonMode
-  chatOnly?: true
-  sourceCwd?: string
-}
-
-interface CandidateIdentity extends Omit<CandidateInput, 'title' | 'sourceCwd'> {
-  version: 1 | 2
-  taskModelManaged?: true
-  repoRoot: string
-  sourceCwd: string
-  sourceHeaderCwd?: string
-}
-
-interface CandidateArchiveInput {
-  sessionId: string
-  cwd: string
-  runId: string
-}
-
-type CandidateArchiveOptions = { allowMissing?: boolean; worktree?: true }
-
-interface DeliveryInput {
-  sessionId: string
-  requestId: string
-  text: string
-  mode?: 'queue' | 'steer'
-  receipts?: string[]
-  nativeSource?: true
-}
-
-interface Delivery {
-  status: 'queued' | 'steered' | 'sent' | 'timeout'
-  occurrenceId?: string
-}
 
 const OWNERSHIP_RECORD = 'plugin:dsh-multipane/comparison-candidate'
 const CANDIDATE_CONTEXT = 'qask:comparison-restrictions'
@@ -135,31 +91,6 @@ const TEAM_TOOLS = new Set(['spawn_teammate', 'wait_agent', 'team_task_create', 
 const ADJACENT_TOOLS = new Set(['list_agents', 'list_subagent_models', 'send_message', 'interrupt_agent'])
 const PTC_READ_EXAMPLE = 'console.log(JSON.stringify(await tools.read({"file_path":"README.md"})));'
 
-function foldInbox(events: readonly ComparisonNativeEvent[]): Inbox {
-  const inbox: Inbox = { 'next-turn': [], 'next-step': [] }
-  const pendingIds = new Set<string>()
-  for (const event of events) {
-    if (event.type !== 'agent/inbox/spliced') continue
-    const { target, start, removedCount = 0, inserted } = event.data
-    if (target !== 'next-turn' && target !== 'next-step') throw new Error('DSH 的待发队列记录无法验证')
-    const queue = inbox[target]
-    if (typeof start !== 'number' || !Number.isSafeInteger(start) || start < 0 ||
-      !Number.isSafeInteger(removedCount) || removedCount < 0 || start + removedCount > queue.length ||
-      !Array.isArray(inserted)) throw new Error('DSH 的待发队列记录无法验证')
-    for (const message of queue.splice(start, removedCount)) pendingIds.delete(message.id)
-    const replacement = inserted as PendingMessage[]
-    for (const message of replacement) {
-      if (typeof message?.id !== 'string' || pendingIds.has(message.id)) throw new Error('DSH 的待发队列记录无法验证')
-      pendingIds.add(message.id)
-    }
-    queue.splice(start, 0, ...replacement)
-  }
-  return inbox
-}
-
-function hasPending(inbox: Inbox) {
-  return inbox['next-turn'].length > 0 || inbox['next-step'].length > 0
-}
 
 /** Match the native controller's ownership check. Ordinary forks also carry parentSession. */
 export function isNativeSubagent(agent: any): boolean {
@@ -175,13 +106,7 @@ type ComparisonAdapterSetting = 'comparisonNativeTrialSandbox' | 'comparisonChil
   'comparisonRequireLiveModel'
 
 export function comparisonAdapterSetting(ctx: any, key: ComparisonAdapterSetting): any {
-  try { return ctx.get?.(key) ?? ctx[key] }
-  catch (error) {
-    // These values belong to optional host adapters. Cordis throws for an
-    // undeclared service instead of returning undefined.
-    if (error instanceof Error && error.message.includes('without inject')) return undefined
-    throw error
-  }
+  return optionalDshService(ctx, key)
 }
 
 function ownIdentity(header: any, event?: ComparisonNativeEvent): CandidateIdentity | undefined {
@@ -416,11 +341,20 @@ function isCandidateFileWrite(identity: CandidateIdentity, path: unknown) {
   return false
 }
 
-function safeWritableRoot(cwd: string, ...sourceRoots: (string | undefined)[]) {
+function worktreeLocationError(directory: string, ...sourceRoots: (string | undefined)[]): string | undefined {
   const temps = [...new Set(['/tmp', tmpdir()].map(canonical))]
-  const sources = sourceRoots.filter((path): path is string => Boolean(path)).map(canonical)
+  const temporary = (path: string) => {
+    const location = resolvedReferencePath(path) ?? canonical(path)
+    return temps.some(temp => contains(temp, location))
+  }
   // DSH grants its standard OS temporary directories in workspace-write mode.
-  return !temps.some((temp) => contains(temp, cwd) || sources.some((source) => contains(temp, source))) &&
+  if (sourceRoots.some(path => path && temporary(path))) return '来源项目位于系统临时目录。请从临时目录之外的项目发起工作台。'
+  if (temporary(directory)) return '工作树位置位于系统临时目录。请在工作台设置中将工作树位置改为临时目录之外的目录。'
+}
+
+function safeWritableRoot(cwd: string, ...sourceRoots: (string | undefined)[]) {
+  const sources = sourceRoots.filter((path): path is string => Boolean(path)).map(canonical)
+  return !worktreeLocationError(cwd, ...sources) &&
     !sources.some((source) => contains(cwd, source) || contains(source, cwd))
 }
 
@@ -456,29 +390,40 @@ async function until<T>(pending: Promise<T>, deadline: number): Promise<T | type
  * detach registry entries or close a writer handle independently.
  */
 export function nativeCandidateLifecycleDisposer(ctx: any, sessionId: string): (() => Promise<void>) | undefined {
-  const service = (key: string) => ctx.get?.(key) ?? ctx[key]
+  const service = (key: string) => optionalDshService(ctx, key)
   const agent = service('agents')?.get?.(sessionId)
   const session = service('sessions')?.get?.(sessionId)
   if (!agent || !session || agent.session !== session || agent.id !== sessionId || session.header?.id !== sessionId) return
-  const controller = service('sessionController')
-  const original = controller?.[Symbol.for('cordis.original')] ?? controller
-  const owner = original?.agents?.ctx?.fiber
-  const registered = owner?._disposables
-  if (!registered || typeof registered[Symbol.iterator] !== 'function' || typeof owner.getEffects !== 'function') return
+  const readOwner = () => {
+    const controller = service('sessionController')
+    const original = controller?.[Symbol.for('cordis.original')] ?? controller
+    return original?.agents?.ctx?.fiber
+  }
   const label = `agentLoop.lifecycle(${sessionId})`
-  const effects = [...registered].filter(dispose => typeof dispose === 'function' &&
-    dispose[Symbol.for('cordis.effect')]?.label === label)
-  if (effects.length !== 1) return
-  const dispose = effects[0]
-  const metadata = dispose[Symbol.for('cordis.effect')]
-  if (!owner.getEffects().includes(metadata)) return
+  const metadataKey = Symbol.for('cordis.effect')
+  const readBinding = () => {
+    try {
+      const owner = readOwner()
+      const registered = owner?._disposables
+      if (typeof registered?.[Symbol.iterator] !== 'function' || typeof owner.getEffects !== 'function') return
+      const effects = [...registered].filter(dispose => typeof dispose === 'function' && dispose[metadataKey]?.label === label)
+      if (effects.length !== 1) return
+      const dispose = effects[0]
+      const metadata = dispose[metadataKey]
+      const diagnostics = owner.getEffects()
+      if (Array.isArray(diagnostics) && diagnostics.includes(metadata)) return {owner, dispose, metadata}
+    } catch { /* Unsupported lifecycle shape. Retain the registered session. */ }
+  }
+  const binding = readBinding()
+  if (!binding) return
   return async () => {
+    const current = readBinding()
     if (service('agents')?.get?.(sessionId) !== agent || service('sessions')?.get?.(sessionId) !== session ||
-      agent.status !== 'idle' || agent.inbox?.hasPending ||
-      ![...owner._disposables].includes(dispose) || !owner.getEffects().includes(metadata)) {
+      agent.status !== 'idle' || agent.inbox?.hasPending || current?.owner !== binding.owner ||
+      current?.dispose !== binding.dispose || current?.metadata !== binding.metadata) {
       throw new NativeSessionDeleteError('busy', 'DSH 会话或其生命周期已变化，未删除会话')
     }
-    await dispose()
+    await binding.dispose()
   }
 }
 
@@ -486,7 +431,7 @@ export function createComparisonNative(ctx: any, resolveLegacyConfiguration?: (
   identity: Pick<CandidateIdentity, 'runId' | 'sessionId'>,
 ) => Promise<CandidateConfiguration | undefined>, appendRecord?: (session: any, type: string, data: any) => number,
   isMergeTest?: (cwd: string, command: string) => Promise<boolean>) {
-  const service = (key: string) => ctx.get?.(key) ?? ctx[key]
+  const service = (key: string) => optionalDshService(ctx, key)
   const controller = () => service('sessionController')
   const sandbox = () => service('sandboxPolicy')
   const childApproval = () => comparisonAdapterSetting(ctx, 'comparisonChildApproval') === 'ask' ? 'ask' : 'never'
@@ -495,6 +440,7 @@ export function createComparisonNative(ctx: any, resolveLegacyConfiguration?: (
   const deliveries = new Map<string, Promise<unknown>>()
   const nativePrompts = new Map<string, number>()
   const clientAdmissions = new AsyncLocalStorage<readonly string[]>()
+  let nativePromptAdmissionAvailable = () => true
 
   async function withNativePrompt<T>(sessionId: string, next: () => Promise<T>): Promise<T> {
     nativePrompts.set(sessionId, (nativePrompts.get(sessionId) ?? 0) + 1)
@@ -541,57 +487,66 @@ export function createComparisonNative(ctx: any, resolveLegacyConfiguration?: (
   const continuations = new Map<string, { selectedAt: number; implementationEnabled: boolean }>()
   const delegateOwners = new WeakMap<object, { agent: any; identity: CandidateIdentity }>()
   const legacyConfigurations = new WeakMap<object, { runId: string; configuration: CandidateConfiguration }>()
-  let guardInstalled = false
+  let guardedTools: object | undefined
   let promptInstalled = false
   let adoptionContextInstalled = false
-  let recordWriter = appendRecord
-  let recordSessionClass: any
+  let promptScopeManaged = false
+  type RecordWriter = NonNullable<typeof appendRecord>
+  type RecordModule = { appendPluginRecord: RecordWriter; Session: Function }
+  let recordModule: RecordModule | undefined
 
-  async function prepareRecordWriter() {
-    if (!recordWriter) {
-      // Resolve the host-owned module lazily. Never install a second Session
-      // implementation: appendPluginRecord accesses the host Session instance.
-      const name = '@deepseek-ai/dsh-session'
-      let module = await import(name).catch(() => undefined)
-      if (typeof module?.appendPluginRecord !== 'function') {
-        // Desktop isolates third-party packages from its bundled dependencies.
-        // Read the already-loaded module through Cordis' loader, preserving the
-        // host's exact Session class and private record publication machinery.
-        const candidates = new Map<Function, any>()
-        const cache = service('loader')?.internal?.loadCache
-        if (cache && typeof cache.values === 'function') {
-          for (const entries of cache.values()) {
-            for (const job of Object.values(entries ?? {}) as any[]) {
-              try {
-                const exports = job?.module?.getNamespace?.()
-                if (typeof exports?.appendPluginRecord === 'function' && typeof exports.Session === 'function') {
-                  candidates.set(exports.appendPluginRecord, exports)
-                }
-              } catch { /* A module still being linked cannot be used. */ }
-            }
-          }
+  function recordModuleFrom(namespace: any): RecordModule | undefined {
+    if (typeof namespace?.appendPluginRecord === 'function' && typeof namespace.Session === 'function') return namespace
+  }
+
+  function loadedRecordModules(): RecordModule[] {
+    // Desktop's loader may isolate the plugin from the existing host Session
+    // module. The lookup is optional and only reads already-linked namespaces.
+    try {
+      const cache = service('loader')?.internal?.loadCache
+      if (typeof cache?.values !== 'function') return []
+      const modules = new Set<RecordModule>()
+      for (const entries of cache.values()) {
+        for (const job of Object.values(entries ?? {}) as any[]) {
+          try {
+            const module = recordModuleFrom(job?.module?.getNamespace?.())
+            if (module) modules.add(module)
+          } catch { /* A module still being linked cannot be used. */ }
         }
-        if (candidates.size === 1) module = [...candidates.values()][0]
       }
-      if (typeof module?.appendPluginRecord !== 'function' || typeof module.Session !== 'function') {
-        throw new Error('当前 DSH 无法加载原生上下文记录接口；尚未交接结果')
-      }
-      recordWriter = module.appendPluginRecord
-      recordSessionClass = module.Session
+      return [...modules]
+    } catch { return [] }
+  }
+
+  async function prepareRecordWriter(session?: object): Promise<RecordWriter> {
+    if (appendRecord) return appendRecord
+    const matches = (module: RecordModule) => session === undefined || session instanceof module.Session
+    if (recordModule && matches(recordModule)) return recordModule.appendPluginRecord
+    const name = '@deepseek-ai/dsh-session'
+    const direct = recordModuleFrom(await import(name).catch(() => undefined))
+    if (direct && matches(direct)) {
+      recordModule = direct
+      return direct.appendPluginRecord
     }
+    const loaded = loadedRecordModules()
+    const matched = loaded.filter(matches)
+    if (matched.length && matched.every(candidate =>
+      candidate.Session === matched[0].Session && candidate.appendPluginRecord === matched[0].appendPluginRecord)) {
+      recordModule = matched[0]
+      return recordModule.appendPluginRecord
+    }
+    if (session && (recordModule || direct || loaded.length) && !matched.length) {
+      throw new ComparisonError('bad-state', 'DSH 上下文记录接口与当前会话版本不一致；尚未交接结果', 409)
+    }
+    throw new ComparisonError('unavailable', '当前 DSH 无法加载原生上下文记录接口；尚未交接结果', 503)
   }
 
   async function prepareAdoptionContext(sessionId?: string) {
     if (!adoptionContextInstalled || typeof service('sessions')?.flush !== 'function') {
-      throw new Error('当前 DSH 无法持久保存采纳上下文，请更新宿主后重试')
+      throw new ComparisonError('unavailable', '当前 DSH 无法持久保存采纳上下文，请更新宿主后重试', 503)
     }
-    await prepareRecordWriter()
-    if (sessionId && recordSessionClass) {
-      const { agent } = await getDeliverySession(sessionId, true)
-      if (!(agent.session instanceof recordSessionClass)) {
-        throw new Error('DSH 上下文记录接口与当前会话版本不一致；尚未交接结果')
-      }
-    }
+    const session = sessionId ? (await getDeliverySession(sessionId, true)).agent.session : undefined
+    await prepareRecordWriter(session)
   }
 
   function isNewContinuationTurn(session: any) {
@@ -610,15 +565,15 @@ export function createComparisonNative(ctx: any, resolveLegacyConfiguration?: (
 
   function assertWritable(identity: CandidateIdentity, session?: any) {
     if (usesSourceDirectory(identity)) {
-      throw new Error('此路线使用来源目录实时只读。实施需要独立的 Git 工作树。')
+      throw new ComparisonError('bad-state', '此路线使用来源目录实时只读。实施需要独立的 Git 工作树。', 409)
     }
     if (!safeWritableRoot(identity.repoRoot, identity.sourceCwd, identity.sourceHeaderCwd)) {
-      throw new Error('DSH 的可写目录会触及来源或共享临时目录，请将工作树与来源移出系统临时目录')
+      throw new ComparisonError('bad-request', 'DSH 的可写目录会触及来源或共享临时目录，请将工作树与来源移出系统临时目录', 400)
     }
     const policy = sandbox()?.resolve(session === undefined ? {} : { session })
     if (!policy || policy.additionalWritableRoots?.length ||
       (session !== undefined && canonical(policy.workspaceRoot) !== identity.repoRoot)) {
-      throw new Error('DSH 的可写范围无法限制在候选工作目录')
+      throw new ComparisonError('bad-state', 'DSH 的可写范围无法限制在候选工作目录', 409)
     }
   }
 
@@ -701,7 +656,7 @@ export function createComparisonNative(ctx: any, resolveLegacyConfiguration?: (
       if (identity.taskModelManaged) agent.model.recordedSelection = () => taskSessionModelSelection(agent.session) ?? null
       const send = agent.send
       if (typeof send === 'function') agent.send = (...args: unknown[]) => {
-        if (!isModelSelection(agent.model.current())) throw new Error('请先在 DSH 聊天框选择模型')
+        if (!isModelSelection(agent.model.current())) throw new ComparisonError('model-required', '请先在 DSH 聊天框选择模型', 409)
         return send.apply(agent, args)
       }
       layoutAgents.add(agent)
@@ -723,15 +678,15 @@ export function createComparisonNative(ctx: any, resolveLegacyConfiguration?: (
         agentContext.get('workingDirectory')?.get(session) !== identity.cwd ||
         session.header.cwd !== identity.repoRoot || policy?.mode !== 'workspace-write' ||
         canonical(policy.workspaceRoot) !== identity.repoRoot || policy.additionalWritableRoots?.length ||
-        agentContext.get('approval')?.effectivePolicy(session) !== childApproval()) {
+        liveApprovalPolicy(agentContext.get('approval'), session) !== childApproval()) {
         throw new Error('无法验证候选子任务的工作目录和原生权限。')
       }
       assertWritable(identity, session)
       delegateOwners.set(session, owner)
     }
     if (isMergeTest) scope.on?.('tools/execute', mergeTestExecution(isMergeTest, async (session, type, data) => {
-      await prepareRecordWriter()
-      if (!recordSessionClass || session instanceof recordSessionClass) recordWriter!(session, type, data)
+      const write = await prepareRecordWriter(session)
+      write(session, type, data)
     }))
     scope.on?.('agent/created', prepareAgent)
     tools.guard((execution: any) => {
@@ -781,7 +736,7 @@ export function createComparisonNative(ctx: any, resolveLegacyConfiguration?: (
       }
       try { assertWritable(identity, session) } catch (error) { return (error as Error).message }
       if (policy.additionalWritableRoots?.length || canonical(policy.workspaceRoot) !== identity.repoRoot ||
-        agentContext.get('approval')?.effectivePolicy(session) !== (child ? childApproval() : 'ask')) return '候选目录的沙箱或原生审批权限已变化。'
+        liveApprovalPolicy(agentContext.get('approval'), session) !== (child ? childApproval() : 'ask')) return '候选目录的沙箱或原生审批权限已变化。'
       const dispatched = sdk ? sdk.name : name
       if (DELEGATION_TOOLS.has(dispatched) || TEAM_TOOLS.has(dispatched) || ADJACENT_TOOLS.has(dispatched)) {
         return cooperationDenial(dispatched, sdk ? sdk.args : args, agent, owner)
@@ -803,19 +758,50 @@ export function createComparisonNative(ctx: any, resolveLegacyConfiguration?: (
     })
   }
 
+  function toolsProvider(tools: any): object | undefined {
+    return tools?.[Symbol.for('cordis.original')] ?? tools
+  }
+
   function activateTools(scope = ctx) {
-    const tools = scope.get?.('tools') ?? scope.tools
-    if (!guardInstalled && typeof tools?.guard === 'function') {
-      registerToolGuard(scope, tools)
-      guardInstalled = true
+    const tools = optionalDshService(scope, 'tools')
+    const provider = toolsProvider(tools)
+    if (provider && guardedTools !== provider && typeof tools?.guard === 'function') {
+      const install = () => {
+        registerToolGuard(scope, tools)
+        guardedTools = provider
+        return () => {
+          if (guardedTools === provider) guardedTools = undefined
+        }
+      }
+      if (promptScopeManaged) scope.effect(install, 'qask: comparison tool guard')
+      else install()
     }
-    const prompt = scope.get?.('systemPrompt') ?? scope.systemPrompt ?? service('systemPrompt')
-    if (!adoptionContextInstalled && typeof prompt?.context === 'function') {
-      prompt.context({ name: 'qask:adopted-results', order: 117, interpolate: false, required: true,
+    if (!promptScopeManaged) activatePrompt(scope)
+  }
+
+  function activatePrompt(scope: any) {
+    const prompt = optionalDshService(scope, 'systemPrompt') ?? (scope === ctx ? undefined : service('systemPrompt'))
+    if (typeof prompt?.context !== 'function') return
+    const adoption = !adoptionContextInstalled
+    const restrictions = !promptInstalled && typeof scope.on === 'function'
+    if (!adoption && !restrictions) return
+    const install = () => {
+      if (adoption) prompt.context({ name: 'qask:adopted-results', order: 117, interpolate: false, required: true,
         text: ({ agent }: any) => agent?.session ? adoptionContextText(agent.session.snapshotEvents()) : '' })
-      adoptionContextInstalled = true
+      if (restrictions) registerCandidatePrompt(scope, prompt)
+      if (adoption) adoptionContextInstalled = true
+      if (restrictions) promptInstalled = true
+      // Cordis disposes the contributions and listeners with this scope.
+      return () => {
+        if (adoption) adoptionContextInstalled = false
+        if (restrictions) promptInstalled = false
+      }
     }
-    if (promptInstalled || typeof prompt?.context !== 'function' || typeof scope.on !== 'function') return
+    if (typeof scope.effect === 'function') scope.effect(install, 'qask: comparison prompt contexts')
+    else install()
+  }
+
+  function registerCandidatePrompt(scope: any, prompt: any) {
     const text = ({ agent }: any) => {
       const owner = candidateOwner(agent, true)
       if (!owner) return ''
@@ -870,7 +856,6 @@ export function createComparisonNative(ctx: any, resolveLegacyConfiguration?: (
       return { ...assembly, contexts: assembly.contexts.map((entry: any) =>
         entry.name === CANDIDATE_CONTEXT ? { ...entry, text: text(context) } : entry) }
     })
-    promptInstalled = true
   }
   function reserveCandidateSessions() {
     const nativeAgents = controller()?.agents
@@ -906,7 +891,18 @@ export function createComparisonNative(ctx: any, resolveLegacyConfiguration?: (
     else install()
   }
   reserveCandidateSessions()
-  try { activateTools() } catch (error) {
+  try {
+    if (typeof ctx.inject === 'function') {
+      // A tools-only scope can become ready before the optional prompt service.
+      // The required dependency on this child also invalidates its registrations
+      // when the native provider unloads or is replaced.
+      const watcher = ctx.inject(['systemPrompt'], (scope: any) => { activatePrompt(scope) })
+      promptScopeManaged = typeof watcher?.dispose === 'function'
+    }
+    // With Cordis, index.ts registers the tools and guard together in the
+    // required tools scope. Owning the guard here would outlive that provider.
+    if (!promptScopeManaged) activateTools()
+  } catch (error) {
     service('logger')?.warn?.(`方案对比工具约束初始化失败：${(error as Error).message}`)
   }
 
@@ -930,7 +926,7 @@ export function createComparisonNative(ctx: any, resolveLegacyConfiguration?: (
       })
       return preset
     }
-    throw new Error('当前 DSH 未提供带审批的工作区写入预设。')
+    throw new ComparisonError('unavailable', '当前 DSH 未提供带审批的工作区写入预设。', 503)
   }
 
   /**
@@ -940,20 +936,20 @@ export function createComparisonNative(ctx: any, resolveLegacyConfiguration?: (
    */
   async function assertRouteWritable(sessionId: string, cwd: string, verifiedRepoRoot: string): Promise<void> {
     const { agent, identity } = await getCandidateAgent(sessionId)
-    if (!identity.nativeWorkbench || identity.chatOnly) throw new Error('请为此只读窗口创建独立工作树后继续。')
+    if (!identity.nativeWorkbench || identity.chatOnly) throw new ComparisonError('bad-state', '请为此只读窗口创建独立工作树后继续。', 409)
     const root = await realpath(cwd)
-    if (canonical(service('workingDirectory').get(agent.session)) !== root) throw new Error('无法验证外援工作目录。')
+    if (canonical(service('workingDirectory').get(agent.session)) !== root) throw new ComparisonError('bad-state', '无法验证外援工作目录。', 409)
     const repoRoot = await realpath(verifiedRepoRoot)
-    if (!contains(repoRoot, root)) throw new Error('外援工作目录不在已验证工作树中。')
+    if (!contains(repoRoot, root)) throw new ComparisonError('bad-state', '外援工作目录不在已验证工作树中。', 409)
     if (canonical(agent.session.header.cwd) !== repoRoot) {
-      throw new Error('DSH 写入沙箱仍属于创建窗口时的目录，请先切回该窗口原来的独立工作树再试做。')
+      throw new ComparisonError('bad-state', 'DSH 写入沙箱仍属于创建窗口时的目录，请先切回该窗口原来的独立工作树再试做。', 409)
     }
     if (agent.status !== 'idle' || agent.inbox.hasPending || deliveries.has(sessionId)) {
-      throw new Error('请等此窗口和待发消息完成后开始实施。')
+      throw new ComparisonError('busy', '请等此窗口和待发消息完成后开始实施。', 409)
     }
     assertWritable({ ...identity, cwd: root, repoRoot }, agent.session)
     const policy = (agent.ctx.get('sandboxPolicy') ?? sandbox())?.resolve({session: agent.session})
-    if (policy?.mode !== 'workspace-write') throw new Error('DSH 未确认窗口可写。')
+    if (policy?.mode !== 'workspace-write') throw new ComparisonError('bad-state', 'DSH 未确认窗口可写。', 409)
     await service('sessions').flush(agent.session)
   }
 
@@ -969,8 +965,10 @@ export function createComparisonNative(ctx: any, resolveLegacyConfiguration?: (
   }
 
   function capabilities() {
-    const plan = guardInstalled && promptInstalled && canCreateWorkbench() && typeof sandbox()?.resolve === 'function' &&
-      typeof service('approval')?.effectivePolicy === 'function'
+    const approval = service('approval')
+    const plan = guardedTools !== undefined && guardedTools === toolsProvider(service('tools')) &&
+      promptInstalled && canCreateWorkbench() && typeof sandbox()?.resolve === 'function' &&
+      (hasPublicApprovalPolicy(approval) || typeof approval?.effectivePolicy === 'function')
     const trial = plan && Boolean(workspacePreset()) &&
       !sandbox().resolve().additionalWritableRoots?.length &&
       (service('fs')?.sandboxMode !== undefined || service('shell')?.sandboxMode !== undefined)
@@ -985,7 +983,7 @@ export function createComparisonNative(ctx: any, resolveLegacyConfiguration?: (
   async function withObservation<T>(sessionId: string, read: (observation: any) => T | Promise<T>,
     options?: { projectionMode: 'none' }): Promise<T> {
     const query = service('sessionQuery')
-    if (!query?.observeSession) throw new Error('当前 DSH 不支持会话历史读取')
+    if (!query?.observeSession) throw new ComparisonError('unavailable', '当前 DSH 不支持会话历史读取', 503)
     const observation = await query.observeSession(sessionId, options)
     try { return await read(observation) } finally {
       observation[Symbol.dispose]?.()
@@ -1016,7 +1014,7 @@ export function createComparisonNative(ctx: any, resolveLegacyConfiguration?: (
         return state('running', true)
       }
       if (archived) return state('archived')
-      if (agent?.inbox?.hasPending || hasPending(foldInbox(history))) return state('queued', true)
+      if (agent?.inbox?.hasPending || hasPendingNativeInput(history)) return state('queued', true)
       if (agent && agent.status !== 'idle') return state('unknown')
       if (lastTurnStart && !lastTurnEnd) return state('unknown')
       switch (lastTurnEnd?.data.reason?.kind) {
@@ -1081,12 +1079,12 @@ export function createComparisonNative(ctx: any, resolveLegacyConfiguration?: (
         }
       }
       const cwd = values?.workingDirectory ?? observation.header.cwd
-      if (typeof cwd !== 'string' || !isAbsolute(cwd)) throw new Error('无法读取来源会话的工作目录')
-      const inbox = foldInbox(events)
+      if (typeof cwd !== 'string' || !isAbsolute(cwd)) throw new ComparisonError('bad-state', '无法读取来源会话的工作目录', 409)
       return {
         sessionId, cwd, events, activeTurnStartSeq, latestCompletedSeq,
+        ...(observation.header.cwd !== cwd && {initialCwd: observation.header.cwd}),
         childSettlements: childSettlements(events, observation.inheritedEventCount),
-        queued: hasPending(inbox) || Boolean(agent?.inbox?.hasPending),
+        queued: hasPendingNativeInput(events) || Boolean(agent?.inbox?.hasPending),
         model: identity?.taskModelManaged ? taskModelSelection(events, observation.inheritedEventCount)
           : layoutManaged ? values?.modelSelection?.next ?? agent?.model?.recordedSelection?.() ?? undefined
           : agent?.model?.current() ?? values?.modelSelection?.next ?? service('agentDefaultModel')?.currentSelection(),
@@ -1101,9 +1099,9 @@ export function createComparisonNative(ctx: any, resolveLegacyConfiguration?: (
   }
 
   async function getAgent(sessionId: string) {
-    if (retiringSessions.has(sessionId)) throw new Error('此窗口正在永久删除，暂时无法打开')
+    if (retiringSessions.has(sessionId)) throw new ComparisonError('session-busy', '此窗口正在永久删除，暂时无法打开', 409)
     const resolved = await controller()?.resolveAgent(sessionId)
-    if (!resolved?.agent) throw new Error(resolved?.error?.message ?? 'DSH 会话不可用')
+    if (!resolved?.agent) throw resolved?.error ?? new ComparisonError('unavailable', 'DSH 会话不可用', 503)
     return resolved.agent
   }
 
@@ -1118,16 +1116,17 @@ export function createComparisonNative(ctx: any, resolveLegacyConfiguration?: (
   }
 
   async function getCandidateAgent(sessionId: string, layoutOnly = false) {
-    if (retiringSessions.has(sessionId)) throw new Error('此窗口正在永久删除，暂时无法打开')
+    if (retiringSessions.has(sessionId)) throw new ComparisonError('session-busy', '此窗口正在永久删除，暂时无法打开', 409)
     if (service('workspaceRegistry')?.archivedSessionIds?.includes(sessionId)) {
-      throw new Error('候选会话已归档，请先恢复其工作目录')
+      throw new ComparisonError('session-archived', '候选会话已归档，请先恢复其工作目录', 409)
     }
     let agent = service('agents')?.get?.(sessionId)
     if (!agent) {
       const existing = await findExisting(sessionId)
-      const identity = existing && ownIdentity(existing.header, existing.events[existing.inheritedEventCount + 1])
+      if (!existing) throw missingSession()
+      const identity = ownIdentity(existing.header, existing.events[existing.inheritedEventCount + 1])
       if (!identity || (layoutOnly && !identity.layoutManaged)) {
-        throw new Error('无法验证候选会话归属')
+        throw new ComparisonError('bad-state', '无法验证候选会话归属', 409)
       }
       // Preserve the host's lifecycle handle when this plugin resumes its own
       // window, just as it does when creating one. The mainline is never owned.
@@ -1137,7 +1136,7 @@ export function createComparisonNative(ctx: any, resolveLegacyConfiguration?: (
         let pending = candidateResumes.get(sessionId)
         if (!pending) {
           pending = withObservation(sessionId, async observation => {
-            if (retiringSessions.has(sessionId)) throw new Error('此窗口正在永久删除，暂时无法打开')
+            if (retiringSessions.has(sessionId)) throw new ComparisonError('session-busy', '此窗口正在永久删除，暂时无法打开', 409)
             const existingAgent = service('agents')?.get?.(sessionId)
             if (existingAgent) return existingAgent
             const composition = await nativeAgents.composeAgent(nativeAgents.presetForObservation(observation))
@@ -1160,17 +1159,41 @@ export function createComparisonNative(ctx: any, resolveLegacyConfiguration?: (
       } else agent = await getAgent(sessionId)
     }
     const identity = candidateOf(agent.session)
-    if (!identity || (layoutOnly && !identity.layoutManaged)) throw new Error('无法验证候选会话归属')
+    if (!identity || (layoutOnly && !identity.layoutManaged)) {
+      throw new ComparisonError('bad-state', '无法验证候选会话归属', 409)
+    }
     prepareModelSelection(agent)
     return { agent, identity }
   }
 
   async function getDeliverySession(sessionId: string, nativeSource = false): Promise<{ agent: any; identity?: CandidateIdentity }> {
     if (!nativeSource) return getCandidateAgent(sessionId)
-    if (service('workspaceRegistry')?.archivedSessionIds?.includes(sessionId)) throw new Error('原会话已归档')
+    if (service('workspaceRegistry')?.archivedSessionIds?.includes(sessionId)) throw new ComparisonError('session-archived', '原会话已归档', 409)
     const agent = await getAgent(sessionId)
-    if (agent.session?.header?.id !== sessionId || isNativeSubagent(agent)) throw new Error('无法验证原会话')
+    if (agent.session?.header?.id !== sessionId || isNativeSubagent(agent)) throw new ComparisonError('bad-state', '无法验证原会话', 409)
     return { agent }
+  }
+
+  async function selectCandidateModel(agent: any, selection: ComparisonModel): Promise<{selected: ComparisonModel}> {
+    const native = controller()
+    const registry = service('llm')
+    const sessions = service('sessions')
+    if (typeof native?.agents?.serializeImageAdmission !== 'function' || typeof native?.commands?.requireModel !== 'function' ||
+        typeof registry?.resolveCallConfig !== 'function' || typeof sessions?.flush !== 'function' || typeof agent.model?.select !== 'function') {
+      throw new ComparisonError('unavailable', '当前 DSH 无法在此窗口选择模型', 503)
+    }
+    return native.agents.serializeImageAdmission(agent, async () => {
+      await native.commands.requireModel(selection)
+      const selected = copyModelSelection(selection)
+      try {
+        await registry.resolveCallConfig(selected)
+      } catch (error) {
+        throw dshModelConfigError(error) ?? error
+      }
+      agent.model.select(selected)
+      await sessions.flush(agent.session)
+      return {selected}
+    })
   }
 
   function mergePermissions(header: { id: string; cwd: string }, events: ComparisonNativeEvent[], agent?: any) {
@@ -1185,12 +1208,12 @@ export function createComparisonNative(ctx: any, resolveLegacyConfiguration?: (
     }
     // A detached observation has no runtime grants. Its log supplies overrides to the host defaults.
     const mode = session ? policy?.mode : latest('sandbox/mode')?.mode ?? policy?.mode
-    const approval = session ? approvalService?.effectivePolicy?.(session) :
+    const approval = session ? liveApprovalPolicy(approvalService, session) :
       latest('approval/policy')?.policy ?? (approvalService?.config && (approvalService.config.policy ?? 'ask'))
     if (!policy || !['read-only', 'workspace-write', 'danger-full-access'].includes(mode) ||
         (approval !== 'ask' && approval !== 'never') ||
         (session && (session.header.id !== header.id || policy.workspaceRoot !== header.cwd))) {
-      throw new Error('无法验证 DSH 合入接续的原生权限。')
+      throw new ComparisonError('bad-state', '无法验证 DSH 合入接续的原生权限。', 409)
     }
     const preset = latest('permission/preset')?.preset
     return { mode, approval, preset, additionalWritableRoots: policy.additionalWritableRoots ?? [] }
@@ -1396,10 +1419,10 @@ export function createComparisonNative(ctx: any, resolveLegacyConfiguration?: (
               }
               if (input.taskMode === 'trial') {
                 assertWritable(identity, agent.session)
-                if (service('approval').effectivePolicy(agent.session) !== 'ask') throw new Error('DSH 未确认工作区审批策略。')
+                if (liveApprovalPolicy(service('approval'), agent.session) !== 'ask') throw new Error('DSH 未确认工作区审批策略。')
               }
               if (input.taskMode === 'plan' && !taskPermissionPreset('plan') &&
-                service('approval').effectivePolicy(agent.session) !== 'never') throw new Error('DSH 未确认只读窗口审批策略。')
+                liveApprovalPolicy(service('approval'), agent.session) !== 'never') throw new Error('DSH 未确认只读窗口审批策略。')
             }
             if (!nativeWorkbench) await verifyMaterials(agent)
             if (input.title.trim()) service('sessionTitle')?.rename(agent.session, input.title)
@@ -1440,11 +1463,11 @@ export function createComparisonNative(ctx: any, resolveLegacyConfiguration?: (
     const approval = agent.ctx.get('approval') ?? service('approval')
     if (canonical(policy?.workspaceRoot) !== identity.repoRoot) throw new Error('DSH 候选的实际工作目录与比较设置不符')
     if (identity.mode === 'trial' || (allowImplementation && policy.mode === 'workspace-write')) {
-      if (policy.mode !== 'workspace-write' || policy.additionalWritableRoots?.length || approval?.effectivePolicy(session) !== 'ask') {
+      if (policy.mode !== 'workspace-write' || policy.additionalWritableRoots?.length || liveApprovalPolicy(approval, session) !== 'ask') {
         throw new Error('DSH 候选未启用所需的工作区写入和原生审批权限')
       }
       assertWritable(identity, session)
-    } else if (policy.mode !== 'read-only' || approval?.effectivePolicy(session) !== 'never') {
+    } else if (policy.mode !== 'read-only' || liveApprovalPolicy(approval, session) !== 'never') {
       throw new Error('DSH 候选未启用只读权限')
     }
   }
@@ -1535,9 +1558,7 @@ export function createComparisonNative(ctx: any, resolveLegacyConfiguration?: (
     const operation = (async () => {
       await prepareAdoptionContext(sessionId)
       const { agent } = await getDeliverySession(sessionId, true)
-      if (recordSessionClass && !(agent.session instanceof recordSessionClass)) {
-        throw new Error('DSH 上下文记录接口与当前会话版本不一致；尚未交接结果')
-      }
+      const write = await prepareRecordWriter(agent.session)
       const root = await realpath(cwd)
       if (!(await stat(root)).isDirectory()) throw new Error('原主线目录不可用')
       const assertReady = () => {
@@ -1564,7 +1585,7 @@ export function createComparisonNative(ctx: any, resolveLegacyConfiguration?: (
       if (existing.length > 1 || (existing[0] && (existing[0].data.version !== 1 || existing[0].data.text !== text || existing[0].data.cwd !== root))) {
         throw new Error('此采纳请求已有不同的上下文记录，请刷新后核对')
       }
-      const seq = existing[0]?.seq ?? recordWriter!(agent.session, ADOPTION_CONTEXT_RECORD, { version: 1, requestId, text, cwd: root })
+      const seq = existing[0]?.seq ?? write(agent.session, ADOPTION_CONTEXT_RECORD, { version: 1, requestId, text, cwd: root })
       await service('sessions').flush(agent.session)
       const recorded = agent.session.eventAt(seq)
       if (recorded?.type !== ADOPTION_CONTEXT_RECORD || recorded.data.requestId !== requestId || recorded.data.text !== text) {
@@ -1600,7 +1621,9 @@ export function createComparisonNative(ctx: any, resolveLegacyConfiguration?: (
 
   async function readActiveWorktreeReferences(cwd: string): Promise<string[]> {
     const registered = service('agents')?.list?.()
-    if (!Array.isArray(registered)) throw new Error('当前 DSH 无法核对工作树的实时会话状态')
+    if (!nativePromptAdmissionAvailable() || !Array.isArray(registered)) {
+      throw new ComparisonError('bad-state', '当前 DSH 无法核对工作树的实时会话状态', 409)
+    }
     const root = canonical(resolve(cwd))
     const refersToRoot = (path: string) => contains(root, resolve(path)) || contains(root, canonical(path))
     const active = new Set<string>()
@@ -1823,7 +1846,7 @@ export function createComparisonNative(ctx: any, resolveLegacyConfiguration?: (
       const agent = agents.get(id)
       const lastTurn = (events as ComparisonNativeEvent[]).slice(inheritedEventCount)
         .reverse().find(event => event.type === 'turn/start' || event.type === 'turn/end')
-      if (lastTurn?.type === 'turn/start' || hasPending(foldInbox(events)) || agent?.inbox?.hasPending ||
+      if (lastTurn?.type === 'turn/start' || hasPendingNativeInput(events) || agent?.inbox?.hasPending ||
         (agent && agent.status !== 'idle') || deliveries.has(id) || creations.has(id) || candidateResumes.has(id) ||
         retiringSessions.has(id) || (!worktree && continuations.has(id))) {
         throw new Error(worktree ? '窗口或子任务仍在运行或有待发消息，请稍后重试' : '候选会话或子任务仍被使用，无法归档')
@@ -1873,6 +1896,7 @@ export function createComparisonNative(ctx: any, resolveLegacyConfiguration?: (
 
   return {
     activateTools,
+    worktreeLocationError,
     nativeSessionDeletion: createNativeSessionDeletion(ctx, sessionRelease),
     workbenchSessionDeletion: sessionDeletion,
     assertRouteWritable,
@@ -1885,6 +1909,7 @@ export function createComparisonNative(ctx: any, resolveLegacyConfiguration?: (
     observe,
     readActiveWorktreeReferences,
     readSessionDirectory,
+    setNativePromptAdmissionCheck(check: () => boolean) { nativePromptAdmissionAvailable = check },
     withNativePrompt,
     withNativePromptHints,
     worktreeDirectoriesWithoutSessionReferences,
@@ -1927,7 +1952,7 @@ export function createComparisonNative(ctx: any, resolveLegacyConfiguration?: (
       return result.reverse()
     },
     async removeAdoptionSession({sessionId, revision}: {sessionId: string; revision: string}) {
-      if (retiringSessions.has(sessionId)) throw new Error('此窗口正在永久删除')
+      if (retiringSessions.has(sessionId)) throw new ComparisonError('session-busy', '此窗口正在永久删除', 409)
       retiringSessions.add(sessionId)
       try {
       // Reconstruct child ownership on crash recovery without resuming any Agent
@@ -2003,7 +2028,7 @@ export function createComparisonNative(ctx: any, resolveLegacyConfiguration?: (
       return Boolean(observed && ownIdentity(observed.header, observed.events[observed.inheritedEventCount + 1]))
     },
     createCandidate(input: CandidateInput) {
-      if (retiringSessions.has(input.sessionId)) throw new Error('此窗口正在永久删除，暂时无法打开')
+      if (retiringSessions.has(input.sessionId)) throw new ComparisonError('session-busy', '此窗口正在永久删除，暂时无法打开', 409)
       // A later call rechecks its own intent after any in-flight creation.
       const previous = creations.get(input.sessionId)
       const pending = (previous?.pending.catch(() => undefined) ?? Promise.resolve()).then(() => createCandidate(input))
@@ -2021,8 +2046,10 @@ export function createComparisonNative(ctx: any, resolveLegacyConfiguration?: (
         const requireLiveModel = nativeSource && comparisonAdapterSetting(ctx, 'comparisonRequireLiveModel')
         if (typeof requireLiveModel === 'function') await requireLiveModel(sessionId, current)
         else await controller().commands.requireModel(current)
+        // requireModel checks the catalog entry, not the saved effort level.
+        if (current.reasoningEffort !== undefined) await service('llm').resolveCallConfig(current)
       } catch (error) {
-        if (errorCode(error) === 'session/model-unavailable') return
+        if (errorCode(error) === 'session/model-unavailable' || dshModelConfigError(error)) return
         throw error
       }
       return copyModelSelection(current)
@@ -2047,51 +2074,28 @@ export function createComparisonNative(ctx: any, resolveLegacyConfiguration?: (
       }
     },
     async readManagedModelSelection(sessionId: string): Promise<{managed: boolean; model?: ComparisonModel}> {
-      if (retiringSessions.has(sessionId)) throw new Error('此窗口正在永久删除，暂时无法打开')
+      if (retiringSessions.has(sessionId)) throw new ComparisonError('session-busy', '此窗口正在永久删除，暂时无法打开', 409)
       if (service('workspaceRegistry')?.archivedSessionIds?.includes(sessionId)) {
-        throw new Error('候选会话已归档，请先恢复其工作目录')
+        throw new ComparisonError('session-archived', '候选会话已归档，请先恢复其工作目录', 409)
       }
       return withObservation(sessionId, ({header, events, inheritedEventCount}) => {
         const identity = ownIdentity(header, events[inheritedEventCount + 1])
-        if (header.id !== sessionId || !identity) throw new Error('无法验证候选会话归属')
+        if (header.id !== sessionId || !identity) throw new ComparisonError('bad-state', '无法验证候选会话归属', 409)
         return identity.taskModelManaged
           ? {managed: true, model: taskModelSelection(events, inheritedEventCount)}
           : {managed: false}
       }, {projectionMode: 'none'})
     },
     async selectTaskModel(sessionId: string, selection: unknown): Promise<{selected: ComparisonModel}> {
-      if (!isModelSelection(selection)) throw new Error('请选择可用模型')
+      if (!isModelSelection(selection)) throw unavailableModel()
       const {agent, identity} = await getCandidateAgent(sessionId)
-      if (!identity.taskModelManaged) throw new Error('此窗口未使用任务内模型选择')
-      const native = controller()
-      if (typeof native.agents.serializeImageAdmission !== 'function' || typeof agent.model.select !== 'function') {
-        throw new Error('当前 DSH 无法在此窗口选择模型')
-      }
-      return native.agents.serializeImageAdmission(agent, async () => {
-        await native.commands.requireModel(selection)
-        const selected = copyModelSelection(selection)
-        await service('llm').resolveCallConfig(selected)
-        agent.model.select(selected)
-        await service('sessions').flush(agent.session)
-        return {selected}
-      })
+      if (!identity.taskModelManaged) throw new ComparisonError('bad-state', '此窗口未使用任务内模型选择', 409)
+      return selectCandidateModel(agent, selection)
     },
     async selectLayoutModel(sessionId: string, selection: unknown): Promise<{ selected: ComparisonModel }> {
-      if (!isModelSelection(selection)) throw new Error('请选择可用模型')
+      if (!isModelSelection(selection)) throw unavailableModel()
       const { agent } = await getCandidateAgent(sessionId, true)
-      const native = controller()
-      if (typeof native.agents.serializeImageAdmission !== 'function' || typeof agent.model.select !== 'function') {
-        throw new Error('当前 DSH 无法在此窗口选择模型')
-      }
-      return native.agents.serializeImageAdmission(agent, async () => {
-        await native.commands.requireModel(selection)
-        const selected = copyModelSelection(selection)
-        await service('llm').resolveCallConfig(selected)
-        // Reuse the native model projection without changing the profile-wide default.
-        agent.model.select(selected)
-        await service('sessions').flush(agent.session)
-        return { selected }
-      })
+      return selectCandidateModel(agent, selection)
     },
     deliver,
     prepareAdoptionContext,

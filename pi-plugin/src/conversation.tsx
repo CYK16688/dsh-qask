@@ -37,11 +37,19 @@ function loadModels() {
   return modelRequest
 }
 
-export function NativeConversation({ sessionId, active = true, onReady, layoutManaged, taskModelManaged }: { sessionId: string; active?: boolean; onReady?: () => void; layoutManaged?: boolean; taskModelManaged?: boolean }) {
-  return active ? <Conversation key={sessionId} sessionId={sessionId} onReady={onReady} layoutManaged={layoutManaged} taskModelManaged={taskModelManaged} /> : null
+type ConversationProps = {
+  sessionId: string
+  onReady?: () => void
+  layoutManaged?: boolean
+  taskModelManaged?: boolean
+  historyOnly?: boolean
 }
 
-function Conversation({ sessionId, onReady, layoutManaged, taskModelManaged }: { sessionId: string; onReady?: () => void; layoutManaged?: boolean; taskModelManaged?: boolean }) {
+export function NativeConversation({ active = true, ...props }: ConversationProps & { active?: boolean }) {
+  return active ? <Conversation key={props.sessionId} {...props} /> : null
+}
+
+function Conversation({ sessionId, onReady, layoutManaged, taskModelManaged, historyOnly = false }: ConversationProps) {
   const [session, setSession] = useState<Session>()
   const [models, setModels] = useState<Model[]>([])
   const [liveModels, setLiveModels] = useState<Model[]>([])
@@ -75,17 +83,17 @@ function Conversation({ sessionId, onReady, layoutManaged, taskModelManaged }: {
     if (loaded) onReady?.()
   }, [loaded, onReady])
   useEffect(() => {
-    const controller = new AbortController()
-    const stopPoll = pollWhileVisible(700, read, publish,
+    return pollWhileVisible(700, read, publish,
       failure => setReadError(failure instanceof Error && failure.name !== 'TimeoutError'
         ? failure.message : '暂时无法刷新会话。'))
+  }, [read, publish])
+  useEffect(() => {
+    if (historyOnly) return
+    const controller = new AbortController()
     void loadModels().then((rows) => { if (!controller.signal.aborted) setModels(rows) })
       .catch((error) => { if (!controller.signal.aborted) setError(error.message) })
-    return () => {
-      controller.abort()
-      stopPoll()
-    }
-  }, [read, publish])
+    return () => controller.abort()
+  }, [historyOnly])
   useEffect(() => {
     const scroller = end.current?.parentElement
     if (scroller && scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 160) {
@@ -99,7 +107,7 @@ function Conversation({ sessionId, onReady, layoutManaged, taskModelManaged }: {
     try {
       await action()
       publish(await read())
-    } catch (error) { setError(error.message) }
+    } catch (error) { setError(error instanceof Error ? error.message : String(error)) }
     finally { setPending(false) }
   }
   const running = session?.status === 'running'
@@ -107,16 +115,16 @@ function Conversation({ sessionId, onReady, layoutManaged, taskModelManaged }: {
   const editable = session && !session.archived && !session.teamMember && session.connection !== 'disconnected'
   const connected = session?.connection === 'connected'
   useEffect(() => {
-    if (!connected) return
+    if (historyOnly || !connected) return
     const controller = new AbortController()
     void value<Model[]>('api/models', { sessionId }, controller.signal).then((rows) => {
       if (!controller.signal.aborted) setLiveModels(rows)
     }).catch((error) => { if (!controller.signal.aborted) setError(error.message) })
     return () => controller.abort()
-  }, [connected, sessionId])
+  }, [historyOnly, connected, sessionId])
   const availableModels = connected ? liveModels : models
-  return <section className="conversation" aria-label="会话" data-multipane-native-conversation="">
-    <div className="conversation-actions">
+  return <section className="conversation" aria-label="会话" data-multipane-native-conversation="" data-multipane-history-only={historyOnly || undefined}>
+    {!historyOnly && <div className="conversation-actions">
       <select aria-label="会话模型" value={current} disabled={pending || running || !editable}
         onChange={(event) => {
           const selection = availableModels.find((model) => modelKey(model) === event.currentTarget.value)
@@ -133,20 +141,20 @@ function Conversation({ sessionId, onReady, layoutManaged, taskModelManaged }: {
       </select>
       {session?.connection === 'connected' && <span title="与原 Pi 终端会话实时同步">Pi 当前会话</span>}
       {running && <button aria-label="停止生成" onClick={() => void value('api/session/stop', { sessionId }).catch((error) => setError(error.message))}>停止生成</button>}
-    </div>
+    </div>}
     <div className="transcript" aria-label="消息记录">
       <TranscriptHistory events={session?.events} />
       {session?.streaming && <div className="message assistant">{session.streaming}</div>}
       <div ref={end} />
     </div>
     {(error || readError) && <div role="alert" className="conversation-error">{error || readError}</div>}
-    {editable && session.queue.map(({ id }, index) => <div className="queue-item" key={id}>
+    {!historyOnly && editable && session.queue.map(({ id }, index) => <div className="queue-item" key={id}>
       <span>待发消息 {index + 1}</span>
       <button onClick={() => void act(async () => {
         if (!await value('api/session/cancel', { sessionId, itemId: id })) throw new Error('消息已交给 Pi，无法单独取消')
       })}>取消待发</button>
     </div>)}
-    {session?.archived ? <p>会话已归档</p> : session?.connection === 'disconnected'
+    {!historyOnly && (session?.archived ? <p>会话已归档</p> : session?.connection === 'disconnected'
       ? <p role="status">请在原 Pi 会话运行 /qask 重新连接。</p>
       : session?.teamMember ? <p role="status">请通过所属团队向此子会话发送消息。</p>
       : <Composer nativeInput text={text} files={files} busy={!editable || pending || !current}
@@ -165,6 +173,6 @@ function Conversation({ sessionId, onReady, layoutManaged, taskModelManaged }: {
           if (!reply?.accepted) throw new Error('会话未接收消息')
           accepted = true
         } finally { submission.finish(accepted) }
-      })} />}
+      })} />)}
   </section>
 }

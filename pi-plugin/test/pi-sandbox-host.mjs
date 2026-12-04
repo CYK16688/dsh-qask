@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { once } from 'node:events'
-import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, mkdir, readFile, realpath, rm, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
 import { homedir } from 'node:os'
 import { basename, join } from 'node:path'
@@ -21,15 +21,21 @@ async function waitFor(read, accept) {
 }
 
 test('Pi runs the shared trial, apply, verification and cleanup lifecycle against real worktrees', {
-  skip: !await probeWorkspaceSandbox(), timeout: 45000,
+  skip: !await probeWorkspaceSandbox(), timeout: 75000,
 }, async (t) => {
-  const home = await mkdtemp(join(homedir(), '.qask-trial-fixture-'))
+  // A native shell exercising a project's node --test must launch a new runner.
+  const testContext = process.env.NODE_TEST_CONTEXT
+  delete process.env.NODE_TEST_CONTEXT
+  t.after(() => { if (testContext !== undefined) process.env.NODE_TEST_CONTEXT = testContext })
+  const home = await realpath(await mkdtemp(join(homedir(), '.qask-trial-fixture-')))
   const cwd = join(home, 'project')
   const agentDir = join(home, 'agent')
   const dataDir = join(home, 'state')
   await Promise.all([mkdir(cwd), mkdir(agentDir)])
   const git = (...args) => execFileSync('git', ['-C', cwd, ...args], { stdio: 'pipe' })
   git('init', '-q')
+  git('config', 'user.name', 'Qask Test')
+  git('config', 'user.email', 'qask@example.invalid')
   await writeFile(join(cwd, 'README.md'), 'original\n')
   await writeFile(join(cwd, 'verify.test.mjs'), `import test from 'node:test'
 import assert from 'node:assert/strict'
@@ -43,6 +49,21 @@ test('applied result', () => assert.equal(readFileSync('result.txt', 'utf8'), 'a
   await writeFile(join(cwd, 'local.txt'), 'user-untracked\n')
   const beforeIndex = await readFile(join(cwd, '.git', 'index'))
   const beforeHead = git('rev-parse', 'HEAD').toString()
+  const modeFile = join(home, 'retest-mode')
+  const startedFile = join(home, 'retest-started')
+  const moduleTest = `import assert from 'node:assert/strict'
+import {existsSync, readFileSync, writeFileSync} from 'node:fs'
+import {setTimeout as delay} from 'node:timers/promises'
+const modeFile = ${JSON.stringify(modeFile)}
+const mode = existsSync(modeFile) ? readFileSync(modeFile, 'utf8') : ''
+if (mode === 'hold') {
+  writeFileSync(${JSON.stringify(startedFile)}, 'started')
+  for (let n = 0; n < 500 && existsSync(modeFile); n++) await delay(20)
+  assert.ok(!existsSync(modeFile))
+}
+assert.notEqual(mode, 'fail')
+assert.equal(readFileSync('result.txt', 'utf8'), 'approved\\n')
+`
   let providerRequests = 0
   const server = createServer(async (req, res) => {
     providerRequests++
@@ -53,7 +74,9 @@ test('applied result', () => assert.equal(readFileSync('result.txt', 'utf8'), 'a
     const question = JSON.stringify(last?.content)
     const tool = question.includes('用命令生成另一结果')
       ? { name: 'bash', arguments: JSON.stringify({ command: "printf 'spare\\n' > result.txt" }) }
-      : question.includes('请运行验收命令') ? { name: 'bash', arguments: JSON.stringify({ command: 'node --test' }) }
+      : question.includes('复测组合') ? {name: 'bash', arguments: JSON.stringify({command: 'node --test'})}
+      : question.includes('补充模块测试') ? {name: 'write', arguments: JSON.stringify({path: 'module.test.mjs',
+        content: moduleTest})}      : question.includes('请运行验收命令') ? { name: 'bash', arguments: JSON.stringify({ command: 'node --test' }) }
       : { name: 'write', arguments: JSON.stringify({ path: 'result.txt', content: 'approved\n' }) }
     const deltas = last?.role === 'tool'
       ? [[{ role: 'assistant', content: '轮次结束' }, null], [{}, 'stop']]
@@ -98,6 +121,16 @@ test('applied result', () => assert.equal(readFileSync('result.txt', 'utf8'), 'a
     return reply.value
   }
   const core = (path, body) => api('multipane/api/comparison.' + path, body)
+  async function commitFiles(runId, route, paths, message) {
+    const binding = {runId, routeId: route.id}
+    const preview = await core('git.commit.preview', binding)
+    assert.deepEqual(preview.files.map(file => file.path), paths)
+    const payload = {...binding, fingerprint: preview.fingerprint, paths, message}
+    const receipt = await core('git.commit.apply', payload)
+    assert.equal(receipt.head, git('-C', route.repoRoot, 'rev-parse', 'HEAD').toString().trim())
+    assert.deepEqual(await core('git.commit.apply', payload), receipt)
+    return receipt
+  }
   const prepare = await core('standalone.prepare', { cwd })
   assert.equal(prepare.capabilities.trial, true)
   const { sessionId } = await api('api/session/create', { cwd })
@@ -143,7 +176,9 @@ test('applied result', () => assert.equal(readFileSync('result.txt', 'utf8'), 'a
   assert.ok(projectWorktrees.worktrees.some(tree => tree.path === spare.repoRoot))
   const manual = await core('worktree.create', { runId,
     workspace: { mode: 'create', branch: 'codex/manual-checkout' } })
-  assert.deepEqual((await core('worktree.list', { runId })).worktrees.find(tree => tree.path === manual.path), manual)
+  const manualEntry = (await core('worktree.list', { runId })).worktrees.find(tree => tree.path === manual.path)
+  assert.equal(manualEntry?.branch, manual.branch)
+  assert.match(manualEntry?.cleanupId ?? '', /^git-worktree:/)
   assert.equal(await readFile(join(manual.path, 'README.md'), 'utf8'), 'original\n')
   assert.ok(chosen.result?.snapshot)
   assert.equal(await readFile(join(chosen.cwd, 'README.md'), 'utf8'), 'original\n')
@@ -209,9 +244,7 @@ test('applied result', () => assert.equal(readFileSync('result.txt', 'utf8'), 'a
   assert.equal(await readFile(join(spare.cwd, 'result.txt'), 'utf8'), 'spare\n')
   assert.equal((await api('api/sessions')).find(row => row.id === spare.sessionId)?.archived, false)
 
-  git('-C', spare.cwd, 'add', 'result.txt')
-  git('-C', spare.cwd, '-c', 'user.name=Qask Test', '-c', 'user.email=qask@example.invalid', '-c', 'commit.gpgSign=false',
-    'commit', '-qm', 'Preserve the spare result')
+  await commitFiles(runId, spare, ['result.txt'], 'Preserve the spare result')
   const preservedCommit = git('-C', spare.cwd, 'rev-parse', 'HEAD').toString()
   const recycledAgain = await clean()
   const recycledTree = join(recycledAgain.quarantinePath, basename(spare.repoRoot))
@@ -241,9 +274,7 @@ test('applied result', () => assert.equal(readFileSync('result.txt', 'utf8'), 'a
   const [write] = await waitFor(() => api('api/approval/list'), rows => rows.length === 1)
   await api('api/approval/decide', {id: write.id, approved: true})
   const written = await waitFor(readMergeRun, value => value.routes[1].result?.status === 'completed')
-  git('-C', selectedWindow.cwd, 'add', 'result.txt')
-  git('-C', selectedWindow.cwd, '-c', 'user.name=Qask Test', '-c', 'user.email=qask@example.invalid',
-    'commit', '-qm', 'Ready to merge')
+  await commitFiles(mergeRunId, selectedWindow, ['result.txt'], 'Ready to merge')
   const integration = {runId: mergeRunId, routeIds: [selectedWindow.id], continuationResultId: written.routes[1].result.id}
   const mergePreview = await core('git.integration.preview', integration)
   assert.equal(mergePreview.canApply, true, mergePreview.reason)
@@ -293,6 +324,76 @@ test('applied result', () => assert.equal(readFileSync('result.txt', 'utf8'), 'a
   await waitFor(readMergeRun, run => run.routes.find(route => route.id === moved.id)?.result?.status === 'completed')
   assert.equal(await readFile(join(moved.cwd, 'result.txt'), 'utf8'), 'approved\n')
   assert.equal(await readFile(join(mergeTarget, 'result.txt'), 'utf8'), 'spare\n')
+
+  // Independently approve two model edits, commit each through the user surface,
+  // integrate both sources in one operation and execute their combined tests on the target.
+  const modulesTarget = join(home, 'modules-target')
+  git('worktree', 'add', '-qb', 'modules-target', modulesTarget)
+  const modules = await core('standalone.open', {cwd: modulesTarget, clientRequestId: 'pi-module-delivery',
+    nativeWorkbench: true, requireGitChoice: true, layout: 'triple'})
+  const readModules = () => core('get', {runId: modules.id})
+  const readyModules = await waitFor(readModules, value => value.phase === 'ready')
+  const candidates = readyModules.routes.filter(route => route.allocatedWorktree?.linked?.ready).slice(0, 2)
+  assert.equal(candidates.length, 2)
+  const commits = []
+  for (const [index, route] of candidates.entries()) {
+    await core('layout.model.select', {sessionId: route.sessionId, selection: model})
+    await core('followup', {runId: modules.id, routeIds: [route.id], clientRequestId: 'module-' + index,
+      text: index ? '补充模块测试' : '请写入文件'})
+    const [approval] = await waitFor(() => api('api/approval/list'), rows => rows.length === 1)
+    assert.equal(approval.sessionId, route.sessionId)
+    await api('api/approval/decide', {id: approval.id, approved: true})
+    await waitFor(readModules, run => run.routes.find(item => item.id === route.id)?.result?.status === 'completed')
+    commits.push(await commitFiles(modules.id, route, [index ? 'module.test.mjs' : 'result.txt'], 'Deliver module ' + index))
+  }
+  const {sessionId: targetSession} = await api('api/session/create', {cwd: modulesTarget})
+  await api('api/session/model', {sessionId: targetSession, selection: model})
+  const delivery = {runId: modules.id, routeIds: candidates.map(route => route.id)}
+  const combined = await core('git.integration.preview', delivery)
+  assert.equal(combined.canApply, true, combined.reason)
+  const delivered = await core('git.integration.apply', {...delivery, fingerprint: combined.fingerprint})
+  assert.ok(delivered.applied, JSON.stringify(delivered))
+  for (const {head} of commits) git('-C', modulesTarget, 'merge-base', '--is-ancestor', head, 'HEAD')
+  assert.equal(delivered.receipt.targetSessionId, targetSession)
+  const receipt = () => readModules().then(run => run.integrations.find(record => record.id === delivered.receipt.id))
+  const retest = () => api('api/session/send', {sessionId: targetSession, text: '复测组合'})
+  await core('followup', {runId: modules.id, routeIds: [candidates[0].id], clientRequestId: 'wrong-checkout-retest',
+    text: '复测组合'})
+  const [otherTest] = await waitFor(() => api('api/approval/list'), rows => rows.length === 1)
+  assert.equal(otherTest.cwd, candidates[0].cwd)
+  await api('api/approval/decide', {id: otherTest.id, approved: true})
+  await waitFor(() => api('api/session/get', {sessionId: candidates[0].sessionId}), value => value.status === 'idle' &&
+    JSON.stringify(value.events).includes('pass 1'))
+  const wrongCheckout = await receipt()
+  assert.equal(wrongCheckout.verification.status, 'pending')
+  assert.equal(wrongCheckout.verification.evidence, undefined)
+  await writeFile(modeFile, 'hold')
+  await retest()
+  await waitFor(() => readFile(startedFile, 'utf8').catch(() => undefined), value => value === 'started')
+  git('-C', modulesTarget, 'switch', '-qc', 'during-retest')
+  git('-C', modulesTarget, 'switch', '-q', 'modules-target')
+  await rm(modeFile)
+  const interrupted = await waitFor(receipt, record => record.verification?.evidence?.provenance?.exitCode === 0)
+  assert.equal(interrupted.verification.status, 'pending')
+  assert.equal(interrupted.verification.evidence.provenance.checkout, undefined)
+  await writeFile(modeFile, 'fail')
+  await retest()
+  const failed = await waitFor(receipt, record => record.verification?.status === 'failed')
+  assert.equal(failed.verification.evidence.provenance.exitCode, 1)
+  assert.equal(failed.verification.evidence.provenance.checkout.head, delivered.target.head)
+  await rm(modeFile)
+  await retest()
+  const verified = await waitFor(receipt, record => record.verification?.status === 'passed')
+  assert.equal(verified.verification.command, 'node --test')
+  assert.equal(verified.verification.evidence.provenance.exitCode, 0)
+  assert.equal(verified.verification.evidence.provenance.checkout.head, delivered.target.head)
+  assert.equal(verified.verification.evidence.provenance.checkout.root, modulesTarget)
+  assert.match(verified.verification.evidence.output, /pass 2/)
+  assert.match(verified.verification.evidence.output, /fail 0/)
+  git('-C', modulesTarget, 'commit', '--allow-empty', '-qm', 'Advance the target')
+  const staleReceipt = await waitFor(receipt, record => record.targetChanged === true)
+  assert.equal(staleReceipt.verification.evidence.provenance.checkout.head, delivered.target.head)
+  assert.notEqual(staleReceipt.verification.evidence.provenance.checkout.head, git('-C', modulesTarget, 'rev-parse', 'HEAD').toString().trim())
 
   const endTarget = join(home, 'end-target')
   git('worktree', 'add', '-qb', 'end-test', endTarget)

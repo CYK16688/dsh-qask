@@ -8,7 +8,7 @@ import { validComparisonBranchPrefix, validComparisonWorktreeTemplate } from './
 import { ComparisonError } from './comparison-helpers.js'
 import { agentAutoLayoutValues, defaultWorktreePreferences, normalizeAgentAutoLayout } from './comparison-settings.js'
 import type { ComparisonDatabase, ComparisonLayoutModelRevision } from './comparison-store.js'
-import type { ComparisonLayoutModelChange, ComparisonModel, ComparisonResult, ComparisonRun, ComparisonRoute,
+import type { ComparisonLayoutModelChange, ComparisonResult, ComparisonRun, ComparisonRoute,
   ComparisonSettings, ComparisonSlot, ComparisonStandaloneSlot, ComparisonWorkspaceChoice } from './comparison-types.js'
 import type { ComparisonSnapshot } from './comparison-snapshot.js'
 
@@ -23,6 +23,13 @@ export function requireLayout(value: unknown): LayoutPreset {
   return layout
 }
 
+function parseModel(model: Partial<ComparisonSlot['model']> | null | undefined): ComparisonSlot['model'] {
+  return {
+    provider: text(model?.provider, '供应商', 240), model: text(model?.model, '模型', 240),
+    ...(model?.reasoningEffort === undefined ? {} : {reasoningEffort: text(model.reasoningEffort, '推理等级', 80)}),
+  }
+}
+
 export function layoutModelChanges(value: unknown): ComparisonLayoutModelChange[] {
   if (value === undefined) return []
   const limit = LAYOUT_PRESET_LIST.reduce((sum, layout) => sum + layout.count, 0)
@@ -35,10 +42,7 @@ export function layoutModelChanges(value: unknown): ComparisonLayoutModelChange[
       throw new ComparisonError('bad-request', '布局的窗口编号无效。')
     }
     changed.add(`${layout.id}:${index}`)
-    const model = change.model === null ? null : {
-      provider: text(change.model?.provider, '供应商', 240), model: text(change.model?.model, '模型', 240),
-      ...(change.model?.reasoningEffort === undefined ? {} : {reasoningEffort: text(change.model.reasoningEffort, '推理等级', 80)}),
-    }
+    const model = change.model === null ? null : parseModel(change.model)
     return {layout: layout.id, index, model}
   })
 }
@@ -72,9 +76,7 @@ export function parseSlots(input: unknown, allowUnsetModel: boolean, limit = 3):
   }
   return input.map((slot, index) => {
     if (!slot || typeof slot !== 'object' || Array.isArray(slot)) throw new ComparisonError('bad-request', '窗口配置无效。')
-    const model = allowUnsetModel && slot?.model === undefined ? undefined : {
-      provider: text(slot?.model?.provider, '供应商', 240), model: text(slot?.model?.model, '模型', 240),
-    }
+    const model = allowUnsetModel && slot.model === undefined ? undefined : parseModel(slot.model)
     return {title: text(slot.title || `窗口 ${index + 1}`, '窗口名称', 80),
       ...(!slot.title ? {generatedTitle: true as const} : {}),
       ...(model ? {model} : {}), instruction: typeof slot?.instruction === 'string' ? slot.instruction.slice(0, 4000) : '',

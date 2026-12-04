@@ -7,6 +7,9 @@ import { createSessionDeletion, createWorkbenchSessionDeletion } from './session
 import { installNativeWorktreeHooks } from './native-worktree-hooks.js'
 import { sessionControllerOf, validateComparisonModel } from './model-catalog.js'
 import type { MultipaneHostContext } from './host-context.js'
+import { mapDshHostError } from './host-errors.js'
+import { dshWorkbenchData } from './workbench-data.js'
+import { dshWorkbenchAdoption } from './workbench-adoption.js'
 
 export type { AgentFace, MultipaneHostContext, SessionFace } from './host-context.js'
 export const name = 'dsh-multipane'
@@ -15,11 +18,16 @@ export const inject = ['webServer', 'sessions', 'connection', 'agents', 'session
 const errorMessage = (error: unknown) => error instanceof Error ? error.message : String(error)
 
 export function apply(ctx: MultipaneHostContext): void {
+  dshWorkbenchData().run(() => mountWorkbench(ctx))
+}
+
+function mountWorkbench(ctx: MultipaneHostContext): void {
   // The shared core renders platform names in its user-facing text; tell it which
   // host this is. DSH stays "DSH"; other adapters pass their own name.
   setPlatformName('DSH')
   const comparisons = new ComparisonService(ctx, {
     directWorktreeCleanupOnly: true,
+    adoption: dshWorkbenchAdoption,
     keepOtherWindowsOnAdoption: true,
     validateModel: model => validateComparisonModel(ctx, model),
     models: async () => {
@@ -31,18 +39,21 @@ export function apply(ctx: MultipaneHostContext): void {
   })
   const sessionDeletion = createSessionDeletion(comparisons.native.nativeSessionDeletion, comparisons)
   const workbenchDeletion = createWorkbenchSessionDeletion(comparisons.workbenchSessionDeletion, comparisons)
-  ctx.effect(() => comparisons.activate(), 'multipane: comparison lifecycle')
-  const prepareNativeWorktree = installNativeWorktreeHooks(ctx, comparisons)
-  ctx.on?.('workspace/session-unarchiving', async ({ sessionId }) => {
-    await comparisons.noteIndividuallyRestoredMember(sessionId).catch(error => {
-      console.warn('[请外援] 暂时无法保存子会话的侧栏显示状态：', errorMessage(error))
-    })
-  })
+  const {data} = comparisons.store
   ctx.effect(() => {
+    const dispose = data.run(() => comparisons.activate())
+    return () => data.run(dispose)
+  }, 'multipane: comparison lifecycle')
+  const prepareNativeWorktree = installNativeWorktreeHooks(ctx, comparisons)
+  ctx.on?.('workspace/session-unarchiving', ({ sessionId }) => data.run(() =>
+    comparisons.noteIndividuallyRestoredMember(sessionId).catch(error => {
+      console.warn('[请外援] 暂时无法保存子会话的侧栏显示状态：', errorMessage(error))
+    })))
+  ctx.effect(() => data.run(() => {
     const logError = (error: unknown) => console.warn('[请外援] 会话永久删除尚未完成：', errorMessage(error))
     void sessionDeletion.resume(logError).catch(logError)
       .then(() => workbenchDeletion.resume(logError)).catch(logError)
-  }, 'multipane: resume confirmed session deletions')
+  }), 'multipane: resume confirmed session deletions')
   if (ctx.inject) ctx.inject(['tools'], scope => registerComparisonTools(scope, comparisons))
   else if (ctx.get?.('tools')) registerComparisonTools(ctx, comparisons)
   const handlers = createSessionManagementHandlers(comparisons, sessionDeletion, workbenchDeletion)
@@ -52,7 +63,7 @@ export function apply(ctx: MultipaneHostContext): void {
     return {restored: await prepareNativeWorktree(sessionId, cwd)}
   })
   for (const [method, handler] of createComparisonHandlers(comparisons, {
-    requireWorkbenchWorktrees: true, directWorktreeCleanupOnly: true,
+    requireWorkbenchWorktrees: true, directWorktreeCleanupOnly: true, isolateNextRound: dshWorkbenchAdoption.isolateNextRound,
   })) {
     handlers.set(method, p => {
       if (Array.isArray(p.admittingSessionIds) && p.admittingSessionIds.length) {
@@ -68,6 +79,9 @@ export function apply(ctx: MultipaneHostContext): void {
   const handler = createWorkbenchHttpHandler(handlers, {
     allowWhitespaceBody: true,
     authorize: request => ctx.connection.requestRejection(request) === undefined,
+    mapError: mapDshHostError,
   })
-  ctx.effect(() => ctx.webServer.register({kind: 'prefix', path: WORKBENCH_API_PREFIX, handler}), 'dsh-multipane: api')
+  ctx.effect(() => ctx.webServer.register({
+    kind: 'prefix', path: WORKBENCH_API_PREFIX, handler: (request, response) => data.run(() => handler(request, response)),
+  }), 'dsh-multipane: api')
 }

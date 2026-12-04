@@ -8,6 +8,8 @@ export const NATIVE_SLOT_CHILDREN = {
 
 const CONVERSATION_FACTORY = 'conversation.content'
 const OPEN_TIMEOUT_MS = 20_000
+const MODEL_TIMEOUT_MS = 35_000
+const MODEL_UNAVAILABLE = '当前 DSH 无法加载此布局的原生模型选择。'
 
 interface ReactHost {
   createElement(type: any, props: any, ...children: any[]): any
@@ -63,13 +65,15 @@ interface ModelDirectory {
 interface LayoutModelPicker {
   directoryFor(sessionId: string): ModelDirectory | undefined
   selectModel(sessionId: string, selection: ComparisonModel): Promise<unknown>
-  readTaskModel?(sessionId: string): Promise<{ managed: boolean; model?: ComparisonModel }>
+  readTaskModel?(sessionId: string, signal: AbortSignal): Promise<TaskModel>
   selectTaskModel?(sessionId: string, selection: ComparisonModel): Promise<unknown>
 }
 
+type TaskModel = { managed: boolean; model?: ComparisonModel }
+
 type Retention =
   | { phase: 'opening' }
-  | { phase: 'open'; reference: SessionReference }
+  | { phase: 'open'; reference: SessionReference; model: 'history' | 'loading' | 'unavailable' | 'ready'; retryModel?: () => void }
   | { phase: 'failed'; message: string }
 
 const conversationFrame = {
@@ -95,9 +99,9 @@ function nativeLink(event: MouseEvent | KeyboardEvent): { element: HTMLElement; 
 }
 
 export function createNativeConversation(React: ReactHost, sessions: Sessions | undefined, layoutModels?: LayoutModelPicker,
-  sidebar?: NativeSidebar) {
+  sidebar?: NativeSidebar, preserveDraft?: (sessionId: string) => boolean) {
   const h = React.createElement
-  const modelLeases = new WeakMap<ModelDirectory, { count: number; release(): void }>()
+  const modelLeases = new WeakMap<ModelDirectory, { sessionId: string; task: boolean; count: number; release(): void }>()
   const replaying = new WeakSet<HTMLElement>()
 
   function routeLink(event: MouseEvent, sessionId: string): void {
@@ -128,12 +132,26 @@ export function createNativeConversation(React: ReactHost, sessions: Sessions | 
   function retainLayoutModels(sessionId: string, taskSelection?: { model?: ComparisonModel }): () => void {
     const picker = layoutModels
     const directory = picker?.directoryFor(sessionId)
-    if (!picker || !directory?.store?.getSnapshot || !directory?.projected?.getSnapshot || !directory?.sessions?.selectModel) {
-      throw new Error('当前 DSH 无法加载此布局的原生模型选择。')
+    if (!picker || !directory ||
+      typeof (taskSelection ? picker.selectTaskModel : picker.selectModel) !== 'function') {
+      throw new Error(MODEL_UNAVAILABLE)
     }
     let lease = modelLeases.get(directory)
+    if (lease && (lease.sessionId !== sessionId || lease.task !== Boolean(taskSelection))) throw new Error(MODEL_UNAVAILABLE)
     if (!lease) {
       const { store, sessions, projected } = directory
+      const original = {
+        store: Reflect.getOwnPropertyDescriptor(directory, 'store'),
+        sessions: Reflect.getOwnPropertyDescriptor(directory, 'sessions'),
+      }
+      if (!original.store?.writable || !original.sessions?.writable ||
+          typeof store?.getSnapshot !== 'function' || typeof store.subscribe !== 'function' ||
+          typeof store.set !== 'function' || typeof store.update !== 'function' ||
+          typeof projected?.getSnapshot !== 'function' || typeof sessions?.selectModel !== 'function') {
+        throw new Error(MODEL_UNAVAILABLE)
+      }
+      const initial = store.getSnapshot()
+      if (!initial || typeof initial !== 'object') throw new Error(MODEL_UNAVAILABLE)
       let cached: ModelSnapshot | undefined
       let blank: typeof cached
       let ownModel = taskSelection?.model
@@ -165,7 +183,7 @@ export function createNativeConversation(React: ReactHost, sessions: Sessions | 
         // state itself. A rejection or an unwrapped value strands its spinner.
         try {
           if (!taskSelection) return { ok: true, value: await picker.selectModel(sessionId, selection) }
-          if (!picker.selectTaskModel) throw new Error('当前 DSH 无法保存此窗口的模型。')
+          if (typeof picker.selectTaskModel !== 'function') throw new Error('当前 DSH 无法保存此窗口的模型。')
           const result = await picker.selectTaskModel(sessionId, selection)
           const confirmed = (result as { selected?: ComparisonModel } | undefined)?.selected
           ownModel = confirmed ?? selection
@@ -177,11 +195,26 @@ export function createNativeConversation(React: ReactHost, sessions: Sessions | 
           return { ok: false, error: { code: error?.code ?? 'selection-failed', message: error?.message ?? String(failure) } }
         }
       } }
-      directory.store = scopedStore
-      directory.sessions = scopedSessions
-      lease = { count: 0, release() {
-        if (directory.store === scopedStore) directory.store = store
-        if (directory.sessions === scopedSessions) directory.sessions = sessions
+      const restore = () => {
+        for (const [field, scoped] of [['store', scopedStore], ['sessions', scopedSessions]] as const) {
+          try {
+            if (Reflect.getOwnPropertyDescriptor(directory, field)?.value === scoped) {
+              Reflect.defineProperty(directory, field, original[field]!)
+            }
+          } catch { /* The host may have replaced the field while the pane was open. */ }
+        }
+      }
+      try {
+        if (!Reflect.defineProperty(directory, 'store', { ...original.store, value: scopedStore }) ||
+            !Reflect.defineProperty(directory, 'sessions', { ...original.sessions, value: scopedSessions })) {
+          throw new Error(MODEL_UNAVAILABLE)
+        }
+      } catch (error) {
+        restore()
+        throw error
+      }
+      lease = { sessionId, task: Boolean(taskSelection), count: 0, release() {
+        restore()
         modelLeases.delete(directory)
       } }
       modelLeases.set(directory, lease)
@@ -204,7 +237,7 @@ export function createNativeConversation(React: ReactHost, sessions: Sessions | 
   }
 
   function RetainedConversation({
-    sessions, sessionId, SessionProvider, renderFactorySlot, fallback, layoutManaged, taskModelManaged, historyOnly, onReady,
+    sessions, sessionId, SessionProvider, renderFactorySlot, fallback, layoutManaged, taskModelManaged, historyOnly = false, onReady,
     nativeLinkSidebar,
   }: NativeConversationProps & Required<NativeConversationKit> & { sessions: Sessions }): any {
     const [retention, setRetention] = React.useState<Retention>({ phase: 'opening' })
@@ -213,11 +246,17 @@ export function createNativeConversation(React: ReactHost, sessions: Sessions | 
       let reference: SessionReference | undefined
       let releaseModels: (() => void) | undefined
       let live = true
-      let timeout: ReturnType<typeof setTimeout> | undefined
+      let conversationReady = false
+      let openTimeout: ReturnType<typeof setTimeout> | undefined
+      let modelTimeout: ReturnType<typeof setTimeout> | undefined
+      let modelRequest: AbortController | undefined
+      let taskModel: TaskModel | 'loading' | undefined
       const release = () => {
         const held = reference
         reference = undefined
-        if (timeout !== undefined) clearTimeout(timeout)
+        clearTimeout(openTimeout)
+        clearTimeout(modelTimeout)
+        modelRequest?.abort()
         releaseModels?.()
         releaseModels = undefined
         held?.release()
@@ -233,34 +272,71 @@ export function createNativeConversation(React: ReactHost, sessions: Sessions | 
         const retained = sessions.retain(sessionId, { source: 'multipane' })
         reference = retained
         if (retained.sessionId !== sessionId) throw new Error('宿主返回了不匹配的会话。')
-        timeout = setTimeout(() => fail(new Error('打开会话超时。')), OPEN_TIMEOUT_MS)
-        const open = (selection?: { managed: boolean; model?: ComparisonModel }) => {
-          if (!live) return
+        openTimeout = setTimeout(() => fail(new Error('打开会话超时。')), OPEN_TIMEOUT_MS)
+        const open = () => {
+          if (!live || !conversationReady) return
+          if (historyOnly) {
+            setRetention({ phase: 'open', reference: retained, model: 'history' })
+            return
+          }
+          const retryModel = taskModelManaged ? loadTaskModel : undefined
+          if (taskModel === 'loading') {
+            setRetention({ phase: 'open', reference: retained, model: 'loading' })
+            return
+          }
+          let model: 'ready' | 'unavailable' = 'ready'
           try {
-            if (selection?.managed) releaseModels = retainLayoutModels(sessionId, selection)
+            if (taskModelManaged && typeof taskModel?.managed !== 'boolean') throw new Error(MODEL_UNAVAILABLE)
+            if (taskModel?.managed) releaseModels = retainLayoutModels(sessionId, taskModel)
             else if (layoutManaged && !taskModelManaged) releaseModels = retainLayoutModels(sessionId)
-          } catch (error) { fail(error); return }
-          clearTimeout(timeout)
-          setRetention({ phase: 'open', reference: retained })
+          } catch {
+            model = 'unavailable'
+          }
+          setRetention({ phase: 'open', reference: retained, model, retryModel })
         }
-        if (taskModelManaged) {
-          const model = Promise.resolve().then(() => {
-            if (!layoutModels?.readTaskModel) throw new Error('当前 DSH 无法读取此窗口的模型。')
-            return layoutModels.readTaskModel(sessionId)
-          })
-          void Promise.all([retained.ready, model]).then(([, selection]) => open(selection), fail)
-        } else void retained.ready.then(() => open(), fail)
+        function loadTaskModel() {
+          if (!live || modelRequest) return
+          const request = new AbortController()
+          modelRequest = request
+          taskModel = 'loading'
+          open()
+          const complete = (selection?: TaskModel) => {
+            if (!live || modelRequest !== request) return
+            clearTimeout(modelTimeout)
+            modelRequest = undefined
+            taskModel = selection
+            open()
+          }
+          modelTimeout = setTimeout(() => {
+            complete()
+            request.abort()
+          }, MODEL_TIMEOUT_MS)
+          void Promise.resolve().then(() => {
+            request.signal.throwIfAborted()
+            return layoutModels?.readTaskModel?.(sessionId, request.signal)
+          }).then(complete, () => complete())
+        }
+        if (taskModelManaged && !historyOnly) loadTaskModel()
+        void retained.ready.then(() => {
+          clearTimeout(openTimeout)
+          conversationReady = true
+          open()
+        }, fail)
       } catch (error) {
         fail(error)
       }
       return () => {
         live = false
-        release()
+        try {
+          if (conversationReady && reference && !historyOnly) preserveDraft?.(sessionId)
+        } finally {
+          release()
+        }
       }
-    }, [sessions, sessionId, attempt, layoutManaged, taskModelManaged])
+    }, [sessions, sessionId, attempt, layoutManaged, taskModelManaged, historyOnly])
     React.useEffect(() => {
-      if (retention.phase === 'open') onReady?.()
-    }, [retention, onReady])
+      if (!historyOnly && retention.phase === 'open' && retention.model === 'ready') onReady?.()
+    }, [retention, historyOnly, onReady])
 
     if (retention.phase === 'opening') return h('p', { role: 'status' }, '正在打开会话…')
     if (retention.phase === 'failed') {
@@ -272,7 +348,7 @@ export function createNativeConversation(React: ReactHost, sessions: Sessions | 
     }
     const captureMenu = nativeLinkSidebar ? (event: MouseEvent | KeyboardEvent) => routeLinkMenu(event, sessionId) : undefined
     return h('div', { style: conversationFrame, 'data-multipane-native-conversation': sessionId,
-      'data-multipane-history-only': historyOnly || undefined,
+      'data-multipane-history-only': historyOnly || retention.model !== 'ready' || undefined,
       onClickCapture: nativeLinkSidebar ? (event: MouseEvent) => routeLink(event, sessionId) : undefined,
       onContextMenuCapture: captureMenu, onKeyDownCapture: captureMenu,
     },
@@ -280,6 +356,11 @@ export function createNativeConversation(React: ReactHost, sessions: Sessions | 
         renderFactorySlot(CONVERSATION_FACTORY, { variant: 'embedded', phase: 'active', hero: false }, {
           fallback: fallback ?? h('p', { role: 'status' }, 'DSH 原生对话暂不可用。'),
         })),
+      !historyOnly && retention.model === 'unavailable' && h('div', { role: 'status' },
+        h('p', null, MODEL_UNAVAILABLE),
+        h('button', { type: 'button', onClick: retention.retryModel ?? (() => setAttempt((previous) => previous + 1)) }, '重试'),
+      ),
+      !historyOnly && retention.model === 'loading' && h('p', { role: 'status' }, '正在读取窗口模型…'),
     )
   }
 

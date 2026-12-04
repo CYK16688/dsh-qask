@@ -2,25 +2,27 @@ import assert from 'node:assert/strict'
 import { execFile } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
 import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
+import { homedir, tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { after, test } from 'node:test'
 import { promisify } from 'node:util'
 import { apply, inject } from '../lib/index.js'
 import { ComparisonStore } from '../lib/comparison-store.js'
 import { storePath } from '../lib/store.js'
+import { dshWorkbenchData } from '../lib/workbench-data.js'
 
 const exec = promisify(execFile)
 const hubSessionId = 'hub-1'
-const testDshHome = await mkdtemp(join(tmpdir(), 'dsh-multipane-home-'))
+const testDshHome = await realpath(await mkdtemp(join(tmpdir(), 'dsh-multipane-home-')))
+const data = dshWorkbenchData(testDshHome)
 process.env.DSH_HOME = testDshHome
 after(() => rm(testDshHome, { recursive: true, force: true }))
 
-async function fixture(t, nativeFileCandidates = false) {
+async function fixture(t, nativeFileCandidates = false, replaceablePrompt = true) {
   const root = await mkdtemp(join(tmpdir(), 'dsh-multipane-test-'))
   t.after(() => rm(root, { recursive: true, force: true }))
   const workspace = await realpath(root)
-  const statePath = storePath(workspace, hubSessionId)
+  const statePath = data.run(() => storePath(workspace, hubSessionId))
   const created = []
   const services = new Map()
   const listeners = new Map()
@@ -34,6 +36,7 @@ async function fixture(t, nativeFileCandidates = false) {
     },
     sessionController: {
       async resolveAgent() { assert.fail('this fixture must not resume an agent') },
+      async prompt() { return { accepted: true } },
     },
     agents: {
       async create(options) {
@@ -45,6 +48,7 @@ async function fixture(t, nativeFileCandidates = false) {
     on(name, callback) { listeners.set(name, callback) },
     get(name) { return services.get(name) },
   }
+  if (!replaceablePrompt) Object.freeze(ctx.sessionController)
   if (nativeFileCandidates) {
     services.set('sessionFileReferences', {
       list(agent, _query, signal) {
@@ -85,6 +89,53 @@ async function initGit(workspace) {
   await exec('git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.test',
     'commit', '--quiet', '--allow-empty', '-m', 'initial'], { cwd: workspace })
 }
+
+test('DSH business errors keep actionable HTTP responses without exposing host diagnostics', async t => {
+  const f = await fixture(t)
+  const sessionId = 'missing-native-session'
+  const method = 'comparison.task.model.get'
+  const secret = '/private/host/session-index'
+  const remote = code => Object.assign(new Error(secret), {
+    name: 'RemoteError', code, isDSHRemoteError: true, details: {path: secret},
+  })
+  const missing = Object.assign(new Error(secret), {
+    name: 'SessionQueryError', code: 'SESSION_QUERY_SESSION_NOT_FOUND',
+  })
+  const warn = t.mock.method(console, 'warn', () => {})
+  const cases = [
+    [missing, 404, 'not-found', '找不到此 DSH 会话。'],
+    [remote('session/not-found'), 404, 'not-found', '找不到此 DSH 会话。'],
+    [remote('session/model-unavailable'), 400, 'model-unavailable', '请选择可用的模型。'],
+    [remote('session/writer-held'), 409, 'session-busy', '此会话正在使用中，请稍后重试。'],
+    [remote('gateway/internal'), 500, 'internal', '服务器内部错误，请重试。'],
+    [Object.assign(new Error(secret), {code: 'session/model-unavailable'}), 500, 'internal', '服务器内部错误，请重试。'],
+  ]
+  for (const [failure, status, code, message] of cases) {
+    f.services.set('sessionQuery', { observeSession() { throw failure } })
+    const response = await f.call(method, {sessionId})
+    assert.equal(response.status, status)
+    assert.deepEqual(response.json, {ok: false, error: {code, message}})
+  }
+  f.services.set('workspaceRegistry', {archivedSessionIds: [sessionId]})
+  const archived = await f.call(method, {sessionId})
+  assert.equal(archived.status, 409)
+  assert.equal(archived.json.error.code, 'session-archived')
+  assert.equal(warn.mock.callCount(), 2, 'only unexpected failures reach internal logging')
+})
+
+test('native prompt shape drift preserves its own route and blocks unverified worktree deletion', async t => {
+  const f = await fixture(t, false, false)
+  await initGit(f.workspace)
+  const checkout = join(f.workspace, 'retained-checkout')
+  await exec('git', ['worktree', 'add', '-qb', 'retain-checkout', checkout], { cwd: f.workspace })
+  f.ctx.agents.list = () => []
+  const id = 'git-worktree:' + createHash('sha256').update(checkout).digest('hex')
+  const { items: [item] } = await f.ok('comparison.cleanup.project.delete.preview', { cwd: f.workspace, id })
+  assert.equal(item.canRemove, false)
+  assert.match(item.reason, /无法核对工作树的实时会话状态/)
+  assert.deepEqual(await f.ctx.sessionController.prompt(), { accepted: true })
+  assert.equal(await realpath(checkout), checkout)
+})
 
 test('native DSH access rebuilds a deleted worktree only when the ordinary conversation continues', async (t) => {
   const f = await fixture(t, true)
@@ -139,7 +190,17 @@ test('native DSH access rebuilds a deleted worktree only when the ordinary conve
 
 test('native DSH workbench launch and resume require a Git starting point', async (t) => {
   const f = await fixture(t)
-  const input = {clientRequestId: randomUUID(), nativeWorkbench: true, layout: 'dual', cwd: f.workspace}
+  const safe = await mkdtemp(join(homedir(), '.qask-git-setup-test-'))
+  t.after(() => rm(safe, {recursive: true, force: true}))
+  const settings = await f.ok('comparison.settings.get', {})
+  await f.ok('comparison.settings.save', {settings: {...settings, worktree: {...settings.worktree, location: 'adjacent'}}})
+  t.after(() => f.ok('comparison.settings.save', {settings}))
+  const input = {clientRequestId: randomUUID(), nativeWorkbench: true, layout: 'dual', cwd: safe}
+  const unsafe = await f.call('comparison.standalone.open', {...input, cwd: f.workspace})
+  assert.equal(unsafe.status, 400)
+  assert.equal(unsafe.json.error.code, 'worktree-location')
+  const invalidDirectory = await f.call('comparison.worktree.directory.check', {path: f.workspace})
+  assert.equal(invalidDirectory.json.error.code, 'worktree-location')
   const missing = await f.call('comparison.standalone.open', input)
   assert.equal(missing.json.error.code, 'git-setup-required')
   const skipped = await f.call('comparison.standalone.open', {...input, requireGitChoice: true, chatOnly: true})
@@ -149,7 +210,7 @@ test('native DSH workbench launch and resume require a Git starting point', asyn
   const skippedResume = await f.call('comparison.git.launch', {runId: randomUUID(), chatOnly: true})
   assert.equal(skippedResume.json.error.code, 'git-setup-required')
   assert.equal(f.created.length, 0)
-  await assert.rejects(readFile(join(f.workspace, '.git', 'HEAD')), {code: 'ENOENT'})
+  await assert.rejects(readFile(join(safe, '.git', 'HEAD')), {code: 'ENOENT'})
 })
 
 test('new merges use the integration endpoint', async (t) => {

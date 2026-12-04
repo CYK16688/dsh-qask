@@ -3,7 +3,6 @@ import { mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import type { ComparisonService } from './comparison.js'
 import { ComparisonError } from './comparison-helpers.js'
-import { workbenchDataHome } from './data-home.js'
 import { platformName } from './platform.js'
 import { NativeSessionDeleteError, type NativeSessionDeletionPort } from './session-deletion-port.js'
 import { panesSessionRemovalImpact } from './store.js'
@@ -16,8 +15,8 @@ const validId = (id: string) => id.length > 0 && id.length <= 240 &&
 /** Recovery stores only the confirmed session ID and its revision. */
 export function createSessionDeletion(native: NativeSessionDeletionPort,
   comparisons: Pick<ComparisonService, 'sessionRemovalImpact' | 'forgetSession'>,
-  directory = join(workbenchDataHome(), 'plugin-data', 'dsh-multipane', 'session-deletions'), hostName = platformName()) {
-  const previews = new Map<string, { token: string; revision: string; impact: string; expiresAt: number }>()
+  directory: string, hostName = platformName()) {
+  const previews = new Map<string, { token: string; revision: string; impact?: string; expiresAt: number }>()
   const running = new Set<string>()
   const pendingPath = (id: string) => join(directory, id + '.json')
 
@@ -36,11 +35,20 @@ export function createSessionDeletion(native: NativeSessionDeletionPort,
 
   async function preview(sessionId: string) {
     if (!validId(sessionId)) throw new NativeSessionDeleteError('unsupported', `无法识别此 ${hostName} 会话。`)
-    const data = await impact(sessionId)
-    for (const [id, entry] of previews) if (entry.expiresAt <= Date.now()) previews.delete(id)
+    const pending = await readJob(sessionId)
     const token = randomUUID()
+    const now = Date.now()
+    for (const [id, entry] of previews) if (entry.expiresAt <= now) previews.delete(id)
+    const expiresAt = now + 5 * 60_000
+    if (pending) {
+      // The original confirmation covers the remaining work even when the
+      // native chat log can no longer supply a preview.
+      previews.set(sessionId, { token, revision: pending.revision, expiresAt })
+      return { title: '', directories: [], workbenches: [], requiresRestart: false, token, pending: true as const }
+    }
+    const data = await impact(sessionId)
     previews.set(sessionId, { token, revision: data.session.revision, impact: JSON.stringify([data.directories, data.workbenches]),
-      expiresAt: Date.now() + 5 * 60_000 })
+      expiresAt })
     return { title: data.session.title, directories: data.directories, workbenches: data.workbenches,
       requiresRestart: false, token }
   }
@@ -50,12 +58,37 @@ export function createSessionDeletion(native: NativeSessionDeletionPort,
     await rm(pendingPath(job.sessionId), { force: true })
   }
 
-  async function readJob(sessionId: string): Promise<PendingDeletion> {
-    const job = JSON.parse(await readFile(pendingPath(sessionId), 'utf8')) as PendingDeletion
-    if (job.sessionId !== sessionId || typeof job.revision !== 'string' || !job.revision) {
-      throw new Error('无法读取已确认的会话删除任务。')
+  async function readJob(sessionId: string): Promise<PendingDeletion | undefined> {
+    const saved = await readFile(pendingPath(sessionId), 'utf8').catch(error => {
+      if (error.code !== 'ENOENT') throw error
+    })
+    if (saved === undefined) return
+    try {
+      const job = JSON.parse(saved) as PendingDeletion | null
+      if (job?.sessionId === sessionId && typeof job.revision === 'string' && job.revision) return job
+    } catch {
+      // Retain the confirmation file if the host cannot read it.
     }
-    return job
+    throw new NativeSessionDeleteError('pending', '无法读取已确认的会话删除任务。')
+  }
+
+  async function complete(job: PendingDeletion, created = false) {
+    try {
+      await finish(job)
+      return { status: 'removed' as const }
+    } catch (error) {
+      if (error instanceof NativeSessionDeleteError && error.code === 'pending') throw error
+      if (error instanceof NativeSessionDeleteError && error.code === 'stale') {
+        await rm(pendingPath(job.sessionId), { force: true })
+        throw error
+      }
+      if ((error instanceof NativeSessionDeleteError && (error.code === 'busy' || error.code === 'unsupported')) ||
+          (error instanceof ComparisonError && error.code === 'busy')) {
+        if (created) await rm(pendingPath(job.sessionId), { force: true })
+        throw error
+      }
+      throw new NativeSessionDeleteError('pending', '删除尚未完成，请重新核对后再试。', { cause: error })
+    }
   }
 
   async function remove(sessionId: string, token: string) {
@@ -66,6 +99,14 @@ export function createSessionDeletion(native: NativeSessionDeletionPort,
     if (running.has(sessionId)) throw new NativeSessionDeleteError('busy', '正在删除这个会话。')
     running.add(sessionId)
     try {
+      if (recorded.impact === undefined) {
+        const job = await readJob(sessionId)
+        if (previews.get(sessionId) === recorded) previews.delete(sessionId)
+        if (!job || job.revision !== recorded.revision) {
+          throw new NativeSessionDeleteError('stale', '删除确认已过期。')
+        }
+        return await complete(job)
+      }
       const data = await impact(sessionId)
       if (data.session.revision !== recorded.revision || JSON.stringify([data.directories, data.workbenches]) !== recorded.impact) {
         if (previews.get(sessionId) === recorded) previews.delete(sessionId)
@@ -79,22 +120,12 @@ export function createSessionDeletion(native: NativeSessionDeletionPort,
         created = true
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error
-        if ((await readJob(sessionId)).revision !== job.revision) {
+        if ((await readJob(sessionId))?.revision !== job.revision) {
           throw new NativeSessionDeleteError('busy', '此会话已有未完成的删除任务，且会话记录已变化。')
         }
       }
-      previews.delete(sessionId)
-      try {
-        await finish(job)
-        return { status: 'removed' as const }
-      } catch (error) {
-        if ((error instanceof NativeSessionDeleteError && (error.code === 'busy' || error.code === 'stale' || error.code === 'unsupported')) ||
-          (error instanceof ComparisonError && error.code === 'busy')) {
-          if (created) await rm(pendingPath(sessionId), { force: true })
-          throw error
-        }
-        throw new Error('删除尚未完成，请重新核对后再试。', { cause: error })
-      }
+      if (previews.get(sessionId) === recorded) previews.delete(sessionId)
+      return await complete(job, created)
     } finally {
       running.delete(sessionId)
     }
@@ -110,7 +141,8 @@ export function createSessionDeletion(native: NativeSessionDeletionPort,
       if (!entry.isFile() || !entry.name.endsWith('.json') || !validId(id) || running.has(id)) continue
       running.add(id)
       try {
-        await finish(await readJob(id))
+        const job = await readJob(id)
+        if (job) await finish(job)
       } catch (error) {
         if (error instanceof NativeSessionDeleteError && error.code === 'stale') await rm(pendingPath(id), { force: true })
         onError(error)
@@ -125,7 +157,7 @@ export function createSessionDeletion(native: NativeSessionDeletionPort,
 
 export function createWorkbenchSessionDeletion(native: NativeSessionDeletionPort, comparisons: Pick<ComparisonService,
   'inspectWorkbenchDeletion' | 'deleteWorkbenchConversation' | 'pendingWorkbenchDeletions'>,
-  isActiveSessionError?: (error: unknown) => boolean) {
+  legacyPanesDirectory: string | undefined, isActiveSessionError?: (error: unknown) => boolean) {
   type Scope = Awaited<ReturnType<ComparisonService['inspectWorkbenchDeletion']>>
   const previews = new Map<string, {token: string; fingerprint: string; expiresAt: number}>()
 
@@ -159,7 +191,7 @@ export function createWorkbenchSessionDeletion(native: NativeSessionDeletionPort
       for (const member of descendants) if (member.external) preserved.add(member.sessionId)
       const family = [{sessionId, parentSessionId: undefined}, ...descendants.filter(member => !member.external)]
       const shared = await Promise.all(family.map(async ({sessionId: id}) =>
-        scope.isShared(id) || (await panesSessionRemovalImpact(id)).workbenchCount > 0))
+        scope.isShared(id) || (await panesSessionRemovalImpact(legacyPanesDirectory, id)).workbenchCount > 0))
       if (shared.some(Boolean)) {
         for (const member of family) preserved.add(member.sessionId)
         continue
@@ -198,7 +230,7 @@ export function createWorkbenchSessionDeletion(native: NativeSessionDeletionPort
           throw new NativeSessionDeleteError('stale', '组合新增了子会话，请重新确认删除。')
         }
       }
-      if ((await panesSessionRemovalImpact(job.sessionId)).workbenchCount) {
+      if ((await panesSessionRemovalImpact(legacyPanesDirectory, job.sessionId)).workbenchCount) {
         throw new NativeSessionDeleteError('stale', '会话已加入其他组合，请重新确认删除。')
       }
       requiresRestart ||= data?.requiresRestart === true

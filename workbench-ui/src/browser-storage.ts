@@ -1,6 +1,7 @@
 export interface BrowserStorage {
   getItem(key: string): string | null
   setItem(key: string, value: string): void
+  removeItem?(key: string): void
 }
 
 let override: BrowserStorage | undefined

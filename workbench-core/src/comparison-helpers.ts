@@ -4,10 +4,9 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { realpath } from 'node:fs/promises'
 import { dirname, isAbsolute } from 'node:path'
-import { isDeepStrictEqual } from 'node:util'
-import type { ComparisonNative, ComparisonNativeEvent, ComparisonNativeObservation } from './host.js'
+import type { ComparisonNativeEvent, ComparisonNativeObservation } from './host.js'
 import { contentText, broadcastMessageMatches, readBroadcastProgress, type TestEvidenceOptions } from './broadcast-results.js'
-import { hasWorkbenchCleanupRecovery, hasWorkbenchConversation } from './comparison-types.js'
+import { hasWorkbenchCleanupRecovery, hasWorkbenchConversation, isNativeMainline } from './comparison-types.js'
 import type { ComparisonDispatch, ComparisonRun, ComparisonRoute, ComparisonSelection, WorkbenchGroup, WorkbenchMember } from './comparison-types.js'
 import type { ComparisonDatabase } from './comparison-store.js'
 import type { ComparisonApplicationIntent } from './comparison-types.js'
@@ -18,9 +17,7 @@ export class ComparisonError extends Error {
   constructor(readonly code: string, text: string, readonly status = 400) { super(text) }
 }
 
-type Native = ComparisonNative
 const now = () => new Date().toISOString()
-const message = (error: unknown) => error instanceof Error ? error.message : String(error)
 
 export function ownsSession(route: ComparisonRoute, sessionId: string): boolean {
   return route.sessionId === sessionId || Boolean(route.priorAttempts?.some(attempt => attempt.sessionId === sessionId))
@@ -29,11 +26,6 @@ export function ownsSession(route: ComparisonRoute, sessionId: string): boolean 
 export function isWorkbenchRouteSession(route: ComparisonRoute, sessionId: string): boolean {
   const prefix = `session-comparison-${route.id}-`
   return sessionId.startsWith(prefix) && /^[1-9]\d*$/.test(sessionId.slice(prefix.length))
-}
-
-export function isNativeMainline(run: ComparisonRun, route: ComparisonRoute): boolean {
-  return run.nativeWorkbench === true && run.entry === 'task' && route.id === 'mainline' &&
-    route.sessionId === run.sourceSessionId
 }
 
 export function workbenchUserMessage(event: ComparisonNativeEvent) {
@@ -243,13 +235,30 @@ export function adoptionRequestEvidence(events: readonly ComparisonNativeEvent[]
   if (result.status !== 'completed' || result.endSeq === undefined) return
   const matches = (message: any) => message?.source?.kind === 'user' &&
     broadcastMessageMatches(message, dispatch.requestId, dispatch.nativeMessageId)
-  const user = events.find(event => event.type === 'user/message' && matches(event.data.message ?? event.data))
-  if (!user || !events.some(event => event.type === 'turn/end' && user.seq < event.seq && event.seq <= result.endSeq! &&
-      event.data.turn === user.data.turn && event.data.reason?.kind === 'completed')) return
-  const queued = events.find(event => event.type === 'agent/inbox/spliced' && event.seq < user.seq &&
-    Array.isArray(event.data.inserted) && event.data.inserted.some(matches))
-  const request = queued ?? user
-  return {seq: request.seq, ...(Number.isFinite(request.time) && {time: request.time})}
+  let turn: number | undefined
+  let queued: ComparisonNativeEvent | undefined
+  let user: ComparisonNativeEvent | undefined
+  for (const event of events) {
+    if (event.seq > result.endSeq) break
+    if (event.type === 'turn/start') {
+      if (user) return
+      turn = event.data.turn
+    } else if (event.type === 'turn/end') {
+      if (user) {
+        if (event.data.turn !== turn || event.data.reason?.kind !== 'completed') return
+        const request = queued ?? user
+        return {seq: request.seq, ...(Number.isFinite(request.time) && {time: request.time})}
+      }
+      turn = undefined
+    } else if (!user && event.type === 'user/message' && matches(event.data.message ?? event.data)) {
+      // Native user messages carry their turn through the enclosing journal boundaries.
+      if (turn === undefined || (event.data.turn !== undefined && event.data.turn !== turn)) return
+      user = event
+    } else if (!user && !queued && event.type === 'agent/inbox/spliced' &&
+        Array.isArray(event.data.inserted) && event.data.inserted.some(matches)) {
+      queued = event
+    }
+  }
 }
 
 export function lastSourceEvent(source: ComparisonNativeObservation): number | undefined {

@@ -1,18 +1,19 @@
 import assert from 'node:assert/strict'
-import { lstat, mkdir, mkdtemp, readFile, readdir, realpath, rm, utimes, writeFile } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
+import { spawn } from 'node:child_process'
+import { once } from 'node:events'
+import { access, lstat, mkdir, readFile, readdir, symlink, utimes, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
-import { test } from 'node:test'
+import { setTimeout as delay } from 'node:timers/promises'
+import { fileURLToPath } from 'node:url'
+import { fixtureRoot, testWithWorkbenchData as test } from './fixtures/workbench-data.mjs'
 import { ComparisonStore, emptyComparisons } from '../lib/comparison-store.js'
 
-async function temporaryDirectory(t) {
-  const path = await mkdtemp(join(tmpdir(), 'dsh-comparison-store-'))
-  t.after(() => rm(path, { recursive: true, force: true }))
-  return join(await realpath(path), 'state')
+function temporaryDirectory(t) {
+  return join(fixtureRoot(t), 'state')
 }
 
 test('persists concurrent updates for the same host database and reads state after restart', async (t) => {
-  const directory = await temporaryDirectory(t)
+  const directory = temporaryDirectory(t)
   const first = new ComparisonStore(directory)
   const second = new ComparisonStore(directory)
   assert.deepEqual(await first.read(), emptyComparisons())
@@ -30,8 +31,68 @@ test('persists concurrent updates for the same host database and reads state aft
   }
 })
 
+test('DSH processes serialize writes even when one opens a new store through a home alias', { timeout: 20_000 }, async t => {
+  const root = fixtureRoot(t)
+  const home = join(root, 'dsh-home')
+  const alias = join(root, 'dsh-link')
+  const release = join(root, 'release')
+  const fixture = fileURLToPath(new URL('./fixtures/write-comparison-store.mjs', import.meta.url))
+  const children = []
+  await mkdir(home)
+  await symlink(home, alias, process.platform === 'win32' ? 'junction' : 'dir')
+
+  function start(key, dshHome, gate) {
+    const started = join(root, key + '-started')
+    const entered = join(root, key + '-entered')
+    const child = spawn(process.execPath, [fixture, key, started, entered, ...(gate ? [gate] : [])], {
+      env: { ...process.env, DSH_HOME: dshHome }, stdio: ['ignore', 'ignore', 'pipe'],
+    })
+    let stderr = ''
+    child.stderr.setEncoding('utf8').on('data', chunk => { stderr += chunk })
+    const exited = once(child, 'exit')
+    children.push({child, exited})
+    async function waitFor(path) {
+      for (let attempt = 0; attempt < 400; attempt++) {
+        const missing = await access(path).then(() => false, error => {
+          if (error.code !== 'ENOENT') throw error
+          return true
+        })
+        if (!missing) return
+        assert.equal(child.exitCode, null, stderr)
+        await delay(10)
+      }
+      assert.fail('The store writer did not reach ' + path)
+    }
+    return {child, started: () => waitFor(started), entered: () => waitFor(entered), async finished() {
+      const [code, signal] = await exited
+      assert.equal(code, 0, stderr || signal)
+    }}
+  }
+
+  try {
+    const first = start('first', alias, release)
+    await first.entered()
+    const storeDirectory = join(home, 'plugin-data', 'dsh-multipane', 'comparisons')
+    const leases = join(storeDirectory, '.leases')
+    assert.ok((await readdir(leases)).some(name => name.startsWith(`write-${first.child.pid}-`)))
+    const second = start('second', home)
+    await second.started()
+    await writeFile(release, '')
+    await Promise.all([first.finished(), second.finished()])
+
+    const persisted = JSON.parse(await readFile(join(storeDirectory, 'state.json'), 'utf8'))
+    assert.deepEqual(Object.keys(persisted.continuations).sort(), ['first', 'second'])
+    assert.deepEqual(await readdir(leases), [])
+  } finally {
+    await Promise.all(children.map(({child, exited}) => {
+      if (child.exitCode === null && child.signalCode === null) child.kill()
+      return exited
+    }))
+  }
+})
+
 test('shell dispatches reuse a small merge-test index and see commits from another store', async t => {
-  const directory = await temporaryDirectory(t)
+  const directory = temporaryDirectory(t)
   const store = new ComparisonStore(directory)
   const targets = await store.readMergeTestTargets()
   assert.equal(targets.size, 0)
@@ -49,7 +110,7 @@ test('shell dispatches reuse a small merge-test index and see commits from anoth
 })
 
 test('keeps corrupt records intact and recovers after a failed callback', async (t) => {
-  const directory = await temporaryDirectory(t)
+  const directory = temporaryDirectory(t)
   const store = new ComparisonStore(directory)
   const statePath = join(directory, 'state.json')
   await mkdir(directory)
@@ -71,7 +132,7 @@ test('keeps corrupt records intact and recovers after a failed callback', async 
 })
 
 test('maintenance prunes stale write files and preserves older workbenches and their references', async (t) => {
-  const directory = await temporaryDirectory(t)
+  const directory = temporaryDirectory(t)
   const store = new ComparisonStore(directory)
   await store.update((db) => {
     db.runs.push({ id: 'original', phase: 'ready', updatedAt: '2025-01-01', workbenchName: '保留的工作台' })

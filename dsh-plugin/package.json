@@ -1,12 +1,13 @@
 {
   "name": "dsh-qask",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "type": "module",
   "description": "「请外援」是 DeepSeek Harness Desktop 的多模型工作台，可以把同一项目的不同模块分给多个模型并行开发，完成后按需合入提交，也可以把同一个问题交给不同模型，比较各自的方案后更快选定做法，还能同屏使用多个 AI 网站，一次输入、对照回答。",
   "icon": "./icon.svg",
   "license": "AGPL-3.0-or-later",
   "engines": {
-    "node": ">=22.12.0"
+    "node": ">=22.12.0",
+    "dsh": ">=0.2.2-rc.5 <0.3.0-0"
   },
   "main": "lib/index.js",
   "files": [
@@ -29,6 +30,7 @@
     "./locale/*.json": "./locale/*.json"
   },
   "dsh": {
+    "manifestVersion": 1,
     "bundle": {
       "patch": "./cordis.patch.yml"
     },
@@ -76,7 +78,7 @@
     "verify": "npm run typecheck && npm run build && node --test ../workbench-core/test/portability-guard.mjs && node scripts/test-isolated.mjs test/*.mjs",
     "pack": "npm pack",
     "prepack": "npm run verify && node scripts/assemble-release.mjs --prepare",
-    "dist:check": "npm run build && node -e \"const fs=require('fs');const need=['lib/index.js','lib/dsh-client.js','cordis.patch.yml','icon.svg'];const miss=need.filter(f=>!fs.existsSync(f));if(miss.length){console.error('missing',miss);process.exit(1)}console.log('dist OK: '+need.length+' required files present');\"",
+    "dist:check": "npm run build && node -e \"const fs=require('fs');const need=['lib/index.js','lib/dsh-client.js','lib/native/qask-darwin','cordis.patch.yml','icon.svg'];const miss=need.filter(f=>!fs.existsSync(f));if(miss.length){console.error('missing',miss);process.exit(1)}console.log('dist OK: '+need.length+' required files present');\"",
     "release": "npm run verify && node scripts/assemble-release.mjs"
   },
   "devDependencies": {

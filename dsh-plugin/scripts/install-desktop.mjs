@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto'
 import { constants } from 'node:fs'
 import { access, lstat, mkdir, mkdtemp, open, readFile, readdir, realpath, rename, rm, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
-import { join, resolve } from 'node:path'
+import { isAbsolute, join, resolve, win32 } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
 
@@ -12,6 +12,7 @@ const pluginName = 'dsh-qask'
 const legacyPluginName = 'dsh-multipane'
 const publishedPaths = ['package.json', 'cordis.patch.yml', 'icon.svg', 'lib', 'locale']
 const bundledCli = '/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh'
+const windowsDesktop = 'DeepSeek Harness.exe'
 const execFileAsync = promisify(execFile)
 
 function publishedChild(parent, name) {
@@ -64,7 +65,13 @@ async function verifyExistingSnapshot(snapshot, digest) {
     throw error
   }
   try {
-    if (contentDigest(await readTree(snapshot)) === digest) return true
+    const entries = await readTree(snapshot)
+    if (contentDigest(entries) === digest) {
+      if (process.platform === 'darwin' && entries.has('lib/native/qask-darwin')) {
+        await access(join(snapshot, 'lib/native/qask-darwin'), constants.X_OK)
+      }
+      return true
+    }
   } catch (error) {
     throw new Error(`Cannot verify existing snapshot: ${snapshot}`, { cause: error })
   }
@@ -96,7 +103,7 @@ export async function prepareSnapshot({ packageRoot = sourceRoot, dshHome = proc
     for (const [path, contents] of entries) {
       const destination = join(staging, path)
       if (contents === null) await mkdir(destination)
-      else await writeFile(destination, contents, { flag: 'wx' })
+      else await writeFile(destination, contents, { flag: 'wx', mode: path === 'lib/native/qask-darwin' ? 0o755 : 0o644 })
     }
     if (await verifyExistingSnapshot(snapshot, digest)) return snapshot
     try {
@@ -121,7 +128,10 @@ async function isDefaultHome(dshHome) {
   }
 }
 
-export function dailyDesktopRunning(processes) {
+export function dailyDesktopRunning(processes, platform = process.platform) {
+  if (platform === 'win32') {
+    return processes.split('\n').some(line => /^"DeepSeek Harness\.exe",/i.test(line.trim()))
+  }
   return processes.split('\n').some((line) => {
     const command = line.trim()
     const isDesktop = /^(?:\/.*\/Contents\/MacOS\/)?DeepSeek Harness(?=\s|$)/.test(command)
@@ -129,36 +139,103 @@ export function dailyDesktopRunning(processes) {
   })
 }
 
+function windowsUtility(name) {
+  return join(process.env.SystemRoot ?? process.env.WINDIR ?? 'C:\\Windows', 'System32', name)
+}
+
+export function windowsDesktopInvocation(launcher) {
+  const { basename, dirname, join, resolve } = win32
+  const bin = dirname(launcher)
+  const cli = dirname(bin)
+  const runtime = dirname(cli)
+  const resources = dirname(runtime)
+  if ([launcher, bin, cli, runtime, resources].map(path => basename(path).toLowerCase()).join('/') !==
+      'dsh.cmd/bin/cli/runtime/resources') return
+  const archive = join(resources, 'app.asar')
+  return {
+    file: resolve(resources, '..', windowsDesktop),
+    args: ['--expose-internals', join(archive, 'dsh', 'node_modules', '@deepseek-ai', 'dsh-desktop-host', 'lib', 'cli.js')],
+    env: { ELECTRON_RUN_AS_NODE: '1' },
+    archive,
+  }
+}
+
 async function findDshCli() {
-  if (process.env.DSH_CLI) return process.env.DSH_CLI
+  const configured = process.env.DSH_CLI
+  if (process.platform === 'win32') {
+    if (configured && !/\.(cmd|bat)$/i.test(configured)) return { file: configured, args: [] }
+    const launchers = configured && isAbsolute(configured) ? [configured] :
+      await execFileAsync(windowsUtility('where.exe'), [configured || 'dsh.cmd'], { windowsHide: true })
+        .then(({ stdout }) => stdout.trim().split(/\r?\n/), error => {
+          if (error.code === 1) return []
+          throw error
+        })
+    for (const launcher of launchers) {
+      const invocation = windowsDesktopInvocation(launcher)
+      if (!invocation) continue
+      try {
+        await Promise.all([access(invocation.file), access(invocation.archive)])
+        return invocation
+      } catch (error) {
+        if (!['ENOENT', 'EACCES', 'ENOTDIR'].includes(error.code)) throw error
+      }
+    }
+    throw new Error('DSH Desktop CLI not found. Install the dsh command from Desktop or set DSH_CLI to its bundled dsh.cmd.')
+  }
+  if (configured) return { file: configured, args: [] }
   if (process.platform === 'darwin') {
     try {
       await access(bundledCli, constants.X_OK)
-      return bundledCli
+      return { file: bundledCli, args: [] }
     } catch (error) {
       if (!['ENOENT', 'EACCES', 'ENOTDIR'].includes(error.code)) throw error
     }
   }
-  return 'dsh'
+  return { file: 'dsh', args: [] }
 }
 
-async function desktopProfile(dshHome) {
-  const manifest = join(dshHome, 'profiles', 'desktop', 'package.json')
+async function desktopProfile(directory) {
+  const manifest = join(directory, 'package.json')
   return JSON.parse(await readFile(manifest, 'utf8').catch(error => {
     if (error.code === 'ENOENT') return '{}'
     throw error
   }))
 }
 
+function bundlesPlugin(profile, name) {
+  const bundles = profile.dsh?.profile?.bundles
+  return Array.isArray(bundles) && bundles.includes(name)
+}
+
 function hasPlugin(profile, name) {
   return ['dependencies', 'devDependencies', 'optionalDependencies'].some(section =>
-    Object.hasOwn(profile[section] ?? {}, name)) ||
-    profile.dsh?.profile?.bundles?.includes(name) === true
+    Object.hasOwn(profile[section] ?? {}, name)) || bundlesPlugin(profile, name)
+}
+
+function existingPath(path) {
+  return realpath(path).catch(error => {
+    if (['ENOENT', 'ENOTDIR'].includes(error.code)) return undefined
+    throw error
+  })
+}
+
+async function snapshotConfigured(profile, directory, snapshot) {
+  const dependency = profile.dependencies?.[pluginName]
+  if (typeof dependency !== 'string' || !dependency.startsWith('link:') || dependency.length === 'link:'.length) return false
+  const target = dependency.slice('link:'.length).replace(/^~(?=$|[\\/])/, () => homedir())
+  return await existingPath(resolve(directory, target)) === snapshot
+}
+
+async function verifySnapshotRegistration(profile, directory, snapshot) {
+  if (!bundlesPlugin(profile, pluginName) || !await snapshotConfigured(profile, directory, snapshot) ||
+      await existingPath(join(directory, 'node_modules', pluginName)) !== snapshot) {
+    throw new Error(`Desktop profile did not register ${pluginName} from the requested snapshot: ${snapshot}`)
+  }
 }
 
 function runPluginCommand(cli, dshHome, action, target) {
-  const result = spawnSync(cli, ['plugin', '--profile', 'desktop', action, target], {
-    env: { ...process.env, DSH_HOME: dshHome },
+  const result = spawnSync(cli.file, [...cli.args, 'plugin', '--profile', 'desktop', action, target], {
+    env: { ...process.env, ...cli.env, DSH_HOME: dshHome },
     stdio: 'inherit',
   })
   if (result.error) throw result.error
@@ -167,29 +244,31 @@ function runPluginCommand(cli, dshHome, action, target) {
 }
 
 async function installSnapshot(cli, dshHome, snapshot) {
-  const profile = await desktopProfile(dshHome)
+  const expected = await realpath(snapshot)
+  const directory = join(dshHome, 'profiles', 'desktop')
+  const profile = await desktopProfile(directory)
   const hasLegacy = hasPlugin(profile, legacyPluginName)
   const hasCurrent = hasPlugin(profile, pluginName)
 
   try {
     runPluginCommand(cli, dshHome, 'add', snapshot)
+    await verifySnapshotRegistration(await desktopProfile(directory), directory, expected)
     if (!hasLegacy) return
-    if (!hasPlugin(await desktopProfile(dshHome), pluginName)) {
-      throw new Error(`Desktop profile did not register ${pluginName}`)
-    }
     runPluginCommand(cli, dshHome, 'remove', legacyPluginName)
-    if (hasPlugin(await desktopProfile(dshHome), legacyPluginName)) {
+    const after = await desktopProfile(directory)
+    if (hasPlugin(after, legacyPluginName)) {
       throw new Error(`Desktop profile still registers ${legacyPluginName}`)
     }
+    await verifySnapshotRegistration(after, directory, expected)
   } catch (error) {
     // Desktop is stopped during an upgrade. If advancing to the new package
     // failed, remove only a registration introduced by this invocation.
     if (hasLegacy && !hasCurrent) {
       try {
-        const after = await desktopProfile(dshHome)
-        if (hasPlugin(after, legacyPluginName) && hasPlugin(after, pluginName)) {
+        const after = await desktopProfile(directory)
+        if (hasPlugin(after, legacyPluginName) && await snapshotConfigured(after, directory, expected)) {
           runPluginCommand(cli, dshHome, 'remove', pluginName)
-          if (hasPlugin(await desktopProfile(dshHome), pluginName)) {
+          if (hasPlugin(await desktopProfile(directory), pluginName)) {
             throw new Error(`Desktop profile still registers ${pluginName}`)
           }
         }
@@ -208,16 +287,19 @@ async function main(args) {
     throw new Error('Usage: node scripts/install-desktop.mjs [--prepare-only]')
   }
   const dshHome = resolve(process.env.DSH_HOME || defaultHome())
-  const snapshot = await prepareSnapshot({ dshHome })
-  console.log(snapshot)
-  if (args[0] === '--prepare-only') return
-
-  if (await isDefaultHome(dshHome)) {
-    const { stdout } = await execFileAsync('ps', ['-axww', '-o', 'command='], { maxBuffer: 8 * 1024 * 1024 })
+  if (args[0] !== '--prepare-only' && await isDefaultHome(dshHome)) {
+    const [command, argv] = process.platform === 'win32'
+      ? [windowsUtility('tasklist.exe'), ['/FI', `IMAGENAME eq ${windowsDesktop}`, '/FO', 'CSV', '/NH']]
+      : ['ps', ['-axww', '-o', 'command=']]
+    const { stdout } = await execFileAsync(command, argv, { maxBuffer: 8 * 1024 * 1024, windowsHide: true })
     if (dailyDesktopRunning(stdout)) {
       throw new Error('DeepSeek Harness Desktop is running. Fully quit the app before installing this snapshot.')
     }
   }
+  const snapshot = await prepareSnapshot({ dshHome })
+  console.log(snapshot)
+  if (args[0] === '--prepare-only') return
+
   const cli = await findDshCli()
   await installSnapshot(cli, dshHome, snapshot)
 }

@@ -1,25 +1,37 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { setImmediate } from 'node:timers/promises'
-import { mountWebChatGuest } from '../lib/web-chat.js'
+import { createWebChatWorkbench, mountWebChatGuest } from '../lib/web-chat.js'
+import { webChatPresets } from '../lib/web-chat-adapters.js'
 import { readWebChatSettings, saveWebChatSettings } from '../lib/web-chat-settings.js'
 
 function viewport() {
   const events = new Map()
   const attributes = new Map()
   const navigations = []
+  function start(url) {
+    events.get('did-start-navigation')({ url, isMainFrame: true, isInPlace: false })
+  }
+  function ready(url) {
+    events.get('did-navigate')({ url })
+    events.get('dom-ready')()
+  }
   const guest = {
     style: {},
     setAttribute: (name, value) => attributes.set(name, value),
     addEventListener: (name, listener) => events.set(name, listener),
-    loadURL: async url => { navigations.push(url) },
+    loadURL: async url => {
+      navigations.push(url)
+      start(url)
+      ready(url)
+    },
     remove: () => { guest.removed = true },
   }
   const frame = {
     ownerDocument: { createElement: name => { assert.equal(name, 'webview'); return guest } },
     appendChild: element => { assert.equal(element, guest); frame.attached = true },
   }
-  return { frame, guest, attributes, navigations, events }
+  return { frame, guest, attributes, navigations, events, start, ready }
 }
 
 test('web chat panes attach separate native guests and release only their own lease', async () => {
@@ -97,7 +109,7 @@ test('closing a web pane before native acquire completes releases the late lease
 
 test('a stalled destination gets its own deadline and a later navigation can recover', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] })
-  const { frame, guest, events } = viewport()
+  const { frame, guest, events, ready } = viewport()
   const states = []
   const released = []
   const bridge = {
@@ -121,6 +133,7 @@ test('a stalled destination gets its own deadline and a later navigation can rec
     assert.deepEqual(released, [], 'loading slowly does not discard the live guest')
 
     finishNavigation()
+    ready('https://example.com/chat')
     await setImmediate()
     assert.equal(states.at(-1), 'ready')
 
@@ -134,6 +147,214 @@ test('a stalled destination gets its own deadline and a later navigation can rec
     assert.equal(states.length, beforeClose, 'a closed pane ignores the deadline and late page events')
     assert.deepEqual(released, ['slow'])
   } finally { close() }
+})
+
+test('an older loadURL result does not reopen broadcasting during a newer navigation', async () => {
+  const first = 'https://chatgpt.com/c/previous'
+  const next = 'https://chatgpt.com/c/next'
+  for (const abort of [false, true]) {
+    const { frame, guest, events, start, ready } = viewport()
+    const states = []
+    const scripts = []
+    let finish, dispatch, activeUrl = first
+    const bridge = {
+      acquire: async () => ({ lease: 'navigation', partition: 'native-browser-partition' }),
+      release: async () => {},
+      onOpenRequested: () => () => {},
+    }
+    guest.loadURL = url => new Promise((resolve, reject) => {
+      start(url)
+      finish = abort ? () => reject(Object.assign(new Error('cancelled'), { code: 'ERR_ABORTED' })) : resolve
+    })
+    guest.getURL = () => activeUrl
+    guest.executeJavaScript = async script => { scripts.push(script); return {status: 'sent'} }
+    const close = mountWebChatGuest(bridge, frame, first, state => states.push(state), value => { dispatch = value })
+    try {
+      await setImmediate()
+      events.get('dom-ready')()
+      await setImmediate()
+      start(next)
+      finish()
+      ready(first)
+      await setImmediate()
+      assert.equal(states.at(-1), 'loading')
+      assert.equal((await dispatch('draft')).status, 'unavailable')
+      assert.deepEqual(scripts, [])
+
+      activeUrl = next
+      ready(next)
+      assert.equal(states.at(-1), 'ready')
+      assert.equal((await dispatch('draft')).status, 'sent')
+      assert.ok(scripts[0].includes(JSON.stringify(next)))
+    } finally { close() }
+  }
+})
+
+test('a fill-only guest reports unconfirmed filling even after navigation to a send-capable chat', async () => {
+  const configured = 'https://copilot.com/'
+  const active = 'https://copilot.com/chat'
+  const { frame, guest, events, start, ready } = viewport()
+  let dispatch
+  let attempted = false
+  const bridge = {
+    acquire: async () => ({ lease: 'fill-only', partition: 'native-browser-partition' }),
+    release: async () => {},
+    onOpenRequested: () => () => {},
+  }
+  guest.getURL = () => active
+  guest.executeJavaScript = async () => {
+    attempted = true
+    throw new Error('Guest result could not be read')
+  }
+  const close = mountWebChatGuest(bridge, frame, configured, () => {}, value => { dispatch = value })
+  try {
+    await setImmediate()
+    events.get('dom-ready')()
+    await setImmediate()
+    start(active)
+    ready(active)
+    assert.equal((await dispatch('draft')).status, 'fill-uncertain')
+    assert.equal(attempted, true)
+  } finally { close() }
+})
+
+test('a partial broadcast keeps the draft and selects only sites that can be retried', async t => {
+  const originalStorage = Object.getOwnPropertyDescriptor(globalThis, 'localStorage')
+  t.after(() => {
+    if (originalStorage) Object.defineProperty(globalThis, 'localStorage', originalStorage)
+    else delete globalThis.localStorage
+  })
+  const sites = webChatPresets.slice(0, 4).map((site, index) => ({ ...site, id: String(index) }))
+  Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: {
+    getItem: () => JSON.stringify({layout: 'quad', sites}),
+  } })
+  let cursor = 0
+  const slots = []
+  const React = {
+    createElement(type, props, ...children) { return {type, props, children} },
+    useState(initial) {
+      const index = cursor++
+      if (!(index in slots)) slots[index] = typeof initial === 'function' ? initial() : initial
+      return [slots[index], next => { slots[index] = typeof next === 'function' ? next(slots[index]) : next }]
+    },
+    useRef(initial) {
+      const index = cursor++
+      return slots[index] ??= {current: initial}
+    },
+    useEffect(effect) {
+      const index = cursor++
+      if (!(index in slots)) slots[index] = effect()
+    },
+  }
+  function find(node, test) {
+    if (!node || typeof node !== 'object') return
+    return test(node) ? node : node.children.map(child => find(child, test)).find(Boolean)
+  }
+  let browser
+  const WebChat = createWebChatWorkbench(React, undefined, undefined, () => browser)
+  function render() {
+    cursor = 0
+    const tree = WebChat({onBack() {}})
+    return {
+      composer: find(tree, node => node.props?.textOnly)?.props,
+      pane: id => find(tree, node => node.props?.site?.id === id).props,
+      clear: find(tree, node => node.children.includes('清空草稿和状态') && node.props?.onClick)?.props.onClick,
+      review: find(tree, node => typeof node.children[0] === 'string' && node.children[0].includes('确认没有发送')),
+      settings: find(tree, node => node.children.includes('设置') && node.props?.onClick)?.props.onClick,
+      editor: find(tree, node => node.props?.onSave)?.props,
+    }
+  }
+  assert.equal(render().composer, undefined, 'a host without an embedded browser cannot broadcast to websites')
+  browser = {}
+  const calls = []
+  const dispatches = render().pane('0').dispatches
+  function deliver(id, status) {
+    dispatches.set(id, async text => {
+      calls.push([id, text])
+      return {status}
+    })
+  }
+  deliver('0', 'sent')
+  deliver('1', 'unavailable')
+  deliver('2', 'uncertain')
+  render().composer.onSelectRecipient('3', false)
+  render().composer.onTextChange('broadcast draft')
+  render().composer.onSend()
+  await setImmediate()
+
+  const partial = render()
+  assert.equal(partial.composer.text, 'broadcast draft')
+  assert.deepEqual(partial.composer.selectedPaneIds, ['1'])
+  assert.deepEqual(sites.map(({id}) => partial.pane(id).result?.status), ['sent', 'unavailable', 'uncertain', undefined])
+
+  deliver('1', 'sent')
+  partial.composer.onSend()
+  assert.equal(render().composer.busy, true)
+  assert.deepEqual(render().composer.selectedPaneIds, ['1'], 'an in-flight retry still shows its actual recipient')
+  await setImmediate()
+  assert.deepEqual(calls, ['0', '1', '2', '1'].map(id => [id, 'broadcast draft']))
+  const retried = render()
+  assert.equal(retried.composer.text, 'broadcast draft', 'keep the original draft while one send is unconfirmed')
+  assert.deepEqual(retried.composer.selectedPaneIds, [])
+  assert.equal(retried.composer.sendBlocked, '没有选中的网页')
+  assert.ok(retried.review)
+  assert.equal(typeof retried.clear, 'function')
+  retried.composer.onSend()
+  await setImmediate()
+  assert.equal(calls.length, 4, 'clicking with no confirmed recipient does not dispatch')
+  assert.deepEqual(sites.map(({id}) => retried.pane(id).result?.status), ['sent', 'sent', 'uncertain', undefined])
+
+  deliver('2', 'sent')
+  retried.composer.onSelectRecipient('2', true)
+  render().composer.onSend()
+  await setImmediate()
+  assert.equal(render().composer.text, '')
+  assert.deepEqual(render().composer.selectedPaneIds, ['0', '1', '2'], 'normal recipient choices resume after retry')
+
+  deliver('2', 'uncertain')
+  render().composer.onTextChange('another broadcast')
+  render().composer.onSend()
+  await setImmediate()
+  assert.equal(render().pane('2').result.status, 'uncertain')
+  render().settings()
+  render().editor.onSave({layout: 'quad', sites: sites.map(site =>
+    site.id === '2' ? {...site, url: 'https://other.example/chat'} : site)})
+  assert.equal(render().pane('2').result, undefined, 'a changed website does not inherit an old result')
+  assert.deepEqual(render().composer.selectedPaneIds, [], 'a changed website is not selected for the old draft')
+
+  render().composer.onTextChange('new draft')
+  assert.deepEqual(render().composer.selectedPaneIds, [], 'editing the retained draft does not select unavailable or already sent sites')
+  render().clear()
+  assert.equal(render().composer.text, '')
+  assert.deepEqual(render().composer.selectedPaneIds, ['0', '1', '2'], 'explicitly clearing restores manual recipient choices')
+  assert.ok(sites.every(({id}) => !render().pane(id).result))
+})
+
+test('a fresh web workspace has all Qask presets in order; saved choices can remove any or all of them', () => {
+  const key = 'dsh-multipane.web-chat'
+  const previous = Object.getOwnPropertyDescriptor(globalThis, 'localStorage')
+  const data = new Map()
+  Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: {
+    getItem: key => data.get(key) ?? null,
+    setItem: (key, value) => data.set(key, value),
+  } })
+  try {
+    const initial = readWebChatSettings()
+    assert.equal(initial.layout, 'dual')
+    assert.deepEqual(initial.sites.map(({ name, url }) => ({ name, url })), webChatPresets)
+    assert.deepEqual(initial.sites.map(site => site.name), ['ChatGPT', 'Gemini', '豆包', 'Claude', 'Copilot', 'DeepSeek', 'Kimi'])
+    assert.equal(new Set(initial.sites.map(site => site.id)).size, 7)
+    assert.deepEqual(initial.sites, readWebChatSettings().sites)
+    assert.equal(data.has(key), false)
+    const selected = [{ ...initial.sites[6], name: '我的 Kimi' }, { id: 'my-site', name: '自定义', url: 'https://example.com/' }]
+    saveWebChatSettings({ sites: selected, layout: 'triple' })
+    assert.deepEqual(readWebChatSettings(), { layout: 'triple', sites: selected })
+    saveWebChatSettings({ sites: [] })
+    assert.deepEqual(readWebChatSettings().sites, [])
+  } finally {
+    if (previous) Object.defineProperty(globalThis, 'localStorage', previous)
+    else delete globalThis.localStorage
+  }
 })
 
 test('old website slots migrate in order and subsequent layout changes preserve names and identities', () => {
@@ -157,6 +378,22 @@ test('old website slots migrate in order and subsequent layout changes preserve 
   } finally {
     if (previous) Object.defineProperty(globalThis, 'localStorage', previous)
     else delete globalThis.localStorage
+  }
+})
+
+test('unreadable web preferences still open the default sites without overwriting saved data', t => {
+  const original = Object.getOwnPropertyDescriptor(globalThis, 'localStorage')
+  t.after(() => {
+    if (original) Object.defineProperty(globalThis, 'localStorage', original)
+    else delete globalThis.localStorage
+  })
+  for (const getItem of [() => '{', () => { throw new Error('Storage is unavailable') }]) {
+    Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: {
+      getItem, setItem: () => assert.fail('reading preferences must not overwrite them'),
+    } })
+    const {layout, sites} = readWebChatSettings()
+    assert.equal(layout, 'dual')
+    assert.deepEqual(sites.map(({name, url}) => ({name, url})), webChatPresets)
   }
 })
 

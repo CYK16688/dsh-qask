@@ -5,6 +5,7 @@ import { join } from 'node:path'
 import test from 'node:test'
 import { comparisonAdapterSetting, createComparisonNative, nativeCandidateLifecycleDisposer, latestSafeBoundary, validateBoundary, wrapNativeWorktreeMethod } from '../lib/comparison-native.js'
 import { installNativeWorktreeSkills } from '../lib/native-worktree-input.js'
+import { testNativeEventBoundary } from '../../workbench-core/test/fixtures/native-event-contract.mjs'
 
 const model = { provider: 'provider-b', model: 'model-b' }
 const oldModel = { provider: 'provider-a', model: 'model-a' }
@@ -26,53 +27,18 @@ test('optional host adapter settings preserve adapter values and ignore unavaila
   const ctx = {}
   cordisWithoutAdapter(ctx)
   assert.equal(comparisonAdapterSetting(ctx, key), undefined)
+  assert.equal(comparisonAdapterSetting({get: () => undefined, [key]: true}, key), true)
   assert.equal(comparisonAdapterSetting({get: name => name === key ? true : undefined}, key), true)
+  assert.equal(comparisonAdapterSetting({get() { return undefined }, get [key]() {
+    throw new Error(`cannot get required service "${key}" in inactive context`)
+  }}, key), undefined)
   assert.throws(() => comparisonAdapterSetting({get() { throw new Error('adapter failed') }}, key), /adapter failed/)
+  assert.throws(() => comparisonAdapterSetting({get() {
+    throw new Error('cannot get property "otherService" without inject')
+  }}, key), /otherService/)
 })
 
-test('validates both native inboxes and an exact, closed tool boundary', () => {
-  const message = { id: 'message-1', source: { kind: 'user', rpcId: 'request-1' } }
-  const call = { type: 'tool-call', id: 'call-1' }
-  const events = log(
-    ['turn/start', { turn: 1 }],
-    ['step/start', { turn: 1, step: 1 }],
-    ['assistant/message', { turn: 1, step: 1, message: { content: [call] } }, { surfaceOp: 'append' }],
-    ['tool/call', { turn: 1, step: 1, callId: call.id }],
-    ['tool/result', { turn: 1, step: 1, message: { source: { callId: call.id } } }, { surfaceOp: 'append' }],
-    ['agent/inbox/spliced', { target: 'next-step', start: 0, inserted: [message] }],
-    ['step/end', { turn: 1, step: 1 }],
-    ['turn/end', { turn: 1, reason: { kind: 'completed' } }],
-    ['agent/inbox/spliced', { target: 'next-step', start: 0, removedCount: 1, inserted: [] }],
-    ['agent/inbox/spliced', { target: 'next-turn', start: 0, inserted: [message] }],
-    ['agent/inbox/spliced', { target: 'next-turn', start: 0, removedCount: 1, inserted: [] }],
-  )
-  assert.throws(() => validateBoundary(events, 3), /未结束/)
-  assert.throws(() => validateBoundary(events, 7), /待发或引导/)
-  assert.doesNotThrow(() => validateBoundary(events, 8))
-  assert.throws(() => validateBoundary(events, 9), /待发或引导/)
-  assert.doesNotThrow(() => validateBoundary(events, 10))
-  const broken = structuredClone(events)
-  broken[4].surfaceOp = { op: 'replace', startSeq: 2, endSeq: 3 }
-  assert.throws(() => validateBoundary(broken, 10), /缺少工具/)
-  broken[4].seq = 91
-  assert.throws(() => validateBoundary(broken, 10), /连续/)
-})
-
-test('selects the most recent verified completed turn while later work is open or queued', () => {
-  const events = log(
-    ['turn/start', { turn: 1 }],
-    ['turn/end', { turn: 1, reason: { kind: 'completed' } }],
-    ['turn/start', { turn: 2 }],
-    ['agent/inbox/spliced', { target: 'next-turn', start: 0, inserted: [{ id: 'message' }] }],
-    ['turn/end', { turn: 2, reason: { kind: 'completed' } }],
-    ['agent/inbox/spliced', { target: 'next-turn', start: 0, removedCount: 1, inserted: [] }],
-    ['turn/start', { turn: 3 }],
-    ['turn/end', { turn: 3, reason: { kind: 'aborted' } }],
-    ['turn/start', { turn: 4 }],
-  )
-  assert.equal(latestSafeBoundary(events), 1)
-  assert.equal(latestSafeBoundary(events.slice(0, 1)), null)
-})
+testNativeEventBoundary({ latestSafeBoundary, validateBoundary })
 
 async function fixture(t, nested = false) {
   const base = await realpath(await mkdtemp(join(homedir(), '.qask-native-test-')))
@@ -247,6 +213,97 @@ async function fixture(t, nested = false) {
     model, mode: 'plan', title: '方案一', runId: 'run-one' }
   return { ctx, all, tracked, workspace, input, sourceEvents, base, session, agentFor }
 }
+
+test('rc.5 public approval projection verifies candidate policy without the private method', async t => {
+  const { ctx, all, input } = await fixture(t)
+  ctx.approval.config = {policy: 'ask'}
+  ctx.approval.overrideOf = record => record.snapshotEvents().findLast(event => event.type === 'approval/policy')?.data.policy
+  delete ctx.approval.effectivePolicy
+  const native = createComparisonNative(ctx)
+  assert.deepEqual(native.capabilities(), {plan: true, trial: true})
+  await native.createCandidate(input)
+  assert.equal(ctx.approval.overrideOf(all.get(input.sessionId).session), 'never')
+  assert.equal((await native.deliver({sessionId: input.sessionId, requestId: 'public-approval', text: 'Plan'})).status, 'queued')
+})
+
+test('the native prompt capability follows a late provider across unload and replacement', async t => {
+  const {ctx} = await fixture(t)
+  const provider = ctx.systemPrompt
+  delete ctx.systemPrompt
+  let attachPrompt
+  ctx.inject = (keys, attach) => {
+    assert.deepEqual(keys, ['systemPrompt'])
+    attachPrompt = attach
+    return {dispose() {}}
+  }
+  const native = createComparisonNative(ctx, undefined, () => 0)
+  native.activateTools({
+    ...ctx,
+    effect(install) { install() },
+  })
+  assert.equal(native.capabilities().plan, false)
+  await assert.rejects(native.prepareAdoptionContext(), /无法持久保存/)
+  const names = []
+  function attach() {
+    let unload
+    const scope = {
+      ...ctx,
+      systemPrompt: {context(entry) { names.push(entry.name); provider.context(entry) }},
+      effect(install) { unload = install() },
+    }
+    attachPrompt(scope)
+    return unload
+  }
+  const unload = attach()
+  assert.deepEqual(native.capabilities(), {plan: true, trial: true})
+  await native.prepareAdoptionContext()
+  assert.deepEqual(names, ['qask:adopted-results', 'qask:comparison-restrictions'])
+  unload()
+  assert.equal(native.capabilities().plan, false)
+  await assert.rejects(native.prepareAdoptionContext(), /无法持久保存/)
+  const unloadReplacement = attach()
+  assert.equal(native.capabilities().plan, true)
+  assert.deepEqual(names.slice(2), names.slice(0, 2))
+  unloadReplacement()
+})
+
+test('the guard and capability follow the currently active tools provider', async t => {
+  const {ctx} = await fixture(t)
+  ctx.inject = (services, attach) => {
+    assert.deepEqual(services, ['systemPrompt'])
+    attach({...ctx, effect(install) { install() }})
+    return {dispose() {}}
+  }
+  const native = createComparisonNative(ctx)
+  assert.equal(native.capabilities().plan, false, 'the parent does not own the optional tools registration')
+  const currentTools = ctx.tools
+  let installs = 0
+  function activate(provider) {
+    let dispose
+    const scope = {
+      get: name => name === 'tools' ? {[Symbol.for('cordis.original')]: provider,
+        guard(callback) { installs++; provider.guard(callback) }} : undefined,
+      on: ctx.on,
+      effect(install) { dispose = install() },
+    }
+    native.activateTools(scope)
+    native.activateTools(scope)
+    return dispose
+  }
+  const unload = activate(currentTools)
+  assert.equal(installs, 1)
+  assert.equal(native.capabilities().plan, true)
+  delete ctx.tools
+  assert.equal(native.capabilities().plan, false, 'a stopping provider cannot enable plan')
+  unload()
+  ctx.tools = {...currentTools}
+  assert.equal(native.capabilities().plan, false)
+  const unloadReplacement = activate(ctx.tools)
+  assert.equal(installs, 2)
+  assert.equal(native.capabilities().plan, true)
+  unloadReplacement()
+  assert.equal(native.capabilities().plan, false, 'scope removal clears the capability even if the provider is still present')
+})
 
 test('uses one durable ordinary fork identity and never reconfigures an unrelated session', async (t) => {
   const { ctx, all, tracked, workspace, input, sourceEvents } = await fixture(t)
@@ -605,6 +662,52 @@ test('uses only session selections for layout windows and records explicit picks
   assert.equal(await native.readLayoutModelSelection(next.sessionId), undefined)
   assert.equal(await native.readLayoutModelSelection('missing'), undefined)
   await assert.rejects(native.createCandidate({ ...next, layoutManaged: false }), /已被占用/)
+  ctx.llm.resolveCallConfig = async config => {
+    assert.deepEqual(config, chosen)
+    throw Object.assign(new Error('effort removed from the model'), {name: 'LlmError', code: 'UNSUPPORTED_REASONING_EFFORT'})
+  }
+  assert.equal(await native.readSelectedModel(next.sessionId), undefined)
+  assert.deepEqual(all.get(next.sessionId).session.snapshotEvents().findLast(
+    record => record.type === 'model/selection').data, chosen)
+})
+
+test('invalidated reasoning effort is actionable before either native model picker changes the session', async t => {
+  const { ctx, all, input } = await fixture(t)
+  const native = createComparisonNative(ctx)
+  const layoutId = 'session-comparison-layout'
+  await native.createCandidate({ ...input, nativeWorkbench: true, model: undefined })
+  await native.createCandidate({
+    ...input, sessionId: layoutId, model: undefined, standalone: true, layoutManaged: true,
+    sourceSessionId: 'standalone-run', sourceCwd: all.get(input.sourceSessionId).session.header.cwd, atSeq: -1,
+  })
+
+  const selection = { ...model, reasoningEffort: 'high' }
+  const unsupported = Object.assign(new Error('host diagnostic with provider details'), {
+    name: 'LlmError', code: 'UNSUPPORTED_REASONING_EFFORT',
+  })
+  const unrecognized = Object.assign(new Error('unexpected registry failure'), { name: 'LlmError', code: 'UNKNOWN' })
+  let failure = unsupported
+  ctx.llm.resolveCallConfig = async selected => {
+    assert.deepEqual(selected, selection)
+    if (failure) throw failure
+  }
+  ctx.sessions.flush = () => assert.fail('invalid selections must not flush a session')
+
+  for (const [id, select] of [[input.sessionId, native.selectTaskModel], [layoutId, native.selectLayoutModel]]) {
+    const session = all.get(id).session
+    const previousEvents = session.snapshotEvents()
+    failure = unsupported
+    await assert.rejects(select(id, selection), {
+      status: 400, code: 'model-unavailable', message: '当前模型不支持此推理强度，请重新选择推理强度或模型。',
+    })
+    failure = unrecognized
+    await assert.rejects(select(id, selection), error => error === unrecognized)
+    assert.deepEqual(session.snapshotEvents(), previousEvents)
+  }
+
+  failure = undefined
+  ctx.sessions.flush = async () => { throw unsupported }
+  await assert.rejects(native.selectLayoutModel(layoutId, selection), error => error === unsupported)
 })
 
 test('recovers legacy settings before the first native model step without rewriting ownership history', async (t) => {
@@ -1010,6 +1113,25 @@ test('DSH prompt admission and same-client sending only protect their target che
   }
   assert.deepEqual(await native.readActiveWorktreeReferences(input.repoRoot), [])
   assert.equal(Object.hasOwn(controller, 'prompt'), false)
+})
+
+test('unsupported native method slots leave the host method intact', async () => {
+  class Controller { async prompt() { return 'native' } }
+  const frozen = Object.freeze(new Controller())
+  const intercept = () => assert.fail('an immutable method cannot be intercepted')
+  assert.equal(wrapNativeWorktreeMethod(frozen, 'prompt', intercept), undefined)
+  assert.equal(await frozen.prompt(), 'native')
+  const accessor = {}
+  Object.defineProperty(accessor, 'prompt', {get: () => assert.fail('inspection must not call a getter')})
+  assert.equal(wrapNativeWorktreeMethod(accessor, 'prompt', intercept), undefined)
+  const controller = new Controller()
+  const lease = wrapNativeWorktreeMethod(controller, 'prompt', (_, next) => next())
+  assert.equal(lease.isInstalledOn(controller), true)
+  const replacement = async () => 'replacement'
+  controller.prompt = replacement
+  assert.equal(lease.isInstalledOn(controller), false)
+  lease()
+  assert.equal(controller.prompt, replacement)
 })
 
 test('the native slash menu restores only on candidate requests and supplements missing project skills', async () => {
@@ -1597,6 +1719,23 @@ test('desktop adoption reuses the loaded host Session module and rejects another
   await assert.rejects(native.recordAdoptionContext({...request, requestId: 'wrong-module'}), /版本不一致/)
 })
 
+test('native context lookup picks the loaded writer matching the live Session among multiple modules', async t => {
+  const {ctx, all, input} = await fixture(t)
+  const source = all.get(input.sourceSessionId)
+  class HostSession {}
+  class OtherSession {}
+  Object.setPrototypeOf(source.session, HostSession.prototype)
+  ctx.loader = {internal: {loadCache: new Map([
+    ['other', {javascript: {module: {getNamespace: () => ({
+      Session: OtherSession, appendPluginRecord() { assert.fail('foreign writer must not be called') },
+    })}}}],
+    ['host', {javascript: {module: {getNamespace: () => ({Session: HostSession, appendPluginRecord: appendNativeRecord})}}}],
+  ])}}
+  const native = createComparisonNative(ctx)
+  const request = {sessionId: input.sourceSessionId, requestId: 'exact-module', cwd: source.session.header.cwd, text: '原生接口上下文'}
+  assert.equal((await native.recordAdoptionContext(request)).status, 'recorded')
+})
+
 
 function nativeLifecycleFixture() {
   const id = 'session-restored-candidate'
@@ -1650,6 +1789,15 @@ test('native lifecycle disposal refuses activity and stale metadata before invok
   await assert.rejects(dispose(), /生命周期已变化/)
   f.agent.inbox.hasPending = false
   f.owner._disposables.delete(f.effect)
+  await assert.rejects(dispose(), /生命周期已变化/)
+  assert.equal(f.live.disposed, 0)
+})
+
+test('native lifecycle shape drift refuses to release an idle session', async () => {
+  const f = nativeLifecycleFixture()
+  const dispose = nativeCandidateLifecycleDisposer(f.ctx, f.id)
+  f.owner.getEffects = () => new Set()
+  assert.equal(nativeCandidateLifecycleDisposer(f.ctx, f.id), undefined)
   await assert.rejects(dispose(), /生命周期已变化/)
   assert.equal(f.live.disposed, 0)
 })

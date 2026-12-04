@@ -2,6 +2,7 @@ import { createComparisonTools } from '../../workbench-core/src/comparison-tools
 import type { ComparisonSettings } from '../../workbench-core/src/comparison-types.js'
 import { ComparisonError, type ComparisonService } from './comparison.js'
 import { isNativeSubagent } from './comparison-native.js'
+import { optionalDshService } from './optional-host-service.js'
 
 interface ToolActivationContext {
   agent: any
@@ -24,7 +25,7 @@ async function resolvePreset(service: ComparisonService, args: unknown): Promise
 }
 
 export function registerComparisonTools(scope: any, service: ComparisonService): void {
-  const tools = scope.get?.('tools') ?? scope.tools
+  const tools = optionalDshService(scope, 'tools')
   if (!tools?.register) return
   service.native.activateTools(scope)
   const [start, read] = createComparisonTools(service)
@@ -72,15 +73,15 @@ export function registerComparisonTools(scope: any, service: ComparisonService):
       presetName: {type: 'string', description: '用户指定的预设名称。省略时使用默认预设。'},
       presetId: {type: 'string', description: '已知的预设 ID。'},
     }},
-    execute: async (args: unknown, exec: any) => {
+    execute: (args: unknown, exec: any) => service.store.data.run(async () => {
       const context = execution(exec)
       context.signal?.throwIfAborted()
       if (context.isSubagent) throw new ComparisonError('forbidden', '请由主会话根据用户请求发起方案对比。')
       return start.execute(await resolvePreset(service, args), context)
-    },
+    }),
   }, {when: (context: ToolActivationContext) => available(context, true)})
   tools.register({
     ...read,
-    execute: (args: unknown, exec: any) => read.execute(args, execution(exec)),
+    execute: (args: unknown, exec: any) => service.store.data.run(() => read.execute(args, execution(exec))),
   }, {when: (context: ToolActivationContext) => available(context, false)})
 }

@@ -1,19 +1,9 @@
-import type { PersistedEvent } from './broadcast-results.js';
 import type { ComparisonChild, ComparisonMode, ComparisonModel } from './comparison-types.js';
-export type ComparisonNativeEvent = PersistedEvent & {
-    type: string;
-    seq: number;
-    time: number;
-    data: NonNullable<PersistedEvent['data']> & Record<string, any>;
-    surfaceOp?: 'append' | {
-        op: 'replace';
-        startSeq: number;
-        endSeq: number;
-    };
-    ignorable?: true;
-};
+import type { ComparisonNativeEvent } from './native-events.js';
+export type { ComparisonNativeEvent } from './native-events.js';
 type PermissionMode = 'read-only' | 'workspace-write' | 'danger-full-access';
 export interface ComparisonNativeObservation {
+    initialCwd?: string;
     sessionId: string;
     cwd: string;
     events: ComparisonNativeEvent[];
@@ -74,7 +64,7 @@ export interface CandidateArchiveInput {
     cwd: string;
     runId: string;
 }
-type CandidateArchiveOptions = {
+export type CandidateArchiveOptions = {
     allowMissing?: boolean;
     worktree?: true;
 };
@@ -111,7 +101,8 @@ export function adoptionContextText(events: readonly ComparisonNativeEvent[]): s
 
 /** Adapter contract. Events are normalized before reaching the shared workflows. */
 export interface ComparisonNative {
-    activateTools: (scope?: any) => void;
+    /** Explain a host restriction before allocating a writable checkout under this parent. */
+    worktreeLocationError?(parent: string, sourceCwd?: string, initialCwd?: string): string | undefined;
     /** Assert the window can write inside its own worktree before implementing there. */
     assertRouteWritable: (sessionId: string, cwd: string, verifiedRepoRoot: string) => Promise<void>;
     allowComparisonSource(sessionId: string, allowed?: boolean, selectedAtMs?: number, implementationEnabled?: boolean): void;
@@ -149,7 +140,6 @@ export interface ComparisonNative {
     readDurableEvents(id: string): Promise<ComparisonNativeEvent[]>;
     /** Whether a live, pending or saved session has this ID. Unknown must reject. */
     sessionExists?(sessionId: string): Promise<boolean>;
-    validateBoundary(events: readonly ComparisonNativeEvent[], atSeq: number): void;
     isCandidate(sessionId: string): Promise<boolean>;
     createCandidate(input: CandidateInput): Promise<{
         sessionId: string;
@@ -179,6 +169,19 @@ export interface ComparisonNative {
 }
 
 export interface WorkbenchProject { id?: string; path?: string; title?: string; sessionIds?: string[] }
+
+/** Independent adoption policies chosen by the host adapter. */
+export interface WorkbenchAdoptionCapabilities {
+  /** Require a new completed reply before a previously unselected result can be adopted. */
+  versionedResults?: boolean
+  /** Allow continuing a window from a reply inherited during workspace migration. */
+  continueInheritedResults?: boolean
+  /** Support adoption tied to the exact Git integration and continuing at its target. */
+  continueInIntegrationTarget?: boolean
+  /** Fork the next multi-window round from the adopted commit, preserving each conversation. */
+  isolateNextRound?: boolean
+}
+
 export interface WorkbenchHostPort {
   subscribeSessionEvents?(listener: (sessionId: string, event: ComparisonNativeEvent) => void): (() => void) | void
   listProjects?(): WorkbenchProject[] | Promise<WorkbenchProject[]>
@@ -187,8 +190,10 @@ export interface WorkbenchHostPort {
   workspaceChanges?: import('./broadcast-results.js').NativeWorkspaceChanges
   requiresTrialSandbox?: boolean
   directWorktreeCleanupOnly?: boolean
+  /** Manage Git-recognized checkouts in the project chooser alongside older cleanup records. */
+  manageProjectGitWorktrees?: boolean
   workbenchCleanupActions?: boolean
-  continueInheritedWorkbenchResult?: boolean
+  adoption?: WorkbenchAdoptionCapabilities
   /** The host owns this comparison vault and opts into release of retired snapshots. */
   enableSnapshotCleanup?: boolean
   validateWorkbenchGitBeforeCreation?: boolean

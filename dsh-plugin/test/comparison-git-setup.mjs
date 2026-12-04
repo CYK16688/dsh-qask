@@ -1,17 +1,15 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, writeFile } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
+import { mkdir, readFile, readdir, rm, symlink, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
-import { test } from 'node:test'
+import { fixtureRoot, testWithWorkbenchData as test } from './fixtures/workbench-data.mjs'
 import { ComparisonService } from '../lib/comparison.js'
 import { ComparisonStore } from '../lib/comparison-store.js'
 import { captureCommittedComparisonSnapshot } from '../lib/comparison-snapshot.js'
 
 async function fixture(t) {
-  const home = await realpath(await mkdtemp(join(tmpdir(), 'qask-first-commit-')))
-  t.after(() => rm(home, {recursive: true, force: true}))
+  const home = fixtureRoot(t)
   const root = join(home, 'project')
   await mkdir(root)
   let sourceCwd = root

@@ -1,10 +1,11 @@
-import { workbenchDataHome } from './data-home.js'
+import type { WorkbenchDataScope } from './data-home.js'
 import { lstat, mkdir, open, readdir, readFile, realpath, rename, rm, stat } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 import { realpathSync, type BigIntStats } from 'node:fs'
 import { randomUUID } from 'node:crypto'
 import { comparisonStorageRoot, isCommittedSnapshotId, readComparisonSnapshot, type ComparisonSnapshot } from './comparison-snapshot.js'
 import { collectReleasedSnapshots, snapshotReferences } from './comparison-snapshot-cleanup.js'
+import { ComparisonProcessCoordination } from './comparison-store-lock.js'
 import { normalizeStoredComparisonSettings } from './comparison-settings.js'
 import type { ComparisonDispatch, ComparisonResult, ComparisonRoute, ComparisonRun, ComparisonSettings, ProjectComparisonWorktree } from './comparison-types.js'
 import type { LayoutPresetId } from './layout.js'
@@ -22,7 +23,7 @@ export interface ReleasedGitCheckout {
   durableDirectoryIdentity?: string
   fingerprint: string
   pending?: true
-  dismissal?: {runId: string; routeId: string}
+  dismissal?: {runId: string; routeId: string; worktreeId?: string}
   branchDeletion?: NonNullable<ComparisonRoute['releasedWorktree']>['branchDeletion']
 }
 
@@ -46,10 +47,6 @@ interface ComparisonToolAccess {
   automatic: ComparisonSettings['automatic']
   restrictedSessions: ReadonlySet<string>
   resultSessions: ReadonlySet<string>
-}
-
-export function comparisonDataRoot(): string {
-  return join(workbenchDataHome(), 'plugin-data', 'dsh-multipane', 'comparisons')
 }
 
 export function emptyComparisons(): ComparisonDatabase {
@@ -96,6 +93,11 @@ function readComparisonState(raw: string): ComparisonDatabase {
     throw new Error('方案对比记录格式无法读取，原文件已保留。')
   }
   db.settings = normalizeStoredComparisonSettings(db.settings)
+  for (const run of db.runs) {
+    if (Array.isArray(run?.workbenchArchiveRollback) && run.workbenchArchiveRollback.length === 0) {
+      delete run.workbenchArchiveRollback
+    }
+  }
   return db
 }
 
@@ -199,9 +201,11 @@ export class ComparisonStore {
   private worktreeReleases?: {revision: string; releases: ReadonlyMap<string, WorktreeRelease>}
   private metadata?: {revision: string; value: ComparisonDatabase}
   private readonly workbenchSnapshotRoots = new Map<string, WorkbenchSnapshotRoots>()
+  private readonly processCoordination?: ComparisonProcessCoordination
   readonly directory: string
-  constructor(directory = comparisonDataRoot()) {
+  constructor(readonly data: WorkbenchDataScope, { directory = data.paths.stateDirectory, coordinateProcesses = false } = {}) {
     try { this.directory = realpathSync.native(directory) } catch { this.directory = resolve(directory) }
+    if (coordinateProcesses) this.processCoordination = new ComparisonProcessCoordination(this.directory)
   }
 
   private snapshotActivity() {
@@ -216,7 +220,7 @@ export class ComparisonStore {
     while (activity.maintenance) await activity.maintenance
     activity.active++
     try {
-      return await operation()
+      return await this.withProcessRead(operation)
     } finally {
       activity.active--
     }
@@ -224,11 +228,11 @@ export class ComparisonStore {
 
   maintainSnapshots(cleanTemp = false): Promise<void> {
     // Only use the vault that is paired with this host's primary state file.
-    if (this.directory !== comparisonDataRoot()) return Promise.resolve()
+    if (this.directory !== this.data.paths.stateDirectory) return Promise.resolve()
     const activity = this.snapshotActivity()
     if (activity.maintenance) return activity.maintenance
     if (activity.active) return Promise.resolve()
-    const operation = this.enqueue(async () => {
+    const collect = async () => {
       const revision = await this.stateRevision()
       if (!cleanTemp && revision === this.maintenanceRevision) return
       if (cleanTemp) {
@@ -248,6 +252,11 @@ export class ComparisonStore {
       if (remaining.length) db.releasedSnapshots = remaining
       else delete db.releasedSnapshots
       await this.writeCurrent(db)
+    }
+    const operation = this.enqueue(async () => {
+      if (!cleanTemp && await this.stateRevision() === this.maintenanceRevision) return
+      if (this.processCoordination) await this.processCoordination.tryMaintenance(collect)
+      else await collect()
     }).catch(() => undefined)
     activity.maintenance = operation
     void operation.then(() => { if (activity.maintenance === operation) delete activity.maintenance })
@@ -257,9 +266,11 @@ export class ComparisonStore {
   private maintenanceRevision?: string
 
   async read(): Promise<ComparisonDatabase> {
-    const db = await this.readMetadata()
-    await hydrateSnapshots(db, false)
-    return db
+    return this.withProcessRead(async () => {
+      const db = await this.readMetadata()
+      await hydrateSnapshots(db, false)
+      return db
+    })
   }
 
   /** Lists and indexes need references and bindings, not snapshot file inventories. */
@@ -286,27 +297,35 @@ export class ComparisonStore {
   }
 
   async readRun(id: string, db?: ComparisonDatabase, requireSnapshots = true): Promise<ComparisonRun | undefined> {
-    const run = await this.readRunMetadata(id, db)
-    if (run) await hydrateSnapshots(run, requireSnapshots)
-    return run
+    return this.withProcessRead(async () => {
+      const run = await this.readRunMetadata(id, db)
+      if (run) await hydrateSnapshots(run, requireSnapshots)
+      return run
+    })
+  }
+
+  private withProcessRead<T>(operation: () => Promise<T>): Promise<T> {
+    return this.data.run(() => this.processCoordination ? this.processCoordination.withOperation('activity', operation) : operation())
   }
 
   async readWorkbenchView(id: string): Promise<ComparisonRun | undefined> {
-    const run = await this.findRun(id)
-    if (!run) return
-    const snapshot = await this.displaySnapshotRoots(run.snapshot)
-    const {mainline} = run
-    return structuredClone({
-      ...run,
-      snapshot,
-      routes: run.routes.map(route => ({
-        ...displayAttempt(route),
-        implementationPreparation: route.implementationPreparation && displayPreparation(route.implementationPreparation),
-        implementationPreparationHistory: route.implementationPreparationHistory?.map(displayPreparation),
-        priorAttempts: route.priorAttempts?.map(displayAttempt),
-      })),
-      mainline: mainline && {...mainline, result: displayResult(mainline.result),
-        results: mainline.results?.map(result => displayResult(result)!)},
+    return this.withProcessRead(async () => {
+      const run = await this.findRun(id)
+      if (!run) return
+      const snapshot = await this.displaySnapshotRoots(run.snapshot)
+      const {mainline} = run
+      return structuredClone({
+        ...run,
+        snapshot,
+        routes: run.routes.map(route => ({
+          ...displayAttempt(route),
+          implementationPreparation: route.implementationPreparation && displayPreparation(route.implementationPreparation),
+          implementationPreparationHistory: route.implementationPreparationHistory?.map(displayPreparation),
+          priorAttempts: route.priorAttempts?.map(displayAttempt),
+        })),
+        mainline: mainline && {...mainline, result: displayResult(mainline.result),
+          results: mainline.results?.map(result => displayResult(result)!)},
+      })
     })
   }
 
@@ -416,8 +435,8 @@ export class ComparisonStore {
     let removedTemp = 0
     const now = Date.now()
     const locations = [{directory: this.directory, staging: /^\.state-.*\.tmp$/}]
-    if (this.directory === comparisonDataRoot()) {
-      locations.push({directory: join(comparisonStorageRoot(), 'snapshots'),
+    if (this.directory === this.data.paths.stateDirectory) {
+      locations.push({directory: join(this.data.paths.snapshotVault, 'snapshots'),
         staging: /^\.snapshot-[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/})
     }
     for (const {directory, staging} of locations) {
@@ -451,7 +470,7 @@ export class ComparisonStore {
 
   /** A run scope requires its snapshots. Metadata-only edits leave snapshot references opaque. */
   update<T>(change: (db: ComparisonDatabase) => T, releaseSnapshots = false, snapshotScope?: string | false): Promise<T> {
-    return this.enqueue(async () => {
+    const write = async () => {
       const db = structuredClone(await this.readCurrent())
       if (snapshotScope !== false) {
         await hydrateSnapshots(snapshotScope === undefined ? db : db.runs.find(run => run.id === snapshotScope), snapshotScope !== undefined)
@@ -465,11 +484,12 @@ export class ComparisonStore {
       }
       await this.writeCurrent(db)
       return result
-    })
+    }
+    return this.enqueue(() => this.processCoordination ? this.processCoordination.withOperation('write', write) : write())
   }
 
   private enqueue<T>(fn: () => Promise<T>): Promise<T> {
-    const operation = (writes.get(this.directory) ?? Promise.resolve()).catch(() => undefined).then(fn)
+    const operation = (writes.get(this.directory) ?? Promise.resolve()).catch(() => undefined).then(() => this.data.run(fn))
     writes.set(this.directory, operation)
     void operation.finally(() => { if (writes.get(this.directory) === operation) writes.delete(this.directory) }).catch(() => undefined)
     return operation

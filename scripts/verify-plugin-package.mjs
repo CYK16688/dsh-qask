@@ -9,6 +9,15 @@ const name = process.argv[2]
 assert.ok(name === 'dsh-plugin' || name === 'pi-plugin', 'Choose dsh-plugin or pi-plugin')
 const source = fileURLToPath(new URL('../' + name + '/', import.meta.url))
 const destination = process.argv[3] && resolve(process.argv[3])
+const sharedTests = []
+for (const directory of ['../workbench-core/test/', '../workbench-ui/test/']) {
+  const url = new URL(directory, import.meta.url)
+  for (const file of (await readdir(url)).sort()) {
+    if (file.endsWith('.mjs')) sharedTests.push(fileURLToPath(new URL(file, url)))
+  }
+}
+execFileSync(process.execPath, ['--test', ...sharedTests], { stdio: 'inherit' })
+
 const temporary = await mkdtemp(join(tmpdir(), 'qask-package-'))
 try {
   const npm = process.env.npm_execpath
@@ -37,16 +46,41 @@ try {
     assert.deepEqual(await readFile(join(extracted, notice)), upstream)
     assert.deepEqual(await readFile(join(extracted, 'release-source', notice)), upstream)
   }
-  for (const folder of [name + '/src', name + '/test', 'workbench-core/src', 'workbench-ui/src']) {
+  for (const folder of [name + '/src', name + '/test', 'workbench-core/src', 'workbench-core/test', 'workbench-ui/src', 'workbench-ui/test']) {
     const original = (await readdir(join(source, '..', folder), {recursive: true})).sort()
     const bundled = (await readdir(join(extracted, 'release-source', folder), {recursive: true})).sort()
     assert.deepEqual(bundled, original, 'Incomplete corresponding source: ' + folder)
+  }
+  const nativeDir = join(extracted, name === 'dsh-plugin' ? 'lib/native' : 'dist/native')
+  const helpers = name === 'dsh-plugin' ? ['qask-darwin'] : [
+    'qask-darwin', 'qask-web-darwin', 'qask-project-darwin', 'qask-sandbox-linux-x64', 'qask-sandbox-linux-arm64',
+  ]
+  for (const file of helpers) {
+    const owner = file === 'qask-darwin' ? 'workbench-core' : 'pi-plugin'
+    const path = join(nativeDir, file)
+    const corresponding = await readFile(join(extracted, 'release-source', owner, 'src/native', file))
+    assert.ok((await readFile(path)).equals(corresponding), file + ' differs between runtime and corresponding source')
+    if (process.platform !== 'win32') assert.ok((await stat(path)).mode & 0o100, file + ' must be executable')
+  }
+  if (name === 'pi-plugin') {
+    await stat(join(nativeDir, 'web-adapters.js'))
+    await stat(join(nativeDir, 'GO-LICENSE'))
   }
   if (name === 'dsh-plugin') {
     execFileSync(process.execPath, [join(extracted, 'release-source/dsh-plugin/scripts/sync-metadata.mjs'), '--check-distribution', extracted], {stdio: 'inherit'})
     for (const name of ['dsh-plugin/package-lock.json', 'dsh-plugin/scripts/build.mjs', 'dsh-plugin/src/index.ts',
       'workbench-core/src/comparison.ts', 'workbench-ui/src/comparison-client.ts']) {
       assert.ok((await stat(join(extracted, 'release-source', name))).isFile())
+    }
+    const media = join(source, 'media')
+    const bundledMedia = join(extracted, 'release-source', 'dsh-plugin', 'media')
+    const images = (await readdir(media, {recursive: true})).sort()
+    assert.deepEqual((await readdir(bundledMedia, {recursive: true})).sort(), images)
+    for (const name of images) {
+      if (!(await stat(join(media, name))).isFile()) continue
+      const image = await readFile(join(media, name))
+      assert.deepEqual(await readFile(join(bundledMedia, name)), image)
+      assert.deepEqual(await readFile(join(extracted, 'media', name)), image)
     }
     const entry = join(extracted, manifest.exports['.'])
     const client = join(extracted, manifest.exports['./client'])
@@ -55,6 +89,8 @@ try {
     const plugin = await import(pathToFileURL(entry))
     assert.equal(typeof plugin.apply, 'function', entry)
   } else {
+    const config = 'pi-plugin/tsconfig.json'
+    assert.deepEqual(await readFile(join(extracted, 'release-source', config)), await readFile(join(source, '..', config)))
     // npm supplies these dependencies on install. The extension itself comes from the tarball.
     await symlink(join(source, 'node_modules'), join(extracted, 'node_modules'), 'junction')
     const extension = await import(pathToFileURL(join(extracted, manifest.pi.extensions[0])))

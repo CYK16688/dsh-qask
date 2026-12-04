@@ -70,9 +70,13 @@ export interface ComparisonBroadcast {
   attachments?: ComparisonAttachment[]
   mainlineResultId?: string
   selectionDecisionId?: string
+  /** This broadcast must still use the sessions and worktrees prepared for this decision at delivery. */
+  roundDecisionId?: string
 }
 export interface ComparisonBroadcastSubmission {
   clientRequestId?: string
+  /** An explicit broadcast from the candidate worktrees prepared for this adoption. */
+  roundDecisionId?: string
   routeIds: string[]; text: string; mode?: 'queue' | 'steer'; attachments?: ComparisonAttachment[]
   attachmentReceipts?: Record<string, string[]>
   uploadErrors?: Record<string, string>
@@ -124,6 +128,7 @@ export interface RetainedComparisonWorktree {
   directDeleteIntent?: {fingerprint: string; branchCommit?: string}
   directDeleteFingerprint?: string
   directoryReleased?: true
+  releasedWorktree?: ComparisonRoute['releasedWorktree']
 }
 export interface ProjectComparisonWorktree extends RetainedComparisonWorktree {
   runId: string; projectCwd: string; retainedBranch?: string
@@ -148,7 +153,7 @@ export interface ComparisonRoute {
   releasedWorktree?: {path: string; branch?: string; commit: string; repositoryIdentity: string;
     durableRepositoryIdentity?: string; durableDirectoryIdentity?: string;
     pending?: true; fingerprint?: string; directoryIdentity?: string; sessionIds?: string[]
-    dismissal?: {runId: string; routeId: string}
+    dismissal?: {runId: string; routeId: string; worktreeId?: string}
     branchDeletion?: {fingerprint: string; status: 'pending' | 'deleted' | 'retained'; reviewedReflog?: string}}
   pendingWorkspace?: {choice: ComparisonWorkspaceChoice; attempt: number; model?: ComparisonModel | null; allocated?: ComparisonWorktreeAllocation}
   workspaceTransition?: {
@@ -184,9 +189,30 @@ export interface ComparisonSelection {
   continuedFromCurrent?: boolean
   decisionId?: string
   sessionId?: string
+  /** Conversation that produced the adopted reply, even after its continuation moves to another checkout. */
+  resultSessionId?: string
+  /** The Git version the user actually adopted. Uncommitted content must be committed unchanged before branching. */
+  roundSource?: {head: string; pendingContentFingerprint?: string}
   priorDecision?: {runId: string; decisionId: string}
   /** Last observed native event in each participating session at the adoption. */
   replyBoundaries?: Array<{sessionId: string; seq: number}>
+}
+export interface ComparisonAdoptionRound {
+  decisionId: string
+  baseCommit?: string
+  routeIds: string[]
+  /** Keep both sides of each conversation fork so an interrupted preparation can resume. */
+  bindings: Record<string, {sourceSessionId: string; sessionId?: string; waiting?: true}>
+  ready: boolean
+}
+export interface ComparisonAdoptionRoundProgress {
+  runId: string
+  decisionId: string
+  total: number
+  readyCount: number
+  ready: boolean
+  activeRoute?: Pick<ComparisonRoute, 'id' | 'title' | 'generatedTitle'>
+  waitingRoutes?: Array<Pick<ComparisonRoute, 'id' | 'title' | 'generatedTitle'>>
 }
 export interface ComparisonMainlineVerification {
   status: 'pending' | 'passed' | 'failed'
@@ -305,6 +331,7 @@ export interface ComparisonRun {
   question: string; mode: ComparisonMode; presetId?: string; testCommand?: string; attachments: ComparisonAttachment[]
   includeUntracked: string[]; snapshot?: unknown; snapshotId?: string; baseCommit?: string
   routes: ComparisonRoute[]; selection?: ComparisonSelection; error?: string; parentRunId?: string
+  adoptionRound?: ComparisonAdoptionRound
   retainedWorktrees?: RetainedComparisonWorktree[]
   broadcasts?: ComparisonBroadcast[]
   previousTaskAdoption?: ComparisonRun['taskAdoption']
@@ -331,6 +358,46 @@ export interface ComparisonRun {
   stopOthersOnSelect?: boolean
   collapseUnselected?: boolean
   remindWorktreeCleanup?: boolean
+}
+
+export function isNativeMainline(run: ComparisonRun, route: ComparisonRoute): boolean {
+  return run.nativeWorkbench === true && run.entry === 'task' && route.id === 'mainline' &&
+    route.sessionId === run.sourceSessionId
+}
+
+export function adoptionRoundCandidates(run: ComparisonRun): ComparisonRoute[] {
+  return run.routes.filter(route => !isNativeMainline(run, route) && !route.detachedAt &&
+    !route.cleanedAt && !route.purgedAt && !route.releasedWorktree)
+}
+
+export function hasPreparedRoundBinding(round: ComparisonAdoptionRound, route: ComparisonRoute): boolean {
+  return round.routeIds.includes(route.id) && round.bindings[route.id]?.sessionId === route.sessionId &&
+    !route.workspaceTransition && !route.observedWorkspace
+}
+
+/**
+ * A round is ready when every current candidate has its prepared binding.
+ * Deriving it from the candidates keeps detaching or cleaning the last pending
+ * window from leaving `ready` stale in saved state.
+ */
+export function adoptionRoundReady(run: ComparisonRun, round = run.adoptionRound): boolean {
+  const routes = adoptionRoundCandidates(run)
+  return Boolean(round && routes.length > 0 && routes.every(route => hasPreparedRoundBinding(round, route)))
+}
+
+export function comparisonAdoptionRoundProgress(run: ComparisonRun, decisionId: string, activeRouteId?: string): ComparisonAdoptionRoundProgress {
+  const round = run.adoptionRound?.decisionId === decisionId ? run.adoptionRound : undefined
+  const routes = adoptionRoundCandidates(run)
+  const pending = round ? routes.filter(route => !hasPreparedRoundBinding(round, route)) : routes
+  const active = pending.find(route => route.id === activeRouteId)
+  const waiting = round ? pending.filter(route => route.id !== activeRouteId && round.bindings[route.id]?.waiting) : []
+  const title = ({id, title, generatedTitle}: ComparisonRoute) => ({id, title, generatedTitle})
+  return {
+    runId: run.id, decisionId, total: routes.length, readyCount: routes.length - pending.length,
+    ready: adoptionRoundReady(run, round),
+    ...(active && {activeRoute: title(active)}),
+    ...(waiting.length > 0 && {waitingRoutes: waiting.map(title)}),
+  }
 }
 
 export function orderedWorkbenchWindowIds(windowOrder: string[] | undefined, windowIds: string[]): string[] {
@@ -452,6 +519,7 @@ export interface ComparisonSummary {
 }
 export interface ComparisonPrepare {
   nativeWorkbench?: true
+  worktreeError?: string
   git?: WorkbenchGitState
   source: {sessionId: string; cwd: string; active: boolean; model?: ComparisonModel; branch?: string;
     children?: ComparisonChild[]; childrenKnown?: boolean; latestCompletedSeq?: number | null}
@@ -502,11 +570,13 @@ export interface ComparisonDismissCleanupItem {
   directoryRemoved?: boolean; branchDeleted?: boolean
 }
 export interface ComparisonDismissCleanupResult {
-  routeId: string; path: string; branch?: string; directoryRemoved: boolean; branchDeleted?: boolean; reason?: string
+  routeId: string; worktreeId?: string; path: string; branch?: string; directoryRemoved: boolean; branchDeleted?: boolean; reason?: string
 }
 export interface ComparisonWindowCleanupProgress {
+  dismissedAt?: string
   total: number
   currentRouteId?: string
+  currentWorktreeId?: string
   results: ComparisonDismissCleanupResult[]
   complete: boolean
 }

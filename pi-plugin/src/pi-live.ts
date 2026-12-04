@@ -7,6 +7,7 @@ import type {
   MessageUpdateEvent, ToolExecutionEndEvent, ToolExecutionStartEvent,
 } from '@earendil-works/pi-coding-agent'
 import type { PiSelection } from './pi-runtime.js'
+import type { PiTestHooks } from './pi-test-checkout.js'
 import type { PiSkillReference } from './session-catalogs.js'
 
 export type PiLiveEvent =
@@ -35,6 +36,7 @@ export interface PiLiveConnection {
   releaseUnconfirmed(requestId: string): void
   abort(): void
   selectModel(selection: PiSelection): Promise<void>
+  observeTools?(hooks: PiTestHooks): () => void
   subscribe(listener: (event: PiLiveEvent) => void): () => void
 }
 
@@ -95,12 +97,14 @@ export function createPiLiveBridge(pi: ExtensionAPI) {
   let submission: Submission | undefined
   let settledOutcome: AgentActivityOutcome | undefined
   let lastOutcome: AgentActivityOutcome | 'max-tokens' = 'completed'
+  let testHooks: PiTestHooks | undefined
   const listeners = new Set<(event: PiLiveEvent) => void>()
 
   function detach(): void {
     if (connection) publish({ type: 'branch_changed' })
     connection = undefined
     listeners.clear()
+    testHooks = undefined
     buffered = undefined
     beforeTurn = []
     submission = undefined
@@ -212,6 +216,11 @@ export function createPiLiveBridge(pi: ExtensionAPI) {
           pi.setThinkingLevel(effort as ThinkingLevel)
         }
       },
+      observeTools(hooks) {
+        active()
+        testHooks = hooks
+        return () => { if (testHooks === hooks) testHooks = undefined }
+      },
       subscribe(listener) {
         active()
         listeners.add(listener)
@@ -311,6 +320,14 @@ export function createPiLiveBridge(pi: ExtensionAPI) {
       }
     }
     publish({ ...event, message: persistedMessage(message), requestId })
+  })
+  pi.on('tool_call', (event, ctx) => {
+    useContext(ctx)
+    return testHooks?.start(event, ctx.cwd)
+  })
+  pi.on('tool_result', (event, ctx) => {
+    useContext(ctx)
+    return testHooks?.finish(event, ctx.cwd)
   })
   pi.on('tool_execution_start', (event, ctx) => {
     useContext(ctx)

@@ -112,7 +112,7 @@ export function contentText(content: unknown): string | null {
   return parts.length ? parts.join('\n') : null
 }
 
-const shellTools = new Set(['bash', 'pwsh', 'shell', 'terminal'])
+const shellTools = new Set(['bash', 'pwsh', 'powershell', 'shell', 'terminal'])
 const testInvocation = '(?:pytest|vitest|jest|ctest|rspec|node\\s+--test|(?:npm|pnpm|yarn|bun)\\s+(?:run\\s+)?test|(?:go|cargo|swift|dotnet)\\s+test|python\\d*\\s+-m\\s+(?:pytest|unittest)|make\\s+test)(?=$|[\\s;&|<>])'
 const knownTest = new RegExp('(?:^|[\\s;&|])' + testInvocation)
 const directTest = new RegExp('^' + testInvocation)

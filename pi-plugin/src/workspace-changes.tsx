@@ -1,5 +1,5 @@
 import React, { useEffect, useId, useRef, useState } from 'react'
-import { READ_TIMEOUT_MS, value } from './api.js'
+import { READ_TIMEOUT_MS, readSignal, value } from './api.js'
 import type { PiSessionChanges } from './session-changes.js'
 
 const patchTitles = { staged: '已暂存', unstaged: '未暂存', untracked: '未跟踪' }
@@ -25,7 +25,7 @@ export function PiWorkspaceChanges({ sessionId, onClose }: { sessionId: string; 
   useEffect(() => {
     const controller = new AbortController()
     const deadline = AbortSignal.timeout(READ_TIMEOUT_MS)
-    const signal = AbortSignal.any([controller.signal, deadline])
+    const signal = readSignal(controller.signal, deadline)
     void value<PiSessionChanges>('api/session/changes', { sessionId }, signal).then(
       changes => { if (!signal.aborted) setResult({ sessionId, revision, changes }) },
       error => {

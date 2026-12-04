@@ -1,14 +1,19 @@
-import { createServer } from 'node:http'
+import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
 import { randomBytes, randomUUID } from 'node:crypto'
 import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
-import { readFile, realpath, stat } from 'node:fs/promises'
+import { mkdir, readFile, realpath, stat } from 'node:fs/promises'
 import { fileURLToPath, pathToFileURL } from 'node:url'
-import { createHost } from './host.js'
+import { createNativeProjectWindows, createNativeWebWindow, supportsNativeWindow } from './native-web-window.js'
+import { mapPiHostError } from './host-errors.js'
+import { readPiAppearance } from './pi-appearance.js'
+import { createHost, type PiWorkbenchRoute } from './host.js'
 import { attachmentWireContentType, createBrowserStorage, MAX_ATTACHMENT_WIRE_BYTES } from './browser-storage.js'
 import { filterSessionSkills, listSessionFileReferences } from './session-catalogs.js'
 import { readSessionChanges } from './session-changes.js'
-import { isTranscriptEvent, type WorkbenchEvent } from './pi-runtime.js'
+import { isTranscriptEvent, type PiPrompt, type PiRuntimeOptions, type PiSelection, type WorkbenchEvent } from './pi-runtime.js'
+import type { PiLiveConnection } from './pi-live.js'
+export { runPiWorkbench } from './native-workbench.js'
 export { createPiLiveBridge } from './pi-live.js'
 export { piTeamToolDefinitions } from './pi-team.js'
 export { piThemeRoles } from './theme.js'
@@ -21,10 +26,11 @@ const assets = new Map([
 ])
 const fileLimit = 20 * 1024 * 1024
 
-async function readBody(request, limit) {
+async function readBody(request: IncomingMessage, limit: number) {
   let size = 0
-  const chunks = []
-  for await (const chunk of request) {
+  const chunks: Buffer[] = []
+  const body: AsyncIterable<Buffer> = request
+  for await (const chunk of body) {
     size += chunk.length
     if (size > limit) throw Object.assign(new Error('请求内容超出大小限制'), { status: 413 })
     chunks.push(chunk)
@@ -32,16 +38,23 @@ async function readBody(request, limit) {
   return Buffer.concat(chunks)
 }
 
-async function objectBody(request) {
+async function objectBody(request: IncomingMessage): Promise<Record<string, unknown>> {
   const bytes = await readBody(request, 1024 * 1024)
-  const value = JSON.parse(bytes.toString())
+  const value: unknown = JSON.parse(bytes.toString())
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('需要 JSON 对象')
-  return value
+  return value as Record<string, unknown>
 }
 
-function json(response, status, value) {
+function json(response: ServerResponse, status: number, value: unknown) {
   response.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' })
   response.end(JSON.stringify(value))
+}
+
+function isPiSelection(value: unknown): value is PiSelection {
+  return value !== null && typeof value === 'object' &&
+    'provider' in value && typeof value.provider === 'string' &&
+    'model' in value && typeof value.model === 'string' &&
+    (!('reasoningEffort' in value) || typeof value.reasoningEffort === 'string')
 }
 
 function textContent(events: WorkbenchEvent[]) {
@@ -58,28 +71,41 @@ function textContent(events: WorkbenchEvent[]) {
   })
 }
 
+type StartWorkbenchOptions = Partial<Pick<PiRuntimeOptions, 'agentDir' | 'dataDir'>> & {
+  host?: string
+  port?: number
+  getTheme?: () => Parameters<typeof readPiAppearance>[0]
+}
+
 export async function startWorkbench({
-  host = 'pi', port = 0, dataDir = join(homedir(), '.qask-workbench', 'pi'), agentDir,
-} = {}) {
+  host = 'pi', port = 0, dataDir = join(homedir(), '.qask-workbench', 'pi'), agentDir, getTheme,
+}: StartWorkbenchOptions = {}) {
   if (host !== 'pi') throw new Error('未知工作台宿主')
+  function appearance() {
+    try { return readPiAppearance(getTheme?.()) } catch { return null }
+  }
   const secret = randomBytes(32).toString('base64url')
   const mount = '/w/' + randomBytes(24).toString('base64url') + '/'
-  const browserStorage = createBrowserStorage(resolve(dataDir))
-  const handlers = new Map()
-  const workbench = await createHost({ dataDir: resolve(dataDir), agentDir }, ({ path, handler }) => {
+  const configuredDataDir = resolve(dataDir)
+  await mkdir(configuredDataDir, { recursive: true, mode: 0o700 })
+  const canonicalDataDir = await realpath(configuredDataDir)
+  const browserStorage = createBrowserStorage(canonicalDataDir)
+  const webWindow = createNativeWebWindow(canonicalDataDir)
+  const handlers = new Map<string, PiWorkbenchRoute['handler']>()
+  const workbench = await createHost({ dataDir: canonicalDataDir, agentDir }, ({ path, handler }) => {
     handlers.set(path, handler)
     return () => handlers.delete(path)
   })
   const { runtime } = workbench
   const index = (await readFile(join(web, 'index.html'), 'utf8')).replace('__WORKBENCH_TOKEN__', secret)
-  let origin
-  let expectedHost
+  let origin = ''
+  let expectedHost = ''
   const server = createServer((request, response) => {
     void workbench.scope(async () => {
       response.setHeader('Cache-Control', 'no-store')
       response.setHeader('X-Content-Type-Options', 'nosniff')
       response.setHeader('Referrer-Policy', 'no-referrer')
-      const url = new URL(request.url, origin)
+      const url = new URL(request.url ?? '/', origin)
       const path = url.pathname.slice(mount.length)
       if (request.headers.host !== expectedHost || !url.pathname.startsWith(mount)) {
         json(response, 404, { ok: false })
@@ -93,7 +119,7 @@ export async function startWorkbench({
             'Content-Type': 'text/html; charset=utf-8',
             'Content-Security-Policy': "default-src 'none'; script-src " + sources + '; style-src ' + sources +
               " 'unsafe-inline'; connect-src " + sources + "; img-src " + sources + " blob: data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
-          }).end(index)
+          }).end(index.replace('__QASK_APPEARANCE__', encodeURIComponent(JSON.stringify(appearance()))))
           return
         }
         if (assets.has(path)) {
@@ -107,12 +133,18 @@ export async function startWorkbench({
         return
       }
       if (path.startsWith('multipane/api/')) {
+        const handler = handlers.get('/multipane/api')
+        if (!handler) {
+          json(response, 404, { ok: false, error: { code: 'not-found', message: '未知操作' } })
+          return
+        }
         request.url = '/' + path
-        await handlers.get('/multipane/api')(request, response)
+        await handler(request, response)
         return
       }
       if (path === 'api/attachment') {
         const sessionId = url.searchParams.get('sessionId')
+        if (sessionId === null) throw new Error('无效的会话、消息或附件 ID')
         if (!runtime.get(sessionId)) runtime.observe(sessionId)
         const bytes = await readBody(request, fileLimit)
         const receipt = await runtime.storeAttachment(sessionId, { name: url.searchParams.get('name') || '附件',
@@ -138,8 +170,10 @@ export async function startWorkbench({
       const requireEditableSession = () => {
         if (runtime.observe(id).header.origin === 'subagent') throw new Error('请通过所属团队向子会话发送消息或切换模型')
       }
-      let value
+      let value: unknown
       switch (path) {
+        case 'api/appearance': value = appearance(); break
+        case 'api/web/open': await webWindow.open(); value = true; break
         case 'api/browser/preferences': {
           if (payload.key === undefined) value = await browserStorage.readPreferences()
           else await browserStorage.writePreference(payload.key, payload.value)
@@ -148,10 +182,11 @@ export async function startWorkbench({
         case 'api/models': value = await runtime.models(id || undefined); break
         case 'api/sessions': value = runtime.listSessions(); break
         case 'api/approval/list':
-          value = workbench.approvals.list()
-          if (value.length) {
+          const requests = workbench.approvals.list()
+          value = requests
+          if (requests.length) {
             const names = new Map(runtime.listSessions().map(({ id, title }) => [id, title]))
-            value = value.map((request) => ({ ...request, sessionTitle: names.get(request.sessionId) }))
+            value = requests.map((request) => ({ ...request, sessionTitle: names.get(request.sessionId) }))
           }
           break
         case 'api/approval/decide':
@@ -162,6 +197,7 @@ export async function startWorkbench({
           value = true
           break
         case 'api/session/create': {
+          if (typeof payload.cwd !== 'string') throw new Error('请选择目录')
           const cwd = await realpath(payload.cwd)
           if (!(await stat(cwd)).isDirectory()) throw new Error('请选择目录')
           const created = await runtime.create({ sessionId: randomUUID(), meta: { cwd }, agentOptions: {} })
@@ -200,27 +236,34 @@ export async function startWorkbench({
           break
         case 'api/session/model': {
           requireEditableSession()
-          await runtime.requireSessionModel(payload.selection, id)
+          const selection = payload.selection
+          if (!isPiSelection(selection)) throw new Error('需要有效的模型选择')
+          await runtime.requireSessionModel(selection, id)
           const { agent, error } = await runtime.resolveAgent(id)
           if (!agent) throw new Error(error?.message || '会话不可用')
-          await agent.model.select(payload.selection)
+          await agent.model.select(selection)
           await runtime.flush(agent.session)
           break
         }
-        case 'api/session/send':
+        case 'api/session/send': {
           requireEditableSession()
+          const receipts: unknown[] = Array.isArray(payload.receipts) ? payload.receipts : []
+          const content: PiPrompt['content'] = receipts.map(receiptId => {
+            if (typeof receiptId !== 'string') throw new Error('不支持此消息内容')
+            return { type: 'file', receiptId }
+          })
+          if (typeof payload.text === 'string' && payload.text) content.push({ type: 'text', text: payload.text })
           value = await workbench.withSessionWorktree(id, () => runtime.prompt({
-            sessionId: id, requestId: randomUUID(), mode: payload.mode === 'steer' ? 'steer' : 'queue',
-            content: [...(Array.isArray(payload.receipts) ? payload.receipts : []).map((receiptId) => ({ type: 'file', receiptId })),
-              ...(typeof payload.text === 'string' && payload.text ? [{ type: 'text', text: payload.text }] : [])] }))
+            sessionId: id, requestId: randomUUID(), mode: payload.mode === 'steer' ? 'steer' : 'queue', content }))
           break
+        }
         case 'api/session/stop':
           workbench.approvals.cancelSession(id)
           value = await runtime.stop(id)
           break
         case 'api/session/cancel':
           requireEditableSession()
-          value = await runtime.cancel(id, payload.itemId)
+          value = await runtime.cancel(id, typeof payload.itemId === 'string' ? payload.itemId : '')
           break
         default: json(response, 404, { ok: false, error: { code: 'not-found', message: '未知操作' } }); return
       }
@@ -228,29 +271,54 @@ export async function startWorkbench({
     }).catch((error) => {
       if (response.destroyed) return
       if (response.headersSent) response.destroy()
-      else json(response, error.status ?? 400, { ok: false, error: { code: 'workbench-error', message: String(error.message ?? error) } })
+      else {
+        const known = mapPiHostError(error)
+        if (known) json(response, known.status, {ok: false, error: {code: known.code, message: known.message}})
+        else json(response, error.status ?? 400, { ok: false, error: { code: 'workbench-error', message: String(error.message ?? error) } })
+      }
     })
   })
   try {
-    await new Promise((done, fail) => {
+    await new Promise<void>((done, fail) => {
       server.once('error', fail)
       server.listen(port, '127.0.0.1', done)
     })
+    const address = server.address()
+    if (!address || typeof address === 'string') throw new Error('无法获取 Pi 工作台的监听地址')
+    expectedHost = '127.0.0.1:' + address.port
+    origin = 'http://' + expectedHost
   } catch (error) {
     await workbench.close()
     throw error
   }
-  expectedHost = '127.0.0.1:' + server.address().port
-  origin = 'http://' + expectedHost
+  const projectWindows = createNativeProjectWindows(origin + mount)
   return {
     url: origin + mount,
-    importSession: (file, cwd, leafId) => workbench.scope(() => runtime.importSession(file, cwd, leafId)),
-    attachLiveSession: (source) => workbench.scope(() => runtime.attachLiveSession(source)),
-    detachLiveSession: (id) => workbench.scope(() => runtime.detachLiveSession(id)),
+    canOpenProject: supportsNativeWindow(),
+    openProject: projectWindows.open,
+    openWeb: webWindow.open,
+    async request<T>(method: string, payload: object = {}, signal?: AbortSignal): Promise<T> {
+      if (!/^(?:comparison(?:\.[A-Za-z]+)+|native\.session\.delete(?:\.preview)?|api(?:\/[a-z]+)+)$/.test(method)) throw new Error('未知工作台操作')
+      const path = method.startsWith('api/') ? method : 'multipane/api/' + method
+      const response = await fetch(origin + mount + path, {
+        method: 'POST', redirect: 'error', signal,
+        headers: { 'content-type': 'application/json', 'x-qask-token': secret },
+        body: JSON.stringify(payload),
+      })
+      const result = await response.json() as {ok: boolean; value: T; error?: {code?: string; message: string}}
+      if (!response.ok || !result.ok) throw Object.assign(new Error(result.error?.message || '无法读取工作台'), {
+        code: result.error?.code, status: response.status,
+      })
+      return result.value
+    },
+    importSession: (file: string, cwd: string, leafId?: string) => workbench.scope(() => runtime.importSession(file, cwd, leafId)),
+    attachLiveSession: (source: PiLiveConnection) => workbench.scope(() => runtime.attachLiveSession(source)),
+    detachLiveSession: (id: string) => workbench.scope(() => runtime.detachLiveSession(id)),
     executeLiveTool: workbench.executeLiveTool,
     liveSystemContext: workbench.liveSystemContext,
     async close() {
-      await new Promise((done) => server.close(done))
+      await Promise.all([webWindow.close(), projectWindows.close()])
+      await new Promise<void>((done) => server.close(() => done()))
       await workbench.close()
     },
   }

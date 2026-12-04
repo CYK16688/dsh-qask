@@ -1,3 +1,4 @@
+import { qaskNativeDarwinPath } from './native-runtime.js'
 import { execFile } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
 import {
@@ -568,11 +569,12 @@ export async function assertManagedRouteUnused(path: string): Promise<void> {
   if (process.platform === 'linux') return assertLinuxRouteUnused(path)
   if (process.platform !== 'darwin') throw new Error('当前系统无法核对进程是否在使用此目录。')
   return new Promise((resolve, reject) => {
-    execFile('/usr/sbin/lsof', ['-nP', '-F0p', '+D', path], { timeout: 12_000, maxBuffer: 1024 * 1024 }, (error, stdout, stderr) => {
-      const pid = /(?:^|\n)p(\d+)\0/.exec(stdout)?.[1]
-      if (pid) return reject(processUsingRoute(pid))
-      // lsof exits 1 when the directory has no matching open files.
-      if (!stdout.trim() && !stderr.trim() && (error === null || error.code === 1)) return resolve()
+    execFile(qaskNativeDarwinPath(), ['busy', path], { timeout: 12_000, maxBuffer: 1024 * 1024 }, (error, stdout, stderr) => {
+      if (!error && !stderr.trim()) {
+        const pid = stdout.trim()
+        if (!pid) return resolve()
+        if (/^[1-9]\d*$/.test(pid)) return reject(processUsingRoute(pid))
+      }
       reject(new Error('系统无法确认此目录已停止使用，请重新预览。'))
     })
   })

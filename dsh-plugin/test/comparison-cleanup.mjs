@@ -2,11 +2,10 @@ import assert from 'node:assert/strict'
 import { execFileSync, spawn } from 'node:child_process'
 import { once } from 'node:events'
 import fs from 'node:fs'
-import { link, lstat, mkdir, mkdtemp, readFile, readlink, realpath, rename, rm, symlink, writeFile } from 'node:fs/promises'
+import { link, lstat, mkdir, readFile, readlink, rename, rm, symlink, writeFile } from 'node:fs/promises'
 import { syncBuiltinESMExports } from 'node:module'
-import { tmpdir } from 'node:os'
 import { basename, dirname, join } from 'node:path'
-import { test } from 'node:test'
+import { fixtureRoot, testWithWorkbenchData as test } from './fixtures/workbench-data.mjs'
 import { setTimeout as delay } from 'node:timers/promises'
 import {
   cleanupManagedRoute, findQuarantinedRoute, inspectManagedRoute, inspectQuarantinedRoute, purgeManagedRoute, restoreManagedRoute,
@@ -20,14 +19,7 @@ function git(cwd, ...args) {
 }
 
 async function fixture(t) {
-  const root = await realpath(await mkdtemp(join(tmpdir(), 'dsh-comparison-cleanup-')))
-  const previous = process.env.DSH_HOME
-  process.env.DSH_HOME = join(root, 'dsh-home')
-  t.after(async () => {
-    if (previous === undefined) delete process.env.DSH_HOME
-    else process.env.DSH_HOME = previous
-    await rm(root, { recursive: true, force: true })
-  })
+  const root = fixtureRoot(t)
 
   const source = join(root, 'source')
   await mkdir(join(source, 'src'), { recursive: true })

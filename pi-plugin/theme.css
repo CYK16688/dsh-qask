@@ -33,6 +33,10 @@
   --qask-shadow-prominent: 0 12px 48px #0003;
   --qask-backdrop: #0005;
   --qask-nav-active: var(--pi-selectedBg, var(--qask-hover));
+  --qask-sidebar-row-inset: 12px;
+  --qask-sidebar-paint-inset: 4px;
+  --qask-sidebar-label-gap: 6px;
+  --qask-sidebar-status-label: var(--qask-muted);
   --qask-content-font-size: 14px;
   --qask-overlay-top: 24px;
   --qask-on-accent: var(--pi-accentText, HighlightText);
@@ -40,8 +44,9 @@
   --qask-radius-small: 4px;
 }
 
+:root[data-pi-scheme='dark'] { --pi-default-error: #f2929b; }
 @media (prefers-color-scheme: dark) {
-  :root { --pi-default-error: #f2929b; }
+  :root:not([data-pi-scheme='light']) { --pi-default-error: #f2929b; }
 }
 
 ::selection { color: var(--qask-on-accent); background: var(--qask-accent); }

@@ -87,8 +87,8 @@ test('broadcast attachment retry checks bytes even when file metadata matches', 
   assert.equal(await matchComparisonAttachments(manifest, [changed]), undefined)
 })
 
-async function exerciseComparisonClient({ mergeOnly = false, orderOnly = false, endOnly = false, decisionOnly = false, piMergeOnly = false,
-  mergeCleanupOnly = false, paneActionsOnly = false, alternativesCleanupOnly = false, mainlineContinuationOnly = false,
+async function exerciseComparisonClient({ mergeOnly = false, mergeEmptyOnly = false, orderOnly = false, endOnly = false, decisionOnly = false, piMergeOnly = false,
+  mergeCleanupOnly = false, paneActionsOnly = false, roundProgressOnly = false, alternativesCleanupOnly = false, mainlineContinuationOnly = false,
   adoptionCleanupOnly = false, adoptionConflictOnly = false, adoptionRecoveryOnly = false, legacyTaskOnly = false, nativeSidebarOnly = false } = {}) {
   const advancedMergeHead = '1234567890abcdef1234567890abcdef12345678'
   const hooks = new Map()
@@ -97,6 +97,8 @@ async function exerciseComparisonClient({ mergeOnly = false, orderOnly = false, 
   let sessionMenu, menuSessionId, sessionMenuItem
   let focusedPane, selectedPanel = null, activeSession = 'A'
   let focusedComposer
+  let hiddenComposerPane
+  let composerObserver
   let cleanupHeadingFocuses = 0
   let toolsMenu, toolsMenuTarget, toolsFactoryAvailable = false
   let clipboardBlocked = false
@@ -132,6 +134,11 @@ async function exerciseComparisonClient({ mergeOnly = false, orderOnly = false, 
   const reservedSubmissions = new Map()
   let loseBroadcastReservation = false
   const reserveFailures = []
+  let rejectNextRound = false
+  let forkNextRound = false
+  let attachWhilePreparing
+  let roundPrepareGate, readRoundProgress
+  const nextRoundLabel = '在此分支上继续多窗口对话'
   const saveProjectRun = (run) => { projectRuns.set(run.id, run); return run }
   const groupFor = (pair, hasConversation) => ({ id: pair.id, entry: pair.entry, layout: pair.layout,
     sourceSessionId: pair.sourceSessionId, sourceCwd: pair.sourceCwd, title: pair.question || '空白工作台',
@@ -141,9 +148,19 @@ async function exerciseComparisonClient({ mergeOnly = false, orderOnly = false, 
   function directoryFor(sessionId) {
     if (!modelDirectories.has(sessionId)) {
       const model = () => [...projectRuns.values()].flatMap(({ routes }) => routes).find(route => route.sessionId === sessionId)?.model
+      let storeState = {}
       modelDirectories.set(sessionId, {
         projected: { getSnapshot: () => ({ next: model() ?? null }) },
-        store: { getSnapshot: () => ({ current: model() ?? routeA.model }), subscribe: () => () => {} },
+        store: {
+          getSnapshot: () => ({ ...storeState, current: model() ?? routeA.model }),
+          subscribe: () => () => {},
+          set(snapshot) { storeState = snapshot },
+          update(change) {
+            const snapshot = this.getSnapshot()
+            change(snapshot)
+            this.set(snapshot)
+          },
+        },
         sessions: { selectModel() { throw new Error('Layout windows must use their scoped selection') } },
       })
     }
@@ -156,6 +173,7 @@ async function exerciseComparisonClient({ mergeOnly = false, orderOnly = false, 
   let forgetBlockedOnce = true
   let archiveBlockedOnce = false
   const gitStates = new Map()
+  const locationErrors = new Map()
   const expansionGit = new Map()
   let expansionHeadBeforeApply
   const initialPreviewFiles = new Map()
@@ -175,6 +193,7 @@ async function exerciseComparisonClient({ mergeOnly = false, orderOnly = false, 
   const paneBounds = new Map()
   const reviewedResources = []
   let mountedSession
+  let sidebarSeat
   let candidateDraft = '候选已有草稿'
   let loseSettingsResponse = true
   let worktreeOccupied = true
@@ -190,6 +209,7 @@ async function exerciseComparisonClient({ mergeOnly = false, orderOnly = false, 
   let rejectTargetedBranchDelete = false
   let targetedWorktreePreviewGate
   let failWorktreeCreation = true
+  let failWorktreeResume = false
   const oldModel = { provider: 'provider', model: 'retired' }
   const obsoletePreset = { id: 'obsolete', name: '旧预设', mode: 'plan',
     slots: [{ title: '旧版检查', model: oldModel, instruction: '' }] }
@@ -249,10 +269,8 @@ async function exerciseComparisonClient({ mergeOnly = false, orderOnly = false, 
     }
   }
   let navigation
-  if (nativeSidebarOnly) {
-    document.querySelectorAll = selector => selector === '[data-sidebar-right-session]' && mountedSession
-      ? [{ getAttribute: () => mountedSession, closest: () => null }] : []
-  }
+  document.querySelectorAll = selector => selector === '[data-sidebar-right-session]' && sidebarSeat
+    ? [{ getAttribute: () => sidebarSeat, closest: () => null }] : []
   const layout = {
     ...(nativeSidebarOnly ? { beginNavigation() {
       navigation?.abort()
@@ -267,14 +285,15 @@ async function exerciseComparisonClient({ mergeOnly = false, orderOnly = false, 
   }
   const sessionActivity = new Map()
   const nativeInputQueue = new Map()
+  const nativeDraftAttachments = new Map()
   const nativeSessionStatus = new Map()
   const nativeStatusListeners = new Set()
   const notificationChildren = new Map()
   const list = {
-    getSnapshot: () => ({ current: activeSession, ids: ['A', 'B', 'C'],
-      byId: { A: { title: 'Source A', running: sessionActivity.get('A') },
-        B: { title: 'Source B', running: sessionActivity.get('B') },
-        C: { title: 'Source C', running: sessionActivity.get('C') } },
+    getSnapshot: () => ({ ids: ['A', 'B', 'C'],
+      byId: Object.fromEntries([...new Set(['A', 'B', 'C', activeSession])].map(id => [id, {
+        title: 'Source ' + id, running: sessionActivity.get(id), retainedBy: { mainView: Number(id === activeSession) },
+      }])),
       projectionsBySession: Object.fromEntries([...notificationChildren].map(([id, children]) =>
         [id, { values: { subagentCatalog: children.map(child => ({ id: child })) } }])),
     }),
@@ -320,7 +339,8 @@ async function exerciseComparisonClient({ mergeOnly = false, orderOnly = false, 
         scrollIntoView() {},
         focus() { focusedPane = node.props['aria-label'] },
         getBoundingClientRect: () => paneBounds.get(node.props['data-pane-order-id']),
-        querySelector: (selector) => selector === '[data-multipane-native-conversation] [data-composer-input]'
+        querySelector: (selector) => selector.includes('[data-composer-input]') &&
+          !(hiddenComposerPane === node.props['aria-label'] && selector.includes(':not([data-multipane-history-only])'))
           ? { focus() { focusedPane = focusedComposer = node.props['aria-label'] } } : null,
       })
     }
@@ -336,7 +356,12 @@ async function exerciseComparisonClient({ mergeOnly = false, orderOnly = false, 
             style: {}, setAttribute() {}, remove() {},
             addEventListener: (name, callback) => listeners.set(name, callback),
             ready: () => listeners.get('dom-ready')(),
-            async loadURL(value) { url = value },
+            async loadURL(value) {
+              listeners.get('did-start-navigation')?.({url: value, isMainFrame: true, isInPlace: false})
+              url = value
+              listeners.get('did-navigate')?.({url: value})
+              listeners.get('dom-ready')()
+            },
             getURL: () => url,
             async executeJavaScript() {
               webCalls.push(url)
@@ -360,6 +385,8 @@ async function exerciseComparisonClient({ mergeOnly = false, orderOnly = false, 
   const byName = (name) => find(screen, (node) => node.props['aria-label'] === name)
   const byText = (label, tag = 'button') => find(screen, (node) => node.type === tag && node.children.includes(label))
   const buttonIn = (scope, label) => find(scope, node => node.type === 'button' && node.children.includes(label))
+  const roundProgress = () => find(screen, node => node.props.role === 'status' && node.props['data-round-progress'] !== undefined)
+  const progressIncludes = text => find(roundProgress(), node => node.children.some(child => typeof child === 'string' && child.includes(text)))
   const settingsTab = (label) => buttonIn(byName('设置分类'), label)
   function selectSettingsTab(label) {
     settingsTab(label).props.onClick()
@@ -487,6 +514,11 @@ async function exerciseComparisonClient({ mergeOnly = false, orderOnly = false, 
   }
   const globals = {
     AbortController, crypto: webcrypto, AbortSignal, Event, document, Uint8Array, TextDecoder, queueMicrotask,
+    MutationObserver: class {
+      constructor(callback) { this.callback = callback }
+      observe(_node, options) { composerObserver = { callback: this.callback, options } }
+      disconnect() { if (composerObserver?.callback === this.callback) composerObserver = undefined }
+    },
     ...(mergeCleanupOnly ? { navigator: { clipboard: { async writeText(text) {
       if (clipboardBlocked) throw new Error('clipboard blocked')
       clipboardWrites.push(text)
@@ -506,7 +538,7 @@ async function exerciseComparisonClient({ mergeOnly = false, orderOnly = false, 
       onOpenRequested: () => () => {},
     } },
     Date: class extends Date { static now() { return time } },
-    localStorage: { getItem: (key) => storage.get(key), setItem: (key, value) => storage.set(key, value), removeItem: (key) => storage.delete(key) },
+    localStorage: { getItem: (key) => storage.get(key) ?? null, setItem: (key, value) => storage.set(key, value), removeItem: (key) => storage.delete(key) },
     setInterval: (fn, ms) => {
       const id = Symbol()
       if (ms === 300 || ms === 2000 || ms === 10000) intervals.set(id, fn)
@@ -530,10 +562,12 @@ async function exerciseComparisonClient({ mergeOnly = false, orderOnly = false, 
             settings: standaloneSettings, workspaceRequired: suggested,
             ...(unifiedHost || gitStates.has(cwd) ? { nativeWorkbench: true } : {}),
             git: gitStates.get(cwd),
+            worktreeError: locationErrors.get(cwd),
           }
           break
         }
         case 'comparison.settings.get': value = standaloneSettings; break
+        case 'comparison.worktree.directory.check': value = payload.path; break
         case 'comparison.settings.save':
           if (loseSettingsResponse) {
             loseSettingsResponse = false
@@ -598,6 +632,13 @@ async function exerciseComparisonClient({ mergeOnly = false, orderOnly = false, 
           const updated = projectRuns.get(payload.runId)
           if (updated) saveProjectRun({ ...updated, archivedAt })
           value = { id: payload.runId, archivedAt }
+          break
+        }
+        case 'comparison.workbench.archive.recover': {
+          const current = projectRuns.get(payload.runId)
+          assert.ok(current.workbenchArchiveRollback?.length)
+          saveProjectRun({ ...current, workbenchArchiveRollback: undefined })
+          value = { id: current.id, archivedAt: current.archivedAt }
           break
         }
         case 'comparison.workbench.rename':
@@ -720,6 +761,11 @@ async function exerciseComparisonClient({ mergeOnly = false, orderOnly = false, 
           } else value = statuses
           break
         }
+        case 'comparison.git.commit.preview':
+          value = {branch: 'candidate-a', head: 'abc012345', fingerprint: 'reviewed-window-files',
+            files: [{path: 'module.ts', staged: false, deleted: false}, {path: 'draft.txt', staged: false, deleted: false}]}
+          break
+        case 'comparison.git.commit.apply': value = {branch: 'candidate-a', head: 'def012345'}; break
         case 'comparison.git.inspect': value = gitStates.get(payload.cwd); break
         case 'comparison.git.initial.preview': {
           if (initialPreviewGate) await initialPreviewGate
@@ -1063,6 +1109,9 @@ async function exerciseComparisonClient({ mergeOnly = false, orderOnly = false, 
           const current = projectRuns.get(payload.runId)
           const route = current.routes.find(candidate => candidate.id === payload.routeId)
           assert.ok(route?.releasedWorktree)
+          if (failWorktreeResume) {
+            return {status: 409, text: async () => JSON.stringify({ok: false, error: {message: '原工作树路径已被占用。'}})}
+          }
           value = saveProjectRun({...current, routes: current.routes.map(candidate => candidate === route
             ? {...candidate, releasedWorktree: undefined} : candidate)})
           break
@@ -1128,17 +1177,18 @@ async function exerciseComparisonClient({ mergeOnly = false, orderOnly = false, 
           break
         case 'comparison.dismiss.cleanup': {
           assert.equal(payload.runId, projectRun.id)
-          assert.ok(projectRun.dismissedAt, 'the comparison is ended before applying cleanup')
+          if (payload.endComparison) projectRun = saveProjectRun({ ...projectRun, dismissedAt: date })
+          assert.ok(projectRun.dismissedAt, 'the host ends the comparison before applying cleanup')
           endCleanupAttempts++
           const results = payload.items.map(choice => {
-            const item = endCleanupPreview.find(item => item.routeId === choice.routeId)
+            const item = endCleanupPreview.find(item => item.routeId === choice.routeId && item.worktreeId === choice.worktreeId)
             assert.equal(choice.fingerprint, item.fingerprint)
             if (choice.branchFingerprint) assert.equal(choice.branchFingerprint, item.branchFingerprint)
-            const outcome = { routeId: item.routeId, path: item.path, branch: item.branch }
-            if (item.routeId === 'c' && endCleanupAttempts === 1) {
+            const outcome = { routeId: item.routeId, ...(item.worktreeId && {worktreeId: item.worktreeId}), path: item.path, branch: item.branch }
+            if (!item.worktreeId && item.routeId === 'c' && endCleanupAttempts === 1) {
               return { ...outcome, directoryRemoved: false, reason: '分支已变化，工作树已保留。' }
             }
-            if (item.routeId === 'c' && endCleanupAttempts === 2) {
+            if (!item.worktreeId && item.routeId === 'c' && endCleanupAttempts === 2) {
               return { ...outcome, directoryRemoved: true, branchDeleted: false, reason: '本地分支暂时被占用。' }
             }
             return { ...outcome, directoryRemoved: true, ...(choice.branchFingerprint ? { branchDeleted: true } : {}) }
@@ -1146,11 +1196,11 @@ async function exerciseComparisonClient({ mergeOnly = false, orderOnly = false, 
           assert.ok(payload.operationId)
           if (endCleanupGate) {
             endCleanupStatus = {operationId: payload.operationId, progress: {
-              total: results.length, results: results.slice(0, 1), currentRouteId: 'd', complete: false,
+              dismissedAt: projectRun.dismissedAt, total: results.length, results: results.slice(0, 1), currentRouteId: 'd', complete: false,
             }}
             await endCleanupGate.promise
           }
-          const removed = new Map(results.filter(result => result.directoryRemoved).map(result => [result.routeId, result]))
+          const removed = new Map(results.filter(result => result.directoryRemoved).map(result => [result.worktreeId ?? result.routeId, result]))
           projectRun = saveProjectRun({ ...projectRun, routes: projectRun.routes.map(route => {
             const outcome = removed.get(route.id)
             if (!outcome) return route
@@ -1162,7 +1212,7 @@ async function exerciseComparisonClient({ mergeOnly = false, orderOnly = false, 
             }
             return released
           }) })
-          endCleanupPreview = endCleanupPreview.filter(item => !removed.has(item.routeId)).map(item => item.routeId === 'c'
+          endCleanupPreview = endCleanupPreview.filter(item => !removed.has(item.worktreeId ?? item.routeId)).map(item => item.routeId === 'c'
             ? { ...item, fingerprint: 'fresh-worktree-c', branchFingerprint: 'fresh-branch-c' } : item)
           if (removed.get('c')?.branchDeleted === false) {
             endCleanupPreview.push({...removed.get('c'), title: '窗口 3', canRemove: false, canDeleteBranch: true,
@@ -1170,7 +1220,7 @@ async function exerciseComparisonClient({ mergeOnly = false, orderOnly = false, 
           }
           endCleanupStatus = {operationId: payload.operationId, progress: {total: results.length, results, complete: true}}
           if (endCleanupAttempts === 2) throw new Error('lost cleanup response after completion')
-          value = { results }
+          value = { results, dismissedAt: projectRun.dismissedAt }
           break
         }
         case 'comparison.cleanup.project.delete.preview':
@@ -1311,6 +1361,15 @@ async function exerciseComparisonClient({ mergeOnly = false, orderOnly = false, 
           break
         }
         case 'comparison.retry':
+          if (payload.runId === 'cancel-preparing-ui') {
+            const current = projectRuns.get(payload.runId)
+            const route = current.routes.find(candidate => candidate.id === payload.routeId)
+            assert.equal(route.phase, 'cancelled')
+            assert.equal(route.cwd, undefined)
+            value = saveProjectRun({ ...current, routes: current.routes.map(candidate => candidate === route
+              ? { ...candidate, phase: 'idle', cwd: current.sourceCwd } : candidate) })
+            break
+          }
           assert.equal(payload.routeId, 'b')
           if (run.routes[1].dispatches.at(-1)?.hasAttachments) return { status: 400,
             text: async () => JSON.stringify({ ok: false, error: { code: 'bad-state', message: '此追问有附件，请重新上传后发送。' } }) }
@@ -1370,6 +1429,44 @@ async function exerciseComparisonClient({ mergeOnly = false, orderOnly = false, 
           run = { ...run, selection: { routeId: 'a', resultId: payload.resultId, sessionId: 'candidate-a' } }
           value = { run, sessionId: routeA.sessionId }
           break
+        case 'comparison.round.progress':
+          value = await readRoundProgress(payload, init.signal)
+          break
+        case 'comparison.round.prepare': {
+          const current = projectRuns.get(payload.runId) ?? (payload.runId === standaloneRun.id ? standaloneRun : run)
+          assert.equal(payload.decisionId, current.selection.decisionId ?? current.selection.selectedAt)
+          if (roundPrepareGate) await roundPrepareGate.promise
+          if (rejectNextRound) {
+            rejectNextRound = false
+            return { status: 409, text: async () => JSON.stringify({ ok: false,
+              error: { code: 'worktree-dirty', message: '请先提交已采纳的改动。' } }) }
+          }
+          const routeIds = current.routes.filter(route => route.id !== 'mainline' && !route.cleanedAt && !route.detachedAt && !route.releasedWorktree)
+            .map(route => route.id)
+          const previous = current.adoptionRound?.decisionId === payload.decisionId ? current.adoptionRound : undefined
+          const requested = payload.routeIds ?? routeIds
+          const routes = forkNextRound ? current.routes.map(route => !requested.includes(route.id) ||
+            previous?.bindings[route.id]?.sessionId === route.sessionId ? route : {
+            ...route, sessionId: 'fork-' + route.sessionId, branch: 'round/' + route.id, cwd: '/next/' + route.id,
+            phase: 'idle', result: undefined, dispatches: [], attempt: route.attempt + 1,
+            priorAttempts: [...route.priorAttempts ?? [], { ...route }],
+          }) : current.routes
+          forkNextRound = false
+          if (attachWhilePreparing) {
+            nativeDraftAttachments.set(attachWhilePreparing, ['pending-upload'])
+            attachWhilePreparing = undefined
+          }
+          const bindings = Object.fromEntries(routes.filter(route => routeIds.includes(route.id)).map(route => [route.id,
+            previous?.bindings[route.id]?.sessionId === route.sessionId ? previous.bindings[route.id]
+              : {sourceSessionId: current.routes.find(source => source.id === route.id).sessionId,
+                  ...(requested.includes(route.id) && {sessionId: route.sessionId})}]))
+          value = { ...current, routes, adoptionRound: { ready: routeIds.every(id => Boolean(bindings[id].sessionId)),
+            decisionId: payload.decisionId, routeIds, bindings } }
+          if (projectRuns.has(current.id)) saveProjectRun(value)
+          else if (current.id === standaloneRun.id) standaloneRun = value
+          else run = value
+          break
+        }
         case 'comparison.followup.reserve': {
           const rejection = reserveFailures.shift()
           if (rejection === 'network') throw new Error('广播登记回执断线')
@@ -1487,6 +1584,31 @@ async function exerciseComparisonClient({ mergeOnly = false, orderOnly = false, 
       return { status: 200, text: async () => JSON.stringify({ ok: true, value }) }
     },
   }
+  if (paneActionsOnly || roundProgressOnly) {
+    globals.AbortSignal = class extends AbortSignal {
+      static timeout(ms) {
+        const controller = new AbortController()
+        globals.setTimeout(() => controller.abort(new DOMException('Request timed out', 'TimeoutError')), ms)
+        return controller.signal
+      }
+    }
+    const handleRequest = globals.fetch
+    globals.fetch = (path, init) => {
+      const reply = handleRequest(path, init)
+      if (!roundPrepareGate || !path.endsWith('/comparison.round.prepare')) return reply
+      const { signal } = init
+      const gate = roundPrepareGate
+      gate.signal = signal
+      // The client may give up waiting while the host continues preparing worktrees.
+      return new Promise((resolve, reject) => {
+        const abort = () => reject(signal.reason)
+        if (signal.aborted) abort()
+        else signal.addEventListener('abort', abort, { once: true })
+        const delivered = gate.reply ? reply.then(async result => { await gate.reply.promise; return result }) : reply
+        delivered.then(resolve, reject).finally(() => signal.removeEventListener('abort', abort))
+      })
+    }
+  }
   const { panels, sessionMenu: openWorkbenchMenu } = await loadClient(React, globals, layout, {
     get(name) {
       if (name === 'configForms' && nativeSidebarOnly) return { get(namespace) {
@@ -1497,15 +1619,24 @@ async function exerciseComparisonClient({ mergeOnly = false, orderOnly = false, 
       if (name === 'workspaces') return { async create({path}) { return {path} } }
       if (name === 'modelDirectories') return { directoryFor }
       if (name === 'sidebarRightTabs') return { get: id => id === 'forge-changes' }
-      if (name === 'sidebarRight') return { openResource: resource => reviewedResources.push(resource),
+      if (name === 'sidebarRight') return { openResource(resource) {
+        if (sidebarSeat !== mountedSession) throw new Error('sidebarRight: no session surface is mounted')
+        reviewedResources.push(resource)
+      },
         mounted: { getSnapshot: () => mountedSession, subscribe: () => () => {} } }
-      if (name === 'uiWorkspace') return { openSession(sessionId) { mountedSession = sessionId; openedSessions.push(sessionId); layout.selectPanel(null) } }
+      if (name === 'uiWorkspace') return { openSession(sessionId) {
+        mountedSession = sessionId
+        if (nativeSidebarOnly) sidebarSeat = sessionId
+        openedSessions.push(sessionId)
+        layout.selectPanel(null)
+      } }
       if (name !== 'conversation') return
       return { input: {
         for(binding) {
-          if (!nativeInputQueue.has(binding.sessionId)) return undefined
+          if (!nativeInputQueue.has(binding.sessionId) && !nativeDraftAttachments.has(binding.sessionId)) return undefined
           return { state: { getSnapshot: () => ({
-            draft: '', attachmentIds: [], phase: 'plain', queue: nativeInputQueue.get(binding.sessionId),
+            draft: '', attachmentIds: nativeDraftAttachments.get(binding.sessionId) ?? [],
+            phase: 'plain', queue: nativeInputQueue.get(binding.sessionId) ?? [],
           }) } }
         },
         requestDraftInitialization(binding, { prompt, whenDraftExists }) {
@@ -1531,6 +1662,7 @@ async function exerciseComparisonClient({ mergeOnly = false, orderOnly = false, 
     } },
     effect(effect) { const dispose = effect(); if (dispose) disposers.push(dispose) },
     inject(names, register) {
+      if (names[0] === 'uiWorkspace') return
       if (names[0] === 'uiSession') {
         register({ get: () => ({ sessionStatus: {
           getSnapshot: () => nativeSessionStatus,
@@ -1663,6 +1795,109 @@ async function exerciseComparisonClient({ mergeOnly = false, orderOnly = false, 
       return
     }
 
+    if (roundProgressOnly) {
+      unifiedHost = true
+      const fixtures = ['slow-round', 'other-workbench'].map(id => {
+        const routes = standaloneRoutes.map(route => ({ ...route, sessionId: id + '-' + route.id }))
+        const decisionId = id + '-decision'
+        return saveProjectRun(makeRun({ id, entry: 'standalone', nativeWorkbench: true, sourceAtSeq: -1,
+          sourceSessionId: id, sourceCwd: '/standalone', layout: 'dual', routes,
+          ...(id === 'slow-round' && {
+            selection: { decisionId, routeId: 'a', sessionId: routes[0].sessionId, selectedAt: date },
+            adoptionRound: { decisionId, ready: false, routeIds: ['a', 'b'],
+              bindings: { a: { sourceSessionId: 'old-a', sessionId: routes[0].sessionId }, b: { sourceSessionId: routes[1].sessionId } } },
+          }) }))
+      })
+      savedGroups = fixtures.map(fixture => groupFor(fixture, true))
+      async function openFixture(fixture) {
+        menuSessionId = fixture.routes[0].sessionId
+        await settle()
+        sessionMenuItem.props.onClick()
+        await settle()
+        assert.equal(byName('请外援工作台').props['data-comparison-run'], fixture.id)
+      }
+      await openFixture(fixtures[0])
+      if (roundProgressOnly === 'subset') {
+        const current = projectRuns.get(fixtures[0].id)
+        const routes = current.routes.map(route => route.id === 'b' ? {...route, phase: 'running'} : route)
+        saveProjectRun({...current, routes, adoptionRound: undefined})
+        await pollWorkbench()
+        await settle()
+        assert.ok(byText('在此分支上继续多窗口对话'), 'multi-window view offers explicit preparation')
+        nativeDraftAttachments.set(routes[1].sessionId, ['old-window-attachment'])
+        forkNextRound = true
+        change(byName('广播消息'), '只发给窗口 1')
+        render()
+        byName('广播输入框').props.onSubmit({preventDefault() {}})
+        await settle()
+        assert.deepEqual(requests.find(request => request.method === 'comparison.round.prepare').payload.routeIds, ['a'])
+        assert.deepEqual(requests.find(request => request.method === 'comparison.followup.reserve').payload.routeIds, ['a'])
+        assert.ok(byText('继续准备本轮窗口'))
+        assert.ok(progressIncludes('1/2'))
+        assert.ok(progressIncludes('窗口 2'))
+        assert.equal(projectRuns.get(current.id).routes[1].sessionId, routes[1].sessionId)
+        return
+      }
+      roundPrepareGate = Promise.withResolvers()
+      if (roundProgressOnly === 'disconnect') {
+        readRoundProgress = () => { throw new Error('宿主连接中断') }
+        byText('继续准备本轮窗口').props.onClick()
+        await settle()
+        for (let second = 0; second < 25 && !roundPrepareGate.signal.aborted; second++) {
+          advanceTime(1000)
+          await settle()
+        }
+        assert.equal(roundPrepareGate.signal.aborted, true, 'a sustained loss of contact releases the waiting client')
+        assert.ok(find(screen, node => node.props.role === 'alert' &&
+          node.children.some(child => typeof child === 'string' && child.includes('重试'))))
+        assert.ok(progressIncludes('1/2'), 'the interrupted round retains its confirmed progress')
+        assert.equal(byText('继续准备本轮窗口').props.disabled, false)
+        rejectNextRound = true
+        roundPrepareGate.resolve()
+        roundPrepareGate = undefined
+        await settle()
+        const prepares = () => requests.filter(request => request.method === 'comparison.round.prepare')
+        assert.equal(prepares().length, 1, 'losing the connection never starts another preparation by itself')
+        byText('继续准备本轮窗口').props.onClick()
+        await settle()
+        assert.equal(prepares().length, 2)
+        assert.equal(projectRuns.get(fixtures[0].id).adoptionRound.ready, true)
+        assert.equal(roundProgress(), undefined)
+        assert.ok(!requests.some(request => request.method.startsWith('comparison.followup')))
+        return
+      }
+      const progressGate = Promise.withResolvers()
+      let progressSignal
+      readRoundProgress = (payload, signal) => {
+        assert.deepEqual(payload, { runId: fixtures[0].id, decisionId: fixtures[0].selection.decisionId })
+        progressSignal = signal
+        return progressGate.promise
+      }
+      byText('继续准备本轮窗口').props.onClick()
+      await settle()
+      advanceTime(1000)
+      await settle()
+      assert.ok(progressSignal && !progressSignal.aborted, 'the pending read belongs to the first workbench')
+      advanceTime(2000)
+      await settle()
+      const reads = () => requests.filter(request => request.method === 'comparison.round.progress')
+      assert.equal(reads().length, 1, 'a slow read does not start overlapping polls')
+      await openFixture(fixtures[1])
+      assert.equal(progressSignal.aborted, true, 'navigating to a different workbench cancels the pending progress read')
+      assert.equal(roundPrepareGate.signal.aborted, true, 'navigation also releases the client waiting for a slow preparation')
+      progressGate.resolve({ runId: fixtures[0].id, decisionId: fixtures[0].selection.decisionId,
+        ready: false, total: 2, readyCount: 1, activeRoute: { id: 'b', title: '上个工作台的窗口' } })
+      roundPrepareGate.resolve()
+      await settle()
+      advanceTime(2000)
+      await settle()
+      assert.equal(reads().length, 1)
+      assert.equal(roundProgress(), undefined)
+      assert.equal(byName('请外援工作台').props['data-comparison-run'], fixtures[1].id)
+      assert.ok(!requests.some(request => request.method.startsWith('comparison.followup')))
+      return
+    }
+
     if (paneActionsOnly) {
       unifiedHost = true
       const id = 'merge-shortcut-pane-actions'
@@ -1768,11 +2003,11 @@ async function exerciseComparisonClient({ mergeOnly = false, orderOnly = false, 
       byText('取消').props.onClick()
       await settle()
       const grid = () => find(screen, node => Boolean(node.props['data-layout']))
-      const assertFocusedWindow = (window) => {
+      const assertFocusedWindow = (window, nextRound = false) => {
         assert.equal(grid().props['data-layout'], 'single')
         for (const number of [1, 2, 3, 4]) assert.equal(Boolean(byName(`窗口 ${number}`)), number === window)
         assert.equal(byName('窗口导航'), undefined)
-        assert.ok(byText('显示其他 3 个窗口'))
+        assert.ok(byText(nextRound ? nextRoundLabel : '显示其他 3 个窗口'))
       }
       const sessionIds = () => projectRuns.get(id).routes.map(route => route.sessionId)
       const originalSessions = sessionIds()
@@ -1819,7 +2054,7 @@ async function exerciseComparisonClient({ mergeOnly = false, orderOnly = false, 
       assert.ok(adoptedIndicator('窗口 1'))
       assert.equal(byName('窗口 1').props['data-adopted'], true)
       assert.ok(find(byName('窗口 1'), node => node.type === 'h2' && node.props['aria-description'] === '已采纳'))
-      assertFocusedWindow(1)
+      assertFocusedWindow(1, true)
 
       const applies = () => requests.filter(({ method, payload }) => method === 'comparison.git.integration.apply' && payload.runId === id)
       const cleanPreview = { ...mergePreview, targets: [target, { ...target, cwd: '/release', branch: 'release' }] }
@@ -1863,10 +2098,61 @@ async function exerciseComparisonClient({ mergeOnly = false, orderOnly = false, 
       await settle()
       assert.equal(applies().length, 0)
       assert.ok(!requests.some(({ method }) => method === 'comparison.git.integration.alternatives.cleanup'))
-      assertFocusedWindow(1)
+      assertFocusedWindow(1, true)
 
-      byText('显示其他 3 个窗口').props.onClick()
+      const roundRequests = () => requests.filter(({ method, payload }) => method === 'comparison.round.prepare' && payload.runId === id)
+      const broadcastRequests = () => requests.filter(({ method, payload }) => method.startsWith('comparison.followup') && payload.runId === id)
+      const previousBroadcasts = broadcastRequests().length
+      const progressRequests = () => requests.filter(({ method }) => method === 'comparison.round.progress')
+      rejectNextRound = true
+      byText(nextRoundLabel).props.onClick()
       await settle()
+      assertFocusedWindow(1, true)
+      assert.ok(find(screen, node => node.props.role === 'alert' && node.children.includes('请先提交已采纳的改动。')))
+      advanceTime(1000)
+      await settle()
+      assert.equal(progressRequests().length, 0, 'a fast rejection never starts progress polling')
+      assert.equal(roundProgress(), undefined)
+
+      roundPrepareGate = Promise.withResolvers()
+      let failProgressRead = true
+      let currentProgress = { total: 4, readyCount: 0, ready: false }
+      readRoundProgress = payload => {
+        assert.deepEqual(payload, { runId: id, decisionId: projectRuns.get(id).selection.decisionId })
+        if (failProgressRead) {
+          failProgressRead = false
+          throw new Error('进度查询暂时断线')
+        }
+        return { ...payload, ...currentProgress }
+      }
+      byText(nextRoundLabel).props.onClick()
+      await settle()
+      assert.equal(roundProgress(), undefined, 'fast preparations get time to finish before showing a progress indicator')
+      assert.equal(byText(nextRoundLabel).props.disabled, true)
+      advanceTime(1000)
+      await settle()
+      assert.ok(progressIncludes('正在准备新一轮'), 'a failed progress read leaves preparation running')
+      assert.equal(find(roundProgress(), node => node.type === 'progress'), undefined, 'no measured progress is claimed yet')
+      advanceTime(1000)
+      await settle()
+      assert.ok(progressIncludes('0/4'))
+      assert.equal(progressIncludes('窗口 1'), undefined, 'a route is only named once the host identifies it')
+      currentProgress = { ...currentProgress, readyCount: 1, activeRoute: { id: 'd', title: '窗口 4' } }
+      advanceTime(1000)
+      await settle()
+      assert.ok(progressIncludes('1/4'))
+      assert.ok(progressIncludes('窗口 4'), 'show the route the host is preparing, even if it is out of display order')
+      const readsDuringPreparation = progressRequests().length
+      roundPrepareGate.resolve()
+      roundPrepareGate = undefined
+      await settle()
+      assert.equal(roundProgress(), undefined)
+      advanceTime(2000)
+      await settle()
+      assert.equal(progressRequests().length, readsDuringPreparation, 'a finished preparation stops polling')
+      assert.deepEqual(roundRequests().map(call => call.payload.decisionId), Array(2).fill(projectRuns.get(id).selection.decisionId))
+      assert.equal(broadcastRequests().length, previousBroadcasts, 'returning to multiple windows never sends a message')
+      for (const number of [1, 2, 3, 4]) assert.equal(byName(`选中 窗口 ${number} 作为广播对象`).props.checked, true)
       assert.equal(adoption(1), undefined)
       assert.ok(adoptedIndicator('窗口 1'))
       assert.equal(adoption(2), undefined)
@@ -1940,7 +2226,7 @@ async function exerciseComparisonClient({ mergeOnly = false, orderOnly = false, 
       assert.equal(focusedComposer, '窗口 2')
       assert.equal(adoption(2), undefined)
       assert.equal(byName('窗口 2').props['data-adopted'], true)
-      assertFocusedWindow(2)
+      assertFocusedWindow(2, true)
       byName('还原窗口 · 窗口 2').props.onClick()
       await settle()
       assert.equal(byName('窗口 1').props['data-adopted'], undefined)
@@ -1956,7 +2242,81 @@ async function exerciseComparisonClient({ mergeOnly = false, orderOnly = false, 
       assert.equal(byName('选中 窗口 1 作为广播对象').props.checked, false)
       assert.equal(byName('选中 窗口 2 作为广播对象').props.checked, true)
 
+      const remountWorkbench = async () => {
+        const panel = selectedPanel
+        selectedPanel = 'closed-workbench'
+        render()
+        selectedPanel = panel
+        await settle()
+      }
+      byName('最大化窗口 · 窗口 2').props.onClick()
+      await settle()
+      assertFocusedWindow(2)
+      const beforeReopen = roundRequests().length
+      await remountWorkbench()
+      assertFocusedWindow(2)
+      byText('显示其他 3 个窗口').props.onClick()
+      await settle()
+      assert.equal(roundRequests().length, beforeReopen, 'reopening a manually maximized window only restores its layout')
+
       const previousDecision = projectRuns.get(id).selection.decisionId
+      byName('选中 窗口 1 作为广播对象').props.onChange({ currentTarget: { checked: true } })
+      await settle()
+      change(byName('广播消息'), '从本轮采纳的提交再比较')
+      render()
+      rejectNextRound = true
+      byName('广播输入框').props.onSubmit({ preventDefault() {} })
+      await settle()
+      assert.equal(broadcastRequests().length, previousBroadcasts)
+      assert.equal(byName('广播消息').props.value, '从本轮采纳的提交再比较', 'a failed automatic preparation preserves the draft')
+      roundPrepareGate = Promise.withResolvers()
+      const delayedReply = roundPrepareGate.reply = Promise.withResolvers()
+      currentProgress = { total: 4, readyCount: 2, ready: false, activeRoute: { id: 'c', title: '窗口 3' } }
+      const submit = byName('广播输入框').props.onSubmit
+      const preparesBeforeRetry = roundRequests().length
+      submit({ preventDefault() {} })
+      submit({ preventDefault() {} })
+      await settle()
+      advanceTime(1000)
+      await settle()
+      assert.ok(progressIncludes('2/4'))
+      assert.ok(progressIncludes('窗口 3'))
+      for (let second = 0; second < 38; second++) {
+        advanceTime(1000)
+        await settle()
+      }
+      currentProgress = { ...currentProgress, readyCount: 3, activeRoute: { id: 'd', title: '窗口 4' } }
+      advanceTime(1000)
+      await settle()
+      assert.equal(roundPrepareGate.signal.aborted, false, 'healthy round preparation outlives the default 35-second host request limit')
+      assert.ok(progressIncludes('3/4'))
+      assert.ok(progressIncludes('窗口 4'))
+      assert.equal(roundRequests().length, preparesBeforeRetry + 1, 'a repeated submit shares the pending preparation')
+      assert.equal(broadcastRequests().length, previousBroadcasts, 'no message is sent while worktrees are still being prepared')
+      roundPrepareGate.resolve()
+      await settle()
+      assert.equal(broadcastRequests().length, previousBroadcasts, 'the client has not received confirmation yet')
+      currentProgress = { total: 4, readyCount: 4, ready: true }
+      advanceTime(1000)
+      await settle()
+      assert.equal(roundPrepareGate.signal.aborted, true, 'reading the committed round releases the wait for its delayed response')
+      delayedReply.resolve()
+      roundPrepareGate = undefined
+      await settle()
+      assert.equal(roundRequests().at(-1).payload.decisionId, previousDecision)
+      const sent = broadcastRequests().slice(previousBroadcasts)
+      assert.deepEqual(sent.map(call => call.method), ['comparison.followup.reserve', 'comparison.followup'])
+      const [submission, delivery] = sent
+      assert.equal(delivery.payload.clientRequestId, submission.payload.clientRequestId)
+      assert.equal(submission.payload.roundDecisionId, previousDecision)
+      assert.deepEqual([...submission.payload.routeIds].sort(), ['a', 'b'])
+      assert.ok(requests.indexOf(submission) > requests.indexOf(roundRequests().at(-1)))
+      const preparedCount = roundRequests().length
+      change(byName('广播消息'), '再补充一个细节')
+      render()
+      byName('广播输入框').props.onSubmit({ preventDefault() {} })
+      await settle()
+      assert.equal(roundRequests().length, preparedCount, 'another broadcast in the prepared round reuses the worktrees')
       const bThird = { ...bNew, id: 'b-third-reply', endSeq: 45, adoptionRequest: { seq: 33 },
         createdAt: '2026-11-10T12:06:30Z', replies: ['第三轮 B'] }
       await updateReply('b', 'completed', { ...completedRequest, id: 'next-request-b', createdAt: '2026-11-10T12:06:00Z' }, bThird)
@@ -1969,8 +2329,16 @@ async function exerciseComparisonClient({ mergeOnly = false, orderOnly = false, 
       assert.equal(projectRuns.get(id).selectionHistory.at(-1).resultId, bNew.id)
       assert.deepEqual(checkoutIdentity(), originalCheckouts)
       assert.equal(projectRuns.size, originalGroupCount)
-      byText('显示其他 3 个窗口').props.onClick()
+      forkNextRound = true
+      byText(nextRoundLabel).props.onClick()
       await settle()
+      for (const [index, route] of projectRuns.get(id).routes.entries()) {
+        const title = `窗口 ${index + 1}`
+        assert.equal(route.priorAttempts.at(-1).sessionId, originalSessions[index])
+        assert.ok(find(byName(title), node => node.props['data-multipane-native-conversation'] === route.sessionId))
+        assert.ok(byName(title + ' 的工作树').props.title.includes(route.branch))
+        assert.equal(byName('选中 ' + title + ' 作为广播对象').props.checked, true)
+      }
 
       const switchedWindow = { ...settledRun.routes[3], sessionId: 'switched-window-d', cwd: '/routes/d-next',
         attempt: 2, workspaceAttempt: 2, inheritedThroughSeq: latest.endSeq, dispatches: [],
@@ -1990,6 +2358,81 @@ async function exerciseComparisonClient({ mergeOnly = false, orderOnly = false, 
       assert.ok(find(byName('窗口 4'), node => node.props['data-multipane-native-conversation'] === switchedWindow.sessionId))
       assert.equal(grid().props['data-layout'], 'quad')
       assert.equal(projectRuns.size, originalGroupCount)
+
+      const beforeExpansion = projectRuns.get(id)
+      const added = { ...routeA, id: 'e', title: '窗口 5', sessionId: 'added-e', cwd: '/added/e' }
+      saveProjectRun({ ...beforeExpansion, routes: [...beforeExpansion.routes, added] })
+      await pollWorkbench()
+      await settle()
+      const recipient = number => byName(`选中 窗口 ${number} 作为广播对象`)
+      const send = async text => {
+        change(byName('广播消息'), text)
+        render()
+        byName('广播输入框').props.onSubmit({ preventDefault() {} })
+        await settle()
+      }
+      assert.equal(recipient(5).props.disabled, false, 'a window added after the round began can join the broadcast')
+      assert.equal(recipient(5).props.checked, false)
+      recipient(4).props.onChange({ currentTarget: { checked: false } })
+      await settle()
+      const beforeExtension = roundRequests().length
+      await send('只发给仍在原分支的窗口')
+      assert.equal(roundRequests().length, beforeExtension)
+      for (const number of [4, 5]) {
+        recipient(number).props.onChange({ currentTarget: { checked: true } })
+        await settle()
+      }
+      forkNextRound = true
+      await send('让新窗口也参与')
+      assert.equal(roundRequests().length, beforeExtension + 1)
+      const extendedRun = projectRuns.get(id)
+      assert.deepEqual(extendedRun.routes.slice(0, 3).map(route => route.sessionId),
+        beforeExpansion.routes.slice(0, 3).map(route => route.sessionId))
+      assert.equal(extendedRun.adoptionRound.bindings.d.sessionId, 'fork-' + switchedWindow.sessionId)
+      assert.equal(extendedRun.adoptionRound.bindings.e.sessionId, 'fork-' + added.sessionId)
+      const extendedBroadcast = broadcastRequests().filter(request => request.method === 'comparison.followup.reserve').at(-1)
+      assert.deepEqual([...extendedBroadcast.payload.routeIds].sort(), ['a', 'b', 'c', 'd', 'e'])
+      assert.ok(requests.indexOf(roundRequests().at(-1)) < requests.indexOf(extendedBroadcast))
+
+      const partial = { ...extendedRun.adoptionRound, ready: false, bindings: {
+        ...extendedRun.adoptionRound.bindings, e: { sourceSessionId: extendedRun.routes.at(-1).sessionId },
+      } }
+      saveProjectRun({ ...extendedRun, adoptionRound: partial })
+      await remountWorkbench()
+      assert.ok(byText('继续准备本轮窗口'))
+      assert.ok(progressIncludes('4/5'), 'a partially prepared round restores its durable progress after reopening')
+      assert.equal(progressIncludes('窗口 5'), undefined, 'the remaining window is pending until preparation resumes')
+      assert.ok(find(byName('窗口 5'), node => node.props['data-multipane-history-only'] === true))
+      assert.equal(find(byName('窗口 1'), node => node.props['data-multipane-history-only'] === true), undefined)
+      assert.ok(find(byName('窗口 5'), node => node.children.includes('本轮工作树准备好后即可继续输入。')))
+      const broadcastsBeforeResume = broadcastRequests().length
+      byText('继续准备本轮窗口').props.onClick()
+      await settle()
+      assert.equal(byText('继续准备本轮窗口'), undefined)
+      assert.equal(find(byName('窗口 5'), node => node.props['data-multipane-history-only'] === true), undefined)
+      assert.equal(broadcastRequests().length, broadcastsBeforeResume, 'recovering a partial round does not send a draft')
+
+      const previousRound = projectRuns.get(id)
+      const oldSession = previousRound.routes.at(-1).sessionId
+      saveProjectRun({ ...previousRound, selection: { ...previousRound.selection, decisionId: 'next-draft-round' } })
+      await pollWorkbench()
+      await settle()
+      nativeDraftAttachments.set(oldSession, ['pending-upload'])
+      const beforeDraft = roundRequests().length
+      await send('附件处理好后再比较')
+      assert.equal(roundRequests().length, beforeDraft, 'an attachment in another window blocks the fork before writing')
+      assert.ok(byText('打开原会话'), 'the original composer is reachable when it has an attachment')
+      nativeDraftAttachments.delete(oldSession)
+      attachWhilePreparing = oldSession
+      forkNextRound = true
+      await send('附件处理好后再比较')
+      assert.equal(roundRequests().length, beforeDraft + 1)
+      assert.notEqual(projectRuns.get(id).routes.at(-1).sessionId, oldSession)
+      assert.equal(broadcastRequests().length, broadcastsBeforeResume)
+      assert.equal(byName('广播消息').props.value, '附件处理好后再比较')
+      byText('打开原会话').props.onClick()
+      await settle()
+      assert.equal(openedSessions.at(-1), oldSession, 'an attachment added during the fork opens its original session')
       return
     }
     if (mainlineContinuationOnly) {
@@ -2399,8 +2842,8 @@ async function exerciseComparisonClient({ mergeOnly = false, orderOnly = false, 
           canDeleteBranch: true, branchFingerprint: 'branch-c', unmergedCommits: 1 }
           : route.id === 'd' ? { canRemove: true, fingerprint: 'worktree-d', branchReason: '无法核对此分支的归属。' }
           : { canRemove: false, reason: '会话正在使用此工作树。' }) }))
-      endCleanupPreview.push({ routeId: 'c', worktreeId: 'older-c', title: '窗口 3（旧目录）', path: '/standalone/older-c',
-        canRemove: false, reason: '切换前的工作树会保留，可在项目菜单中清理。' })
+      endCleanupPreview.push({ routeId: 'c', worktreeId: 'older-c', title: '窗口 3 · 旧工作树', path: '/standalone/older-c',
+        canRemove: true, fingerprint: 'older-worktree-c', canDeleteBranch: true, branchFingerprint: 'older-branch-c' })
       savedGroups = [groupFor(projectRun, true)]
       menuSessionId = projectRun.routes[0].sessionId
       await settle()
@@ -2433,8 +2876,8 @@ async function exerciseComparisonClient({ mergeOnly = false, orderOnly = false, 
       assert.equal(directory(2), undefined, 'the running window cannot be selected for cleanup')
       assert.ok(byText('本地分支会保留。', 'p'))
       assert.ok(byText('无法核对此分支的归属。', 'p'))
-      assert.ok(byText('窗口 3（旧目录）', 'strong'))
-      assert.ok(byText('切换前的工作树会保留，可在项目菜单中清理。', 'p'))
+      assert.ok(byText('窗口 3 · 旧工作树', 'strong'))
+      assert.equal(byName('删除工作树目录 · 窗口 3 · 旧工作树').props.checked, false)
       buttonIn(reviewDialog(), '取消').props.onClick()
       await settle()
       assert.equal(ended().length, 0)
@@ -2449,10 +2892,10 @@ async function exerciseComparisonClient({ mergeOnly = false, orderOnly = false, 
       assert.equal(branch().props.checked, false, 'bulk directory selection leaves branch deletion unchecked')
       assert.equal(directory(4).props.checked, true)
       assert.equal(bulk().props.checked, true)
-      assert.ok(byText('将删除 2 棵工作树、0 个本地分支。', 'p'))
+      assert.ok(byText('将删除 3 棵工作树、0 个本地分支。', 'p'))
       check(branch())
       await settle()
-      assert.ok(byText('将删除 2 棵工作树、1 个本地分支。', 'p'))
+      assert.ok(byText('将删除 3 棵工作树、1 个本地分支。', 'p'))
       assert.ok(byText('删除分支后，未合入的提交可能无法找回。', 'p'))
       assert.ok(byText('请确认编辑器里的修改已保存，并提交需要保留的改动。', 'p'))
       check(bulk(), false)
@@ -2467,27 +2910,43 @@ async function exerciseComparisonClient({ mergeOnly = false, orderOnly = false, 
       assert.equal(cleanup().length, 0)
       endCleanupGate = Promise.withResolvers()
       buttonIn(reviewDialog(), '结束并清理').props.onClick()
+      if (endOnly === 'navigate-away') {
+        layout.selectPanel(null)
+        render()
+        await settle()
+        assert.equal(ended().length, 0, 'the host receives the whole decision in one request')
+        assert.equal(cleanup().length, 1)
+        assert.equal(cleanup()[0].payload.endComparison, true)
+        endCleanupGate.resolve()
+        await settle()
+        assert.ok(projectRuns.get(id).dismissedAt)
+        assert.ok(projectRuns.get(id).routes.find(route => route.id === 'd').releasedWorktree)
+        assert.equal(selectedPanel, null)
+        assert.equal(cleanup().length, 1)
+        return
+      }
       render()
-      assert.ok(byText('正在结束对比…', 'p'))
+      assert.ok(byText('已处理 0/3', 'p'))
       await settle()
-      assert.ok(byText('已处理 0/2', 'p'))
+      assert.ok(byText('已处理 0/3', 'p'))
       assert.equal(directory(3), undefined, 'the destructive confirmation becomes a progress view')
       advanceTime(600)
       await settle()
       assert.ok(byText('正在清理「窗口 4」…', 'p'))
-      assert.ok(byText('已处理 1/2', 'p'), 'a processed but retained worktree counts as handled')
+      assert.ok(byText('已处理 1/3', 'p'), 'a processed but retained worktree counts as handled')
       assert.ok(byText('分支已变化，工作树已保留。', 'p'))
       endCleanupGate.resolve()
       endCleanupGate = undefined
       await settle()
-      assert.equal(ended().length, 1)
-      assert.deepEqual(cleanup().map(({payload: {operationId, ...fields}}) => fields), [{ runId: id, items: [
+      assert.equal(ended().length, 0)
+      assert.deepEqual(cleanup().map(({payload: {operationId, ...fields}}) => fields), [{ runId: id, endComparison: true, items: [
         { routeId: 'c', fingerprint: 'worktree-c' },
         { routeId: 'd', fingerprint: 'worktree-d' },
+        { routeId: 'c', worktreeId: 'older-c', fingerprint: 'older-worktree-c' },
       ] }])
       assert.ok(byText('对比已结束', 'span'))
       assert.ok(byText('清理结果', 'h2'))
-      assert.ok(byText('已处理 2/2', 'p'))
+      assert.ok(byText('已处理 3/3', 'p'))
       assert.ok(byName('工作树清理结果'))
       byText('重新核对').props.onClick()
       await settle()
@@ -2502,7 +2961,7 @@ async function exerciseComparisonClient({ mergeOnly = false, orderOnly = false, 
       await settle()
       advanceTime(600)
       await settle()
-      assert.equal(ended().length, 1, 'retry does not end the comparison again')
+      assert.equal(ended().length, 0, 'retry does not end the comparison again')
       assert.equal(cleanup().length, 2, 'the lost second response is recovered without repeating deletion')
       assert.notEqual(cleanup()[0].payload.operationId, cleanup()[1].payload.operationId)
       assert.deepEqual(cleanup().at(-1).payload.items, [
@@ -2528,7 +2987,7 @@ async function exerciseComparisonClient({ mergeOnly = false, orderOnly = false, 
       assert.deepEqual(cleanup().at(-1).payload.items, [
         { routeId: 'c', fingerprint: 'released-c', branchFingerprint: 'rechecked-branch-c', branchOnly: true },
       ])
-      assert.equal(ended().length, 1)
+      assert.equal(ended().length, 0)
       assert.equal(buttonIn(resultDialog(), '重新核对未完成项'), undefined)
       byText('完成').props.onClick()
       await settle()
@@ -2539,6 +2998,66 @@ async function exerciseComparisonClient({ mergeOnly = false, orderOnly = false, 
       savedChat.props.onClick()
       await settle()
       assert.equal(openedSessions.at(-1), 'end-session-c')
+      return
+    }
+    if (mergeEmptyOnly) {
+      unifiedHost = true
+      const main = {cwd: '/standalone', branch: 'main', head: 'base'}
+      const idle = (route, branch) => ({...route, branch, phase: 'idle', result: undefined, dispatches: [], error: undefined,
+        repoRoot: route.cwd, allocatedWorktree: {path: route.cwd, branch, createdBranch: branch, linked: {ready: true}}})
+      const emptyRun = saveProjectRun(makeRun({id: 'empty-merge-sources', entry: 'standalone', nativeWorkbench: true,
+        sourceSessionId: 'empty-merge-sources', sourceCwd: main.cwd, layout: 'dual', question: '空分支',
+        mergeTarget: {...main, repositoryIdentity: 'repository-id'},
+        routes: [idle(routeA, 'work/a'), idle(routeB, 'work/b')]}))
+      const clean = {branch: 'work/b', commit: 'base', includedInTarget: true, changed: 0, conflicts: 0, files: []}
+      worktreeGitStatus = {[routeA.sessionId]: {...clean, branch: 'work/a', changed: 1}, [routeB.sessionId]: clean}
+      savedGroups = [groupFor(emptyRun, true)]
+      layout.selectPanel('multipane')
+      await settle()
+      byName('工作台列表').props.onClick()
+      await settle()
+      find(screen, node => node.type === 'button' && node.props.title === '空分支').props.onClick()
+      await settle()
+      byName('合入提交到目标分支').props.onClick()
+      await settle()
+      assert.ok(byName('窗口提交状态'))
+      assert.ok(byText('有未提交的改动。请先提交要合入的文件。', 'p'))
+      assert.ok(byText('当前提交已在目标分支，没有新的提交可合入。', 'p'))
+      assert.ok(byText('确认合入').props.disabled)
+      const switched = emptyRun.routes[0]
+      saveProjectRun({...emptyRun, routes: [{...switched, branch: 'feature', allocatedWorktree: {
+        ...switched.allocatedWorktree, branch: 'feature',
+      }}, emptyRun.routes[1]]})
+      worktreeGitStatus[routeA.sessionId] = {...worktreeGitStatus[routeA.sessionId], branch: 'feature'}
+      byText('重新预检').props.onClick()
+      await settle()
+      assert.ok(byText('此工作树已切换分支。请在该工作树的终端提交，再重新预检。', 'p'))
+      assert.equal(byText('选择文件并提交'), undefined)
+      assert.ok(byText('返回所选窗口'))
+      saveProjectRun(emptyRun)
+      worktreeGitStatus[routeA.sessionId] = {...worktreeGitStatus[routeA.sessionId], branch: 'work/a'}
+      worktreeGitStatus[routeB.sessionId] = {unavailable: true}
+      byText('重新预检').props.onClick()
+      await settle()
+      assert.ok(byText('无法读取工作树的 Git 状态，请检查目录后重新预检。', 'p'))
+      assert.equal(byText('当前提交已在目标分支，没有新的提交可合入。', 'p'), undefined)
+      byText('选择文件并提交').props.onClick()
+      await settle()
+      assert.equal(requests.filter(r => r.method === 'comparison.git.commit.preview').at(-1).payload.routeId, routeA.id)
+      assert.equal(byText('提交所选文件').props.disabled, true)
+      const module = find(screen, node => node.type === 'label' && find(node.children, child => child.children.includes('module.ts')))
+      find(module, node => node.type === 'input').props.onChange({currentTarget: {checked: true}})
+      render()
+      find(byText('提交说明', 'label'), node => node.type === 'input').props.onChange({currentTarget: {value: 'Module'}})
+      render()
+      worktreeGitStatus[routeA.sessionId] = {...clean, branch: 'work/a', commit: 'new', includedInTarget: false}
+      mergePreview = {target: main, targets: [main], files: ['module.ts'], canApply: true, fingerprint: 'new-commit'}
+      byText('提交所选文件').props.onClick()
+      await settle()
+      const preview = requests.filter(r => r.method === 'comparison.git.integration.preview').at(-1)
+      assert.deepEqual(preview.payload.routeIds, [routeA.id])
+      assert.equal(byText('确认合入').props.disabled, false)
+      assert.ok(!requests.some(r => r.method === 'comparison.git.integration.apply'))
       return
     }
     if (decisionOnly || piMergeOnly) {
@@ -2894,6 +3413,7 @@ async function exerciseComparisonClient({ mergeOnly = false, orderOnly = false, 
         await settle()
         assert.ok(byName('将合入的提交'))
         assert.ok(byName('改动文件'))
+        assert.ok(byText('目标分支须已在独立工作树中检出。要合入其他分支，请先为该分支创建或切换一个独立工作树。', 'p'))
         conflictPreview = id.endsWith('-conflict')
         change(byName('合入到分支'), 'release')
         await settle()
@@ -3154,7 +3674,8 @@ async function exerciseComparisonClient({ mergeOnly = false, orderOnly = false, 
     let finishOlderGitRead, finishScopedGitRead
     nextMergeGitRead = { pending: new Promise(resolve => { finishOlderGitRead = resolve }), statuses: cleanTree }
     const olderGitRead = [...gitStatusIntervals.values()].at(-1)()
-    worktreeGitStatus = { 'standalone-b-worktree-2': { branch: 'feature/review', changed: 1, conflicts: 0, files: [] } }
+    worktreeGitStatus = { 'standalone-b-worktree-2': { branch: 'feature/review', changed: 80, conflicts: 0,
+      files: Array.from({length: 60}, (_, index) => ({path: `edited-${index}.md`, unstaged: true})) } }
     nextMergeGitRead = { pending: new Promise(resolve => { finishScopedGitRead = resolve }) }
     const beforeBranch = requests.length
     byName('窗口 2 的工作树').props.onClick()
@@ -3182,6 +3703,9 @@ async function exerciseComparisonClient({ mergeOnly = false, orderOnly = false, 
       'branches checked out in worktrees stay in the worktree list')
     assert.equal(find(byName('在当前目录切换 Git 分支'), node => String(node.props['aria-label']).startsWith('删除工作树目录 ')), undefined)
     assert.equal(releaseBranch().props.disabled, true, 'an older all-window poll cannot overwrite newer dirty status')
+    const dirtyChooser = byName('窗口 2 的工作树详情')
+    assert.ok(find(dirtyChooser, node => node.children.includes('80 个改动')))
+    assert.equal(find(dirtyChooser, node => node.props['aria-label'] === '未提交文件' || node.children.includes('edited-0.md')), undefined)
     assert.deepEqual(requests.slice(beforeBranch).map(({method}) => method), ['comparison.worktree.list', 'comparison.git.status'],
       'opening the combined chooser reads the list and the current Git status')
     assert.deepEqual(requests.at(-1).payload, {runId: standaloneRun.id, routeId: 'b', includeTarget: false},
@@ -3903,8 +4427,15 @@ async function exerciseComparisonClient({ mergeOnly = false, orderOnly = false, 
     assert.equal(byName('采纳 · 窗口 1'), undefined, 'a different historical session is read-only')
     find(byName('窗口 1 的结果'), node => node.type === 'button' && node.children.includes('查看对话')).props.onClick()
     await settle()
-    assert.ok(find(byName('窗口 1'), node => node.props['data-multipane-native-conversation'] === 'standalone-a-prior'))
+    const priorConversation = find(byName('窗口 1'), node => node.props['data-multipane-native-conversation'] === 'standalone-a-prior')
+    assert.equal(priorConversation.props['data-multipane-history-only'], true)
+    assert.ok(byText('正在查看旧会话。', 'span'))
     assert.equal(byName('选中 窗口 1 作为广播对象'), undefined)
+    byText('返回当前窗口').props.onClick()
+    await settle()
+    assert.equal(byText('返回当前窗口'), undefined)
+    const currentConversation = find(byName('窗口 1'), node => node.props['data-multipane-native-conversation'] === originalAttempt.sessionId)
+    assert.equal(currentConversation.props['data-multipane-history-only'], undefined)
     byText('显示其他 1 个窗口').props.onClick()
     await settle()
     assert.ok(find(byName('窗口 1'), node => node.props['data-multipane-native-conversation'] === originalAttempt.sessionId))
@@ -4002,10 +4533,21 @@ async function exerciseComparisonClient({ mergeOnly = false, orderOnly = false, 
     assert.equal(byText('开始对话'), undefined)
     assert.equal(byName('广播消息'), undefined)
     assert.equal(requests.filter(({ method }) => method === 'comparison.standalone.open').length, opensBeforeSuggestion)
+    const locationError = '来源项目位于系统临时目录。请从临时目录之外的项目发起工作台。'
+    locationErrors.set('/suggested-directory', locationError)
     byText('使用此目录').props.onClick()
     await settle()
     assert.deepEqual(requests.filter(({ method }) => method === 'comparison.standalone.prepare').at(-1).payload,
       { cwd: '/suggested-directory', layoutManaged: true, nativeWorkbench: true })
+    assert.ok(byText(locationError, 'div'))
+    assert.equal(requests.filter(({method}) => method === 'comparison.standalone.open').length, opensBeforeSuggestion)
+    byName('项目').props.onClick()
+    await settle()
+    assert.ok(find(byName('选择项目'), node => node.type === 'button' && node.props.title === '/another-project'))
+    byName('项目').props.onClick()
+    await settle()
+    locationErrors.clear()
+    byText('重试打开窗口').props.onClick()
     await settle()
     assert.ok(byName('广播消息') || byName('广播给 窗口 1'), 'the opened workbench can broadcast to its windows')
     assert.equal(requests.filter(({ method }) => method === 'comparison.standalone.open').length, opensBeforeSuggestion + 1)
@@ -4322,15 +4864,17 @@ async function exerciseComparisonClient({ mergeOnly = false, orderOnly = false, 
     change(byName('Agent 发起'), 'explicit')
     render()
     selectSettingsTab('网页对话')
+    assert.equal(byName('网站 1 名称').props.value, 'ChatGPT')
+    assert.equal(byName('网站 7 名称').props.value, 'Kimi')
     byText('添加网站').props.onClick()
     render()
-    change(byName('网站 1 名称'), '草稿网站')
+    change(byName('网站 8 名称'), '草稿网站')
     render()
-    change(byName('网站 1 网址'), '无效网址')
+    change(byName('网站 8 网址'), '无效网址')
     render()
     byText('保存网站').props.onClick()
     await settle()
-    assert.ok(byText('第 1 个网站需要有效的 HTTP 或 HTTPS 网址。', 'span'))
+    assert.ok(byText('第 8 个网站需要有效的 HTTP 或 HTTPS 网址。', 'span'))
     assert.equal(countSettingsSaves(), beforeSplitSave)
     selectSettingsTab('Agent 发起')
     change(byName('Agent 发起时'), 'direct')
@@ -4344,14 +4888,14 @@ async function exerciseComparisonClient({ mergeOnly = false, orderOnly = false, 
     change(byName('Agent 发起时'), 'ask')
     render()
     selectSettingsTab('网页对话')
-    assert.equal(byName('网站 1 名称').props.value, '草稿网站')
-    assert.equal(byName('网站 1 网址').props.value, '无效网址')
-    change(byName('网站 1 网址'), 'https://example.com')
+    assert.equal(byName('网站 8 名称').props.value, '草稿网站')
+    assert.equal(byName('网站 8 网址').props.value, '无效网址')
+    change(byName('网站 8 网址'), 'https://example.com')
     render()
     byText('保存网站').props.onClick()
     await settle()
     assert.equal(countSettingsSaves(), beforeSplitSave + 1, 'saving websites never submits workbench settings')
-    assert.equal(JSON.parse(storage.get('dsh-multipane.web-chat')).sites[0].name, '草稿网站')
+    assert.equal(JSON.parse(storage.get('dsh-multipane.web-chat')).sites[7].name, '草稿网站')
     selectSettingsTab('Agent 发起')
     assert.equal(byName('Agent 发起时').props.value, 'ask', 'the unsaved workbench draft survives saving websites')
     assert.equal(standaloneSettings.agentAutoLayout, 'direct')
@@ -5079,7 +5623,7 @@ async function exerciseComparisonClient({ mergeOnly = false, orderOnly = false, 
     assert.deepEqual(projectRuns.get(continuationRun.id).routes[1], retainedBefore)
     assert.equal(byName('窗口 2'), undefined)
     assert.equal(byName('广播消息'), undefined)
-    byText('显示其他 1 个窗口').props.onClick()
+    byText(nextRoundLabel).props.onClick()
     await settle()
     assert.ok(byName('窗口 2'))
     assert.ok(byName('广播消息'))
@@ -5162,7 +5706,8 @@ async function exerciseComparisonClient({ mergeOnly = false, orderOnly = false, 
         assert.equal(byName('采纳 · 窗口 1'), undefined)
         assert.equal(byName('窗口 1').props['data-adopted'], true)
         assert.equal(byName('广播消息'), undefined)
-        byText('显示其他 1 个窗口').props.onClick()
+        if (fixture.chatOnly) assert.equal(byText(nextRoundLabel), undefined, 'text-only workbenches do not promise to fork a Git branch')
+        byText(fixture.chatOnly ? '继续多窗口对话' : nextRoundLabel).props.onClick()
         await settle()
         assert.ok(byName('广播消息'))
       }
@@ -5423,6 +5968,10 @@ async function exerciseComparisonClient({ mergeOnly = false, orderOnly = false, 
 
     const historical = groupFor({ ...oldPair, id: 'forget-historical', question: '另一个历史工作台' }, true)
     savedGroups = [historical, ...savedGroups]
+    storage.set('dsh-multipane.presentation.forget-historical', '{"layout":"dual"}')
+    storage.set('qask:adoption-cleanup:forget-historical', '{"routeId":"a","decisionId":"d","operations":[{"routeId":"a","deleteBranch":false}]}')
+    storage.set('dsh-multipane:merge-conflict:forget-historical', '{"runId":"forget-historical"}')
+    storage.set('dsh-qask.round-drafts.forget-historical', '{"decisionId":"d","routes":{},"delivered":{}}')
 
     byName('工作台列表').props.onClick()
     await settle()
@@ -5435,6 +5984,10 @@ async function exerciseComparisonClient({ mergeOnly = false, orderOnly = false, 
     byText('永久删除').props.onClick()
     await settle()
     assert.equal(byName('删除 另一个历史工作台'), undefined)
+    for (const key of ['dsh-multipane.presentation.forget-historical', 'qask:adoption-cleanup:forget-historical',
+      'dsh-multipane:merge-conflict:forget-historical', 'dsh-qask.round-drafts.forget-historical']) {
+      assert.equal(storage.has(key), false, 'forgetting a workbench clears local-only records for it')
+    }
     assert.equal(byName('请外援工作台').props['data-comparison-run'], mergeRun.id)
 
     run = makeRun({ id: 'independent-or-all', entry: 'task', nativeWorkbench: true, mode: 'trial', mainline,
@@ -5599,7 +6152,9 @@ async function exerciseComparisonClient({ mergeOnly = false, orderOnly = false, 
     run = makeRun({ id: 'git-merge-task', entry: 'task', nativeWorkbench: true, mainline, gitWarning: 'dirty',
       mergeTarget: { cwd: '/source/b', branch: 'main', repositoryIdentity: 'repository-id' },
       selection: { routeId: 'a', sessionId: routeA.sessionId, resultId: 'latest' }, routes: [
-        { ...routeA, id: 'mainline', title: '主线', sessionId: 'B', cwd: '/source/b' }, { ...routeA, branch: 'candidate-a' },
+        { ...routeA, id: 'mainline', title: '主线', sessionId: 'B', cwd: '/source/b' },
+        {...routeA, branch: 'candidate-a', repoRoot: routeA.cwd, allocatedWorktree: {path: routeA.cwd, branch: 'candidate-a',
+          createdBranch: 'candidate-a', linked: {ready: true}}},
       ] })
     const source = { ...main, cwd: '/source/b' }
     const dirtySourcePreview = { ...mergePreview, target: source, targets: [source], targetSessionId: 'B', status: 'source-dirty', canApply: false,
@@ -5621,7 +6176,11 @@ async function exerciseComparisonClient({ mergeOnly = false, orderOnly = false, 
     await previewTaskMerge()
     byText('审阅目标分支改动').props.onClick()
     await settle()
-    assert.equal(reviewedResources.at(-1), 'dsh-resource://forge-changes/B/local')
+    advanceTime(0)
+    assert.deepEqual(reviewedResources, [], 'the selected session has been published before its sidebar is usable')
+    sidebarSeat = 'B'
+    advanceTime(16)
+    assert.deepEqual(reviewedResources, ['dsh-resource://forge-changes/B/local'])
 
     mergePreview = dirtySourcePreview
     command.ui.run({ sessionId: 'B' })
@@ -5629,13 +6188,31 @@ async function exerciseComparisonClient({ mergeOnly = false, orderOnly = false, 
     await previewTaskMerge()
     byText('审阅窗口改动').props.onClick()
     await settle()
-    assert.equal(reviewedResources.at(-1), 'dsh-resource://forge-changes/candidate-a/local')
+    advanceTime(0)
+    assert.equal(reviewedResources.length, 1, 'the previous session still owns the visible sidebar')
+    sidebarSeat = 'candidate-a'
+    advanceTime(16)
+    assert.deepEqual(reviewedResources, ['dsh-resource://forge-changes/B/local', 'dsh-resource://forge-changes/candidate-a/local'])
     command.ui.run({ sessionId: 'B' })
     await settle()
     await previewTaskMerge()
     assert.equal(byText('确认合入'), undefined)
     assert.ok(byName('未提交文件'))
     assert.equal(byText('填入提交请求'), undefined)
+    byText('选择文件并提交').props.onClick()
+    await settle()
+    assert.equal(byText('提交所选文件').props.disabled, true)
+    const moduleLabel = find(screen, node => node.type === 'label' && find(node.children, child => child.type === 'code' && child.children.includes('module.ts')))
+    find(moduleLabel, node => node.type === 'input').props.onChange({currentTarget: {checked: true}})
+    render()
+    find(byText('提交说明', 'label'), node => node.type === 'input').props.onChange({currentTarget: {value: 'Deliver module'}})
+    render()
+    assert.equal(byText('提交所选文件').props.disabled, false)
+    byText('提交所选文件').props.onClick()
+    await settle()
+    assert.deepEqual(requests.filter(item => item.method === 'comparison.git.commit.apply').at(-1).payload,
+      {runId: run.id, routeId: routeA.id, fingerprint: 'reviewed-window-files', paths: ['module.ts'], message: 'Deliver module'})
+    assert.ok(byName('未提交文件'), 'return to a freshly checked integration preview')
     const draftBeforeReview = candidateDraft
     mergePreview = { ...mergePreview, reason: undefined, uncommitted: undefined }
     byText('重新检查').props.onClick()
@@ -5832,6 +6409,25 @@ async function exerciseComparisonClient({ mergeOnly = false, orderOnly = false, 
     const failedReservations = requests.filter(({ method }) => method === 'comparison.followup.reserve').slice(-2)
     assert.deepEqual(failedReservations[0].payload, failedReservations[1].payload)
 
+    storage.delete('dsh-multipane.web-chat')
+    byText('网页对话').props.onClick()
+    await settle()
+    assert.ok(byName('ChatGPT'))
+    assert.ok(byName('Gemini'))
+    assert.equal(byName('Kimi'), undefined, 'offscreen defaults do not mount browser guests')
+    byText('设置').props.onClick()
+    render()
+    for (let index = 7; index > 2; index--) {
+      byName('上移 Kimi').props.onClick()
+      render()
+    }
+    byName('常用网站').props.onSubmit({ preventDefault() {} })
+    await settle()
+    assert.equal(byName('Kimi').props.hidden, false, 'the seventh preset can be brought into a two-pane layout')
+    assert.equal(byName('Gemini'), undefined, 'the previous second pane is no longer visible')
+    byText('DSH 会话').props.onClick()
+    await settle()
+
     const sites = ['https://chatgpt.com/', 'https://chat.deepseek.com/', 'https://www.doubao.com/chat/']
     storage.set('dsh-multipane.web-chat', JSON.stringify({ layout: 'triple',
       sites: sites.map((url, index) => ({ id: 'site-' + index, name: '网站 ' + (index + 1), url })),
@@ -5854,14 +6450,21 @@ async function exerciseComparisonClient({ mergeOnly = false, orderOnly = false, 
     await settle()
     assert.deepEqual(webCalls, sites)
     assert.equal(byName('网页广播消息').props.readOnly, false)
-    assert.ok(find(byName('网站 1'), node => node.type === 'span' && node.children.includes('已发送')))
+    assert.equal(byName('网页广播消息').props.value, '每个网页最多处理一次')
+    assert.ok(find(byName('网站 1'), node => node.type === 'span' && node.children.includes('已触发发送')))
     assert.ok(find(byName('网站 2'), node => node.type === 'span' && node.children.includes('未填入') &&
       node.props.title === '测试：当前页面阻止填写。'))
-    assert.ok(find(byName('网站 3'), node => node.type === 'span' && node.children.includes('已发送') && !node.props.title))
-    assert.equal(byText('未确认', 'span'), undefined)
-    assert.equal(byText('结束本次广播'), undefined)
+    assert.ok(find(byName('网站 3'), node => node.type === 'span' && node.children.includes('未确认发送') &&
+      node.props.title === '请在网页内核对消息和草稿。'))
+    assert.equal(byName('选中 网站 1 作为广播对象').props.checked, false)
+    assert.equal(byName('选中 网站 2 作为广播对象').props.checked, true)
+    assert.equal(byName('选中 网站 3 作为广播对象').props.checked, false)
+    webDeliveries.set(sites[1], { status: 'filled' })
     byName('网页广播输入框').props.onSubmit({ preventDefault() {} })
-    assert.deepEqual(webCalls, sites)
+    await settle()
+    assert.deepEqual(webCalls, [...sites, sites[1]])
+    assert.equal(byName('网页广播消息').props.value, '每个网页最多处理一次')
+    assert.equal(byName('选中 网站 2 作为广播对象').props.checked, false)
     byText('DSH 会话').props.onClick()
     await settle()
     assert.equal(selectedPanel, 'multipane')
@@ -5876,9 +6479,9 @@ async function exerciseComparisonClient({ mergeOnly = false, orderOnly = false, 
     assert.ok(byText('返回对话'))
     byText('网页对话').props.onClick()
     await settle()
-    assert.equal(byName('网页广播消息').props.value, '')
+    assert.equal(byName('网页广播消息').props.value, '每个网页最多处理一次')
     assert.equal(byName('网页广播消息').props.readOnly, false)
-    assert.ok(byText('已发送', 'span'))
+    assert.ok(byText('已触发发送', 'span'))
     async function changeWebAddress(url) {
       byText('设置').props.onClick()
       render()
@@ -5888,18 +6491,24 @@ async function exerciseComparisonClient({ mergeOnly = false, orderOnly = false, 
       await settle()
     }
     await changeWebAddress('https://example.com/chat')
-    assert.equal(byText('补发未处理窗口'), undefined)
-    assert.equal(byText('有广播目标已隐藏或更改，请在原网页核对。', 'div'), undefined)
+    assert.equal(find(byName('网站 2'), node => node.children.includes('已填入，待手动发送')), undefined)
+    assert.equal(byName('选中 网站 2 作为广播对象').props.checked, false)
     await changeWebAddress(sites[1])
     webDeliveries.set(sites[1], { status: 'filled' })
+    change(byName('网页广播消息'), '编辑保留的草稿')
+    render()
+    assert.equal(byName('选中 网站 2 作为广播对象').props.checked, false)
+    byText('清空草稿和状态').props.onClick()
+    render()
+    change(byName('网页广播消息'), '下一条发送给选中的网页')
+    render()
     for (const site of [1, 3]) {
       byName(`选中 网站 ${site} 作为广播对象`).props.onChange({ currentTarget: { checked: false } })
     }
-    change(byName('网页广播消息'), '下一条发送给选中的网页')
     render()
     byName('网页广播输入框').props.onSubmit({ preventDefault() {} })
     await settle()
-    assert.deepEqual(webCalls, [...sites, sites[1]])
+    assert.deepEqual(webCalls, [...sites, sites[1], sites[1]])
     assert.ok(byText('已填入，待手动发送', 'span'))
     assert.equal(byName('网页广播消息').props.value, '')
 
@@ -5910,6 +6519,35 @@ async function exerciseComparisonClient({ mergeOnly = false, orderOnly = false, 
     await settle()
     assert.equal(byName('网页广播消息').props.value, '网页没有接收时保留草稿')
     assert.equal(byName('网页广播消息').props.readOnly, false)
+
+    const custom = 'https://example.com/chat'
+    await changeWebAddress(custom)
+    byText('清空草稿和状态').props.onClick()
+    render()
+    webDeliveries.set(custom, new Error('网页在填入时关闭'))
+    change(byName('网页广播消息'), '保留这次发送的自定义网页草稿')
+    render()
+    for (const site of [1, 2]) {
+      byName(`选中 网站 ${site} 作为广播对象`).props.onChange({ currentTarget: { checked: true } })
+    }
+    render()
+    byName('网页广播输入框').props.onSubmit({ preventDefault() {} })
+    await settle()
+    assert.deepEqual(webCalls.slice(-2), [sites[0], custom])
+    assert.ok(find(byName('网站 2'), node => node.children.includes('未确认填入')))
+    assert.equal(byName('网页广播消息').props.value, '保留这次发送的自定义网页草稿')
+    assert.equal(byName('选中 网站 1 作为广播对象').props.checked, false)
+    assert.equal(byName('选中 网站 2 作为广播对象').props.checked, false)
+    webDeliveries.set(custom, { status: 'filled' })
+    const callsBeforeRetry = webCalls.length
+    byName('选中 网站 2 作为广播对象').props.onChange({ currentTarget: { checked: true } })
+    render()
+    byName('网页广播输入框').props.onSubmit({ preventDefault() {} })
+    await settle()
+    assert.deepEqual(webCalls.slice(callsBeforeRetry), [custom])
+    assert.equal(byName('网页广播消息').props.value, '')
+    assert.ok(find(byName('网站 2'), node => node.children.includes('已填入，待手动发送')))
+    assert.equal(byName('选中 网站 1 作为广播对象').props.checked, true)
 
     byText('设置').props.onClick()
     render()
@@ -6058,6 +6696,33 @@ async function exerciseComparisonClient({ mergeOnly = false, orderOnly = false, 
     assert.equal(selectedPanel, null)
     await openFromSessionMenu(preparing)
     assert.equal(byName('广播消息').props.value, '保留准备中的草稿')
+    const stillPreparing = projectRuns.get(preparing.id)
+    saveProjectRun({ ...stillPreparing, phase: 'ready', preparationCancelRequested: undefined,
+      routes: stillPreparing.routes.map(route => route.cwd ? route : { ...route, phase: 'cancelled' }) })
+    await pollWorkbench()
+    await settle()
+    assert.ok(find(byName('窗口 2'), node => node.props.role === 'status' && node.children.includes('此窗口的准备已取消。')))
+    const retryPreparation = byName('重试 窗口 2')
+    assert.equal(retryPreparation.props.disabled, false)
+    retryPreparation.props.onClick()
+    await settle()
+    assert.ok(find(byName('窗口 2'), node => node.props['data-multipane-native-conversation'] === 'cancel-preparing-1'))
+    const prepared = projectRuns.get(preparing.id)
+    saveProjectRun({ ...prepared, routes: prepared.routes.map((route, index) => index
+      ? { ...route, phase: 'failed', error: '原生会话发送失败。' } : route) })
+    await pollWorkbench()
+    await settle()
+    assert.equal(byName('重试 窗口 2'), undefined, 'native windows with a working directory use their own composer to retry')
+    const interruptedArchive = projectRuns.get(preparing.id)
+    saveProjectRun({ ...interruptedArchive, workbenchArchiveRollback: [interruptedArchive.routes[1].sessionId] })
+    await pollWorkbench()
+    await settle()
+    assert.ok(byText('部分窗口的归档状态尚未恢复，暂时只能查看对话。', 'span'))
+    assert.ok(find(byName('窗口 2'), node => node.props['data-multipane-history-only'] === true))
+    byText('重试恢复归档状态').props.onClick()
+    await settle()
+    assert.equal(byText('重试恢复归档状态'), undefined)
+    assert.equal(find(byName('窗口 2'), node => node.props['data-multipane-history-only'] === true), undefined)
 
     const detachable = saveProjectRun({...draftPair, id: 'detach-cleanup-ui', sourceSessionId: 'detach-cleanup-ui',
       baseCommit: 'abcdef012345', routes: draftPair.routes.map(route => ({ ...route,
@@ -6329,11 +6994,41 @@ async function exerciseComparisonClient({ mergeOnly = false, orderOnly = false, 
     await settle()
     assert.equal(projectRuns.get(detachable.id).routes[1].sessionId, detachedTree.sessionId)
     assert.ok(find(byName('窗口 2'), node => node.props['data-multipane-history-only'] === true))
+    assert.ok(byText('工作树已清理。重建后可继续原对话。', 'span'))
+    assert.ok(byName('重建工作树 · 窗口 2'))
+    const releasedPair = projectRuns.get(detachable.id)
+    saveProjectRun({ ...releasedPair, routes: releasedPair.routes.map((route, index) => index
+      ? { ...route, phase: 'completed', result: latest } : route) })
+    await pollWorkbench()
+    await settle()
+    assert.ok(byName('采纳 · 窗口 2'), 'a released window with a result can still offer adoption in its header')
+    assert.equal(byName('重建工作树 · 窗口 2'), undefined)
+    assert.ok(byName('重建并继续 · 窗口 2'), 'the composer recovery stays visible independently of the header decision')
     assert.equal(requests.filter(({method}) => method === 'comparison.worktree.resume').length, 0)
-    byName('重建工作树 · 窗口 2').props.onClick()
+    failWorktreeResume = true
+    byName('重建并继续 · 窗口 2').props.onClick()
+    await settle()
+    assert.ok(projectRuns.get(detachable.id).routes[1].releasedWorktree)
+    assert.ok(find(byName('窗口 2'), node => node.props.role === 'alert' && node.children.includes('原工作树路径已被占用。')))
+    assert.equal(byName('重建并继续 · 窗口 2').props.disabled, false)
+    failWorktreeResume = false
+    focusedComposer = undefined
+    hiddenComposerPane = '窗口 2'
+    byName('重建并继续 · 窗口 2').props.onClick()
     await settle()
     assert.equal(projectRuns.get(detachable.id).routes[1].releasedWorktree, undefined)
     assert.equal(projectRuns.get(detachable.id).routes[1].sessionId, detachedTree.sessionId)
+    assert.equal(byName('重建并继续 · 窗口 2'), undefined)
+    const resumedConversation = find(byName('窗口 2'), node => node.props['data-multipane-native-conversation'] === detachedTree.sessionId)
+    assert.equal(resumedConversation.props['data-multipane-history-only'], undefined)
+    assert.ok(find(resumedConversation, node => node.props['data-composer-input']))
+    assert.equal(requests.filter(({method}) => method === 'comparison.worktree.resume').length, 2)
+    assert.equal(focusedComposer, undefined, 'focus waits for a composer that is no longer hidden')
+    assert.deepEqual([...composerObserver.options.attributeFilter], ['data-multipane-history-only'])
+    hiddenComposerPane = undefined
+    composerObserver.callback()
+    await settle()
+    assert.equal(focusedComposer, '窗口 2')
     const totalOpens = requests.filter(({method}) => method === 'comparison.standalone.open').length
     await removeSecond()
     byText('移出窗口').props.onClick()
@@ -6369,6 +7064,9 @@ async function exerciseComparisonClient({ mergeOnly = false, orderOnly = false, 
 test('ending a comparison reviews queued windows and requires opt-in and fresh confirmation for worktree cleanup', () =>
   exerciseComparisonClient({ endOnly: true }))
 
+test('confirmed end and cleanup finish after leaving the workbench', () =>
+  exerciseComparisonClient({ endOnly: 'navigate-away' }))
+
 test('dragging the blank pane header saves window order without remounting the conversations', () =>
   exerciseComparisonClient({ orderOnly: true }))
 
@@ -6381,6 +7079,9 @@ test('workbench links use the native sidebar from either window without remounti
 test('single-window merge preserves selection until receipt continuation is explicitly requested', () =>
   exerciseComparisonClient({ mergeOnly: true }))
 
+test('the empty batch merge explains each idle worktree and rechecks after committing selected files', () =>
+  exerciseComparisonClient({ mergeEmptyOnly: true }))
+
 test('a current result card can merge and continue without adopting during preview or acting on a historical result', () =>
   exerciseComparisonClient({ decisionOnly: true }))
 
@@ -6392,6 +7093,15 @@ test('bulk integration requests receipt-scoped worktree cleanup only after an op
 
 test('maximizing is view-only; multi-round adoption requires a newer reply and preserves each window checkout', () =>
   exerciseComparisonClient({ paneActionsOnly: true }))
+
+test('navigating away from round preparation cancels its slow progress read and ignores stale replies', () =>
+  exerciseComparisonClient({ roundProgressOnly: 'navigation' }))
+
+test('loss of contact during round preparation releases the client and lets the user resume from confirmed progress', () =>
+  exerciseComparisonClient({ roundProgressOnly: 'disconnect' }))
+
+test('the multi-window view sends only to a ready recipient and shows prior work still running', () =>
+  exerciseComparisonClient({ roundProgressOnly: 'subset' }))
 
 test('adoption can opt in to merging and continuing on mainline, while an already included window can still continue from its menu', () =>
   exerciseComparisonClient({ mainlineContinuationOnly: true }))

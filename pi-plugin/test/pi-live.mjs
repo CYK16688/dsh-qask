@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { spawn } from 'node:child_process'
+import { execFileSync, spawn } from 'node:child_process'
 import { once } from 'node:events'
 import { mkdtemp, mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
@@ -9,6 +9,7 @@ import { createInterface } from 'node:readline'
 import { test } from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
+import {probeWorkspaceSandbox} from '../src/pi-sandbox.ts'
 
 const file = path => fileURLToPath(new URL(path, import.meta.url))
 
@@ -48,9 +49,11 @@ test('the workbench reads and writes the same running Pi session via the package
       }) + '\n\n')
     }
     const last = body.messages.at(-1)
-    const name = last?.role === 'user' && (prompt === 'team action' ? 'subagent' : prompt === 'start comparison' ? 'start_comparison' : undefined)
+    const name = last?.role === 'user' && (prompt === 'team action' ? 'subagent' : prompt === 'start comparison' ? 'start_comparison'
+      : prompt === 'verify native receipt' ? 'bash' : undefined)
     if (name) {
-      const args = name === 'subagent' ? { name: 'verifier', prompt: 'child task' } : { question: '' }
+      const args = name === 'subagent' ? { name: 'verifier', prompt: 'child task' }
+        : name === 'bash' ? {command: 'node --test native.test.mjs'} : { question: '' }
       send({ role: 'assistant', tool_calls: [{ index: 0, id: 'call_' + name, type: 'function',
         function: { name, arguments: JSON.stringify(args) } }] })
       send({}, 'tool_calls')
@@ -82,13 +85,15 @@ test('the workbench reads and writes the same running Pi session via the package
       description: 'Test fixture', handler: (_args, ctx) => ctx.reload(),
     });
   }`)
+  const cliEnv = {...process.env}
+  delete cliEnv.NODE_TEST_CONTEXT
   const pi = spawn(process.execPath, [
     file('../node_modules/@earendil-works/pi-coding-agent/dist/cli.js'),
     '--mode', 'rpc', '--offline', '--no-mcp', '--no-extensions', '--session-dir', sessions,
     '--provider', 'qask-live-test', '--model', 'fixture',
     '--extension', file('../extension.mjs'), '--extension', helper,
   ], { cwd, env: {
-    ...process.env, PI_CODING_AGENT_DIR: agentDir, QASK_WORKBENCH_DATA_DIR: join(tmp, 'workbench'),
+    ...cliEnv, PI_CODING_AGENT_DIR: agentDir, QASK_WORKBENCH_DATA_DIR: join(tmp, 'workbench'),
   }, stdio: ['pipe', 'pipe', 'pipe'] })
   const exited = once(pi, 'exit')
   t.after(async () => {
@@ -251,4 +256,38 @@ test('the workbench reads and writes the same running Pi session via the package
   assert.ok(raw.includes('browser first'))
   assert.ok(raw.includes('browser follow-up'))
   assert.equal(raw.includes('browser cancel'), false)
+
+  await t.test('the attached Pi shell writes checkout-bound merge verification', {skip: !await probeWorkspaceSandbox()}, async () => {
+    // Attach the receipt to the user's already running Pi, including its real built-in shell.
+    const git = (...args) => execFileSync('git', args, {cwd, stdio: 'pipe', encoding: 'utf8'}).trim()
+    git('init', '-qb', 'main')
+    git('config', 'user.name', 'Test')
+    git('config', 'user.email', 'qask@example.invalid')
+    git('commit', '--allow-empty', '-qm', 'Start project')
+    await rpc('receipt-baseline', 'prompt', {message: 'native test baseline'})
+    await until(() => afterCompaction.api('api/session/get'), value => value.status === 'idle' &&
+      value.events.some(event => event.role === 'assistant' && event.text.includes('native test baseline')), 'native baseline')
+    const core = (name, body) => afterCompaction.api('multipane/api/comparison.' + name, body)
+    const project = await core('start', {sourceSessionId: afterCompaction.sessionId, nativeWorkbench: true, requireGitChoice: true,
+      question: '', mode: 'trial', clientRequestId: 'live-shell-receipt'})
+    const run = await until(() => core('get', {runId: project.id}), value => value.phase === 'ready', 'ready Git windows')
+    const route = run.routes.find(route => route.allocatedWorktree?.linked?.ready)
+    await writeFile(join(route.cwd, 'native.test.mjs'), "import test from 'node:test'\ntest('live Pi checkout', () => {})\n")
+    const binding = {runId: run.id, routeId: route.id}
+    const preview = await core('git.commit.preview', binding)
+    await core('git.commit.apply', {...binding, paths: ['native.test.mjs'], fingerprint: preview.fingerprint, message: 'Native check'})
+    const integration = {runId: run.id, routeIds: [route.id]}
+    const planned = await core('git.integration.preview', integration)
+    assert.equal(planned.canApply, true, planned.reason)
+    const applied = await core('git.integration.apply', {...integration, fingerprint: planned.fingerprint})
+    assert.equal(applied.applied, true)
+    assert.equal(applied.receipt.targetSessionId, afterCompaction.sessionId)
+    await rpc('live-shell-retest', 'prompt', {message: 'verify native receipt'})
+    const result = await until(() => core('get', {runId: run.id}).then(run => run.integrations.at(-1)),
+      value => value.verification?.status === 'passed', 'checkout-bound retest from the live Pi CLI')
+    assert.equal(result.verification.evidence.provenance.sessionId, afterCompaction.sessionId)
+    assert.equal(result.verification.evidence.provenance.checkout.head, git('rev-parse', 'HEAD'))
+    assert.equal(result.verification.evidence.provenance.exitCode, 0)
+  })
+
 })

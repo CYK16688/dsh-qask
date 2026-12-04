@@ -20,6 +20,7 @@ interface Response {
 export function createWorkbenchHttpHandler(handlers: ReadonlyMap<string, Handler>, options: {
   authorize?(request: Request): boolean
   allowWhitespaceBody?: boolean
+  mapError?(error: unknown): ComparisonError | undefined
 } = {}) {
   return async (request: Request, response: Response): Promise<void> => {
     function reply(status: number, body: unknown): void {
@@ -46,10 +47,11 @@ export function createWorkbenchHttpHandler(handlers: ReadonlyMap<string, Handler
       const payload = await readPayload(request, options.allowWhitespaceBody === true)
       reply(200, {ok: true, value: await handler(payload)})
     } catch (error) {
-      if (error instanceof ComparisonError || error instanceof NativeSessionDeleteError) {
-        const status = error instanceof ComparisonError ? error.status
-          : error.code === 'not-found' ? 404 : error.code === 'unsupported' ? 503 : 409
-        reply(status, {ok: false, error: {code: error.code, message: error.message}})
+      const known = error instanceof ComparisonError || error instanceof NativeSessionDeleteError ? error : options.mapError?.(error)
+      if (known) {
+        const status = known instanceof ComparisonError ? known.status
+          : known.code === 'not-found' ? 404 : known.code === 'unsupported' ? 503 : 409
+        reply(status, {ok: false, error: {code: known.code, message: known.message}})
         return
       }
       // Unhandled errors may include local paths. Keep their detail in host logs.

@@ -52,7 +52,7 @@ function mergeIntegration(payload: Record<string, unknown>): ComparisonMergeInte
 }
 
 export function createComparisonHandlers(comparisons: ComparisonService, {
-  requireWorkbenchWorktrees = false, directWorktreeCleanupOnly = false, workbenchCleanupActions = false,
+  requireWorkbenchWorktrees = false, directWorktreeCleanupOnly = false, workbenchCleanupActions = false, isolateNextRound = false,
 } = {}) {
   function chatOnlyLaunch(payload: Record<string, unknown>): boolean {
     if (requireWorkbenchWorktrees && payload.chatOnly === true) {
@@ -70,6 +70,7 @@ export function createComparisonHandlers(comparisons: ComparisonService, {
   handlers.set('comparison.projects', () => comparisons.projects())
   handlers.set('comparison.standalone.prepare', p => comparisons.prepareStandalone(optionalString(p, 'cwd'),
     optionalString(p, 'contextSessionId'), p.layoutManaged === true, p.nativeWorkbench === true))
+  handlers.set('comparison.worktree.directory.check', p => comparisons.checkWorktreeDirectory(requireString(p, 'path')))
   handlers.set('comparison.standalone.open', p => comparisons.openStandalone(launchPayload(p) as unknown as ComparisonStandaloneStart))
   handlers.set('comparison.layout.model.select', p => comparisons.selectLayoutModel(requireString(p, 'sessionId'), p.selection))
   handlers.set('comparison.task.model.get', p => comparisons.readTaskModel(requireString(p, 'sessionId')))
@@ -81,6 +82,11 @@ export function createComparisonHandlers(comparisons: ComparisonService, {
     p.includePreparationProgress === true, p.includeResultProgress === true, p.view === 'workbench' ? 'workbench' : undefined))
   handlers.set('comparison.git.status', p => comparisons.gitStatus(requireString(p, 'runId'), optionalString(p, 'routeId'), p.activeOnly === true,
     p.includeTarget !== false))
+  handlers.set('comparison.git.commit.preview', p => comparisons.previewCandidateCommit(requireString(p, 'runId'), requireString(p, 'routeId')))
+  handlers.set('comparison.git.conflict.ready', p => comparisons.candidateConflictReady(requireString(p, 'runId'),
+    requireString(p, 'routeId'), requireString(p, 'sourceHead'), requireString(p, 'targetHead')))
+  handlers.set('comparison.git.commit.apply', p => comparisons.commitCandidateFiles(requireString(p, 'runId'), requireString(p, 'routeId'),
+    requireString(p, 'fingerprint'), p.paths, requireString(p, 'message')))
   handlers.set('comparison.git.inspect', p => comparisons.inspectGit(requireString(p, 'cwd')))
   handlers.set('comparison.git.initial.preview', p => comparisons.previewInitialGit(requireString(p, 'cwd')))
   handlers.set('comparison.git.initial.commit', p => comparisons.commitInitialGit(requireString(p, 'cwd'), requireString(p, 'fingerprint'), p.paths))
@@ -126,6 +132,7 @@ export function createComparisonHandlers(comparisons: ComparisonService, {
   handlers.set('comparison.workbench.archive', p => comparisons.setWorkbenchArchived(requireString(p, 'runId'), true))
   handlers.set('comparison.workbench.unarchive', p => comparisons.setWorkbenchArchived(requireString(p, 'runId'), false,
     optionalString(p, 'archivedAt')))
+  handlers.set('comparison.workbench.archive.recover', p => comparisons.recoverWorkbenchArchive(requireString(p, 'runId')))
   handlers.set('comparison.workbench.window.detach', p => comparisons.setWorkbenchWindowAttached(requireString(p, 'runId'), requireString(p, 'routeId'), false))
   handlers.set('comparison.workbench.window.attach', p => comparisons.setWorkbenchWindowAttached(requireString(p, 'runId'), requireString(p, 'routeId'), true))
   handlers.set('comparison.workbench.window.order', p => comparisons.reorderWorkbenchWindows(requireString(p, 'runId'), p.windowIds, p.expectedWindowIds))
@@ -138,10 +145,14 @@ export function createComparisonHandlers(comparisons: ComparisonService, {
   handlers.set('comparison.followup.deliver', p => comparisons.deliverFollowup(requireString(p, 'runId'), p as any))
   handlers.set('comparison.followup.check', p => comparisons.checkFollowup(requireString(p, 'runId'), p.routeIds))
   handlers.set('comparison.followup.reserve', p => comparisons.reserveFollowup(requireString(p, 'runId'), p as any))
+  if (isolateNextRound) {
+    handlers.set('comparison.round.prepare', p => comparisons.prepareAdoptionRound(requireString(p, 'runId'), requireString(p, 'decisionId'), p.routeIds))
+    handlers.set('comparison.round.progress', p => comparisons.getAdoptionRoundProgress(requireString(p, 'runId'), requireString(p, 'decisionId')))
+  }
   handlers.set('comparison.followup.retry', p => comparisons.retryBroadcastTarget(requireString(p, 'runId'), requireString(p, 'broadcastId'),
     requireString(p, 'routeId'), requireString(p, 'dispatchId'), p.attachmentReceipts, optionalString(p, 'uploadError')))
   handlers.set('comparison.selection.cleanup.preview', p => comparisons.previewSelectionCleanup(requireString(p, 'runId'), requireString(p, 'routeId')))
-  if (directWorktreeCleanupOnly) {
+  if (directWorktreeCleanupOnly || workbenchCleanupActions && isolateNextRound) {
     handlers.set('comparison.adoption.cleanup.preview', p => comparisons.previewAdoptionCleanup(requireString(p, 'runId'),
       requireString(p, 'routeId'), optionalString(p, 'decisionId'), optionalString(p, 'integrationId'), p.routeIds))
     handlers.set('comparison.adoption.cleanup.apply', p => comparisons.cleanupAdoptionAlternatives(requireString(p, 'runId'),
@@ -162,7 +173,7 @@ export function createComparisonHandlers(comparisons: ComparisonService, {
   handlers.set('comparison.dismiss', p => comparisons.dismiss(requireString(p, 'runId')))
   if (directWorktreeCleanupOnly || workbenchCleanupActions) {
     handlers.set('comparison.dismiss.preview', p => comparisons.previewDismissCleanup(requireString(p, 'runId')))
-    handlers.set('comparison.dismiss.cleanup', p => comparisons.cleanupDismissedWorktrees(requireString(p, 'runId'), p.items, undefined, optionalString(p, 'operationId')))
+    handlers.set('comparison.dismiss.cleanup', p => comparisons.cleanupDismissedWorktrees(requireString(p, 'runId'), p.items, undefined, optionalString(p, 'operationId'), p.endComparison === true))
     handlers.set('comparison.cleanup.progress', async p => comparisons.windowCleanupProgress(requireString(p, 'runId'), requireString(p, 'operationId')))
   }
   handlers.set('comparison.forget', p => comparisons.forgetRun(requireString(p, 'runId')).then(() => ({ forgotten: true })))

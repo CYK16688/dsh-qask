@@ -60,6 +60,7 @@ interface WorktreeProps {
   observedDirectory?: string
   onCreate?(choice: CreateWorktreeChoice): Promise<ComparisonWorktreeChoice & { branch: string }>
   onDelete?(item: WorktreeDeleteRequest): Promise<void>
+  onCommit?(): void
   onWorkspace?(): void
   taskControls?: any
   onSettings(): void
@@ -102,7 +103,7 @@ export function createComparisonWorktreeControl(React: ReactHost, { directWorktr
   return function ComparisonWorktreeControl({
     id, title, cwd, branch, gitStatus: status, kind, historical, unconfirmed, cleanedAt, purgedAt, released, pending,
     selection, options, readOptions, readGitStatus, readOptionsScope, projectDirectory, worktreeDirectory, currentAllowed, currentReadOnly = true,
-    busy, onChoose, onBranch, retry, onCancelSwitch, observedDirectory, onCreate, onDelete, onWorkspace, onSettings, taskControls,
+    busy, onChoose, onBranch, retry, onCancelSwitch, observedDirectory, onCreate, onDelete, onCommit, onWorkspace, onSettings, taskControls,
   }: WorktreeProps): any {
     const gitStatus = status?.unavailable ? undefined : status
     const gitUnavailable = status?.unavailable === true
@@ -442,18 +443,14 @@ export function createComparisonWorktreeControl(React: ReactHost, { directWorktr
             !checkingGit && !branchStatusUnavailable && Boolean(gitStatus?.changed) && h('p', { className: 'dsh-comparison__worktree-feedback' },
               '当前工作树有未提交改动，处理改动后可切换分支。')),
           gitUnavailable && h('p', { className: 'dsh-comparison__worktree-feedback', role: 'status' }, changeLabel),
-          gitStatus && Boolean(gitStatus.shared || gitStatus.changed || gitStatus.conflicts || gitStatus.ahead || gitStatus.behind || gitStatus.files.length) &&
+          gitStatus && Boolean(gitStatus.shared || gitStatus.changed || gitStatus.conflicts || gitStatus.ahead || gitStatus.behind) &&
             h('div', { className: 'dsh-comparison__git-details' },
-            h('div', null, gitStatus.shared && '共享目录 · ', changeLabel,
+              gitStatus.shared && '共享目录 · ', changeLabel,
               Boolean(gitStatus.ahead) && ` · 相对上游领先 ${gitStatus.ahead} 个提交`,
               Boolean(gitStatus.behind) && ` · 相对上游落后 ${gitStatus.behind} 个提交`),
-            gitStatus.files.length > 0 && h('ul', { 'aria-label': '未提交文件' }, ...gitStatus.files.map(file =>
-              h('li', { key: file.path }, h('code', { title: file.path }, file.path),
-                h('small', null, file.conflict ? '冲突' : file.untracked ? '未跟踪' :
-                  file.staged && file.unstaged ? '部分暂存' : file.staged ? '已暂存' : '未暂存')))),
-            gitStatus.changed > gitStatus.files.length && h('small', null, `另有 ${gitStatus.changed - gitStatus.files.length} 个文件`)),
           gitStatus?.shared && h('p', { className: 'dsh-comparison__worktree-feedback' },
             '这个目录正被多个窗口共用，一个窗口的文件改动会影响其他窗口。'),
+          onCommit && option('选择文件并提交', () => { setOpen(false); onCommit() }, {disabled: busy || changing}),
           taskControls,
           observedDirectory && h('p', { className: 'dsh-comparison__worktree-feedback', role: 'status' },
             '原生会话已移到 ', h('code', null, observedDirectory), '。请选择工作树，重新绑定会话权限。'),

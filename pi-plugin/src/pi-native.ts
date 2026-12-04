@@ -1,5 +1,5 @@
-import { realpath, stat } from 'node:fs/promises'
-import { isAbsolute, relative, sep } from 'node:path'
+import { readlink, realpath, stat } from 'node:fs/promises'
+import { basename, dirname, isAbsolute, relative, resolve, sep } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
 import type { CandidateIdentity, CandidateInput, CandidateArchiveInput, ComparisonNative, ComparisonNativeObservation, Delivery } from '../../workbench-core/src/host.js'
 import { ADOPTION_CONTEXT_RECORD, adoptionContextText } from '../../workbench-core/src/host.js'
@@ -17,7 +17,52 @@ const contains = (root: string, path: string) => {
 }
 const isModel = (model: any): model is ComparisonModel => Boolean(model && typeof model.provider === 'string' && model.provider && typeof model.model === 'string' && model.model)
 const copyModel = ({ provider, model, reasoningEffort }: ComparisonModel) => ({ provider, model, ...(reasoningEffort ? { reasoningEffort } : {}) })
-const matches = (message: any, requestId: string) => message?.source?.kind === 'user' && message.source.rpcId === requestId
+function matches(message: unknown, requestId: string) {
+  if (!message || typeof message !== 'object' || !('source' in message)) return false
+  const { source } = message
+  return Boolean(source && typeof source === 'object' && 'kind' in source && source.kind === 'user' &&
+    'rpcId' in source && source.rpcId === requestId)
+}
+
+function hasErrorCode(error: unknown, code: string): boolean {
+  return Boolean(error && typeof error === 'object' && 'code' in error && error.code === code)
+}
+
+async function canonicalReference(path: string, remaining = 40): Promise<string> {
+  if (remaining === 0 || !isAbsolute(path)) throw new Error('无法核对会话的工作树引用。')
+  try { return await realpath(path) }
+  catch (error) {
+    if (!hasErrorCode(error, 'ENOENT') && !hasErrorCode(error, 'ENOTDIR')) throw error
+  }
+  const parent = dirname(path)
+  try { return await canonicalReference(resolve(parent, await readlink(path)), remaining - 1) }
+  catch (error) {
+    if (!['ENOENT', 'ENOTDIR', 'EINVAL'].some(code => hasErrorCode(error, code))) throw error
+  }
+  return resolve(await canonicalReference(parent, remaining - 1), basename(path))
+}
+
+export interface PiToolExecution {
+  agent: PiRuntimeAgent
+  name: string
+  arguments: unknown
+  callId: string
+  signal?: AbortSignal
+}
+
+export type PiToolGuard = (execution: PiToolExecution) => string | undefined | Promise<string | undefined>
+
+export interface PiSystemContext {
+  name: string
+  order?: number
+  required?: boolean
+  text(context: { agent: PiRuntimeAgent }): string
+}
+
+interface PiNativeToolScope {
+  tools: { guard(guard: PiToolGuard): void }
+  systemPrompt: { context(context: PiSystemContext): void }
+}
 
 function identityOf(agent: PiRuntimeAgent): CandidateIdentity | undefined {
   const { session } = agent
@@ -73,7 +118,9 @@ function settlements(events: WorkbenchEvent[], inherited: number): NonNullable<C
 /** Pi sessions/queues/policies are projected to the shared workbench contract. */
 export function createPiNative(runtime: PiRuntime, team: ReturnType<typeof createPiTeam>, workspaceSandbox: boolean,
   deletion: NativeSessionDeletionPort,
-  nativePrompts: ReadonlyMap<symbol, {sessionId: string; cwd: string}>): ComparisonNative {
+  nativePrompts: ReadonlyMap<symbol, {sessionId: string; cwd: string}>): ComparisonNative & {
+    activateTools(scope: PiNativeToolScope): void
+  } {
   const continuations = new Map<string, { selectedAt: number; implementationEnabled: boolean }>()
   const deliveries = new Map<string, Promise<unknown>>()
   const creations = new Map<string, {cwd: string; pending: Promise<{sessionId: string}>}>()
@@ -110,10 +157,10 @@ export function createPiNative(runtime: PiRuntime, team: ReturnType<typeof creat
     const root = await realpath(repoRoot)
     if (!contains(root, await realpath(cwd))) throw new Error('工作目录不属于此工作树')
     for (const source of [identity.sourceCwd, identity.sourceHeaderCwd].filter(Boolean) as string[]) {
-      const canonical = await realpath(source).catch(error => {
+      const canonical = await realpath(source).catch((error: unknown) => {
         // A retained transcript can outlive its recycled checkout. Its recorded
         // canonical root still fences the new restored checkout.
-        if (error.code === 'ENOENT' && isAbsolute(source)) return source
+        if (hasErrorCode(error, 'ENOENT') && isAbsolute(source)) return source
         throw error
       })
       if (contains(canonical, root) || contains(root, canonical)) throw new Error('实施需要与来源目录隔离的独立工作树')
@@ -235,12 +282,14 @@ export function createPiNative(runtime: PiRuntime, team: ReturnType<typeof creat
     if (model) await runtime.requireModel(model)
     let existing: PiRuntimeAgent | undefined
     try { existing = get(sessionId) } catch (error) {
-      if (error?.code !== 'SESSION_QUERY_SESSION_NOT_FOUND') throw error
+      if (!hasErrorCode(error, 'SESSION_QUERY_SESSION_NOT_FOUND')) throw error
     }
     if (existing) {
       const owner = identityOf(existing)
-      const same = owner && ['sessionId', 'sourceSessionId', 'atSeq', 'runId', 'cwd', 'repoRoot', 'mode', 'standalone', 'layoutManaged', 'nativeWorkbench', 'restoredPlan', 'taskMode', 'chatOnly', 'implementationContinuation', 'mergeContinuation', 'workspaceContinuation']
-        .every(key => owner[key] === identity[key]) && isDeepStrictEqual(owner.model, model)
+      const identityFields = ['sessionId', 'sourceSessionId', 'atSeq', 'runId', 'cwd', 'repoRoot', 'mode', 'standalone',
+        'layoutManaged', 'nativeWorkbench', 'restoredPlan', 'taskMode', 'chatOnly', 'implementationContinuation',
+        'mergeContinuation', 'workspaceContinuation'] as const satisfies readonly (keyof CandidateIdentity)[]
+      const same = owner && identityFields.every(key => owner[key] === identity[key]) && isDeepStrictEqual(owner.model, model)
       if (!same || (directoryContinuation && (owner.sourceCwd !== identity.sourceCwd || owner.sourceHeaderCwd !== identity.sourceHeaderCwd ||
           owner.instruction !== identity.instruction || owner.testCommand !== identity.testCommand)) ||
           !isDeepStrictEqual(prefix, existing.session.snapshotEvents(0, atSeq + 1))) throw new Error('窗口 ID 已存在且不属于这次请求')
@@ -288,6 +337,24 @@ export function createPiNative(runtime: PiRuntime, team: ReturnType<typeof creat
   const readSessionReferences = async (cwd: string) => runtime.listSessions().filter(row =>
     contains(cwd, row.cwd) || contains(cwd, row.workingDirectory)).map(row => ({ sessionId: row.id, archived: row.archived,
       ...(row.workingDirectory && !contains(cwd, row.workingDirectory) ? {historical: true as const} : {}) }))
+  async function worktreeDirectoriesWithoutSessionReferences(cwds: readonly string[]): Promise<string[]> {
+    if (!cwds.length) return []
+    try {
+      const paths = runtime.referencedWorktreePaths()
+      for (const {cwd} of creations.values()) paths.add(cwd)
+      for (const {cwd} of nativePrompts.values()) paths.add(cwd)
+      const referenced = new Set<string>()
+      for (const path of paths) {
+        for (const directory of [resolve(path), await canonicalReference(path)]) {
+          for (let parent = directory; !referenced.has(parent); parent = dirname(parent)) referenced.add(parent)
+        }
+      }
+      return (await Promise.all(cwds.map(async cwd => {
+        const canonical = await canonicalReference(cwd)
+        return !referenced.has(resolve(cwd)) && !referenced.has(canonical) ? cwd : undefined
+      }))).filter((path): path is string => path !== undefined)
+    } catch { return [] }
+  }
   const selectModel = async (id: string, selection: unknown, kind: 'taskModelManaged' | 'layoutManaged') => {
     const { agent, identity } = candidate(id)
     if (!identity[kind] || !isModel(selection)) throw new Error('此窗口不支持该模型选择')
@@ -312,7 +379,7 @@ export function createPiNative(runtime: PiRuntime, team: ReturnType<typeof creat
     }
   }
   return {
-    activateTools(scope) {
+    activateTools(scope: PiNativeToolScope) {
       if (activated) return
       activated = true
       scope.tools.guard(({ agent, name }) => {
@@ -350,7 +417,10 @@ export function createPiNative(runtime: PiRuntime, team: ReturnType<typeof creat
     allowComparisonSource(id, allowed = true, selectedAt = Date.now(), implementationEnabled = false) {
       if (allowed) continuations.set(id, { selectedAt, implementationEnabled }); else continuations.delete(id)
     },
-    observe, readSessionReferences, validateBoundary,
+    observe, readSessionReferences,
+    worktreeDirectoriesWithoutSessionReferences,
+    async canDeleteWorktreeBranch(cwd) { return (await worktreeDirectoriesWithoutSessionReferences([cwd])).length > 0 },
+    async sessionExists(id) { return creations.has(id) || runtime.sessionExists(id) },
     async readActiveWorktreeReferences(cwd) {
       const active = new Set(runtime.activeWorktreeSessions(cwd))
       for (const {sessionId, cwd: sendingFrom} of nativePrompts.values()) {
@@ -366,8 +436,14 @@ export function createPiNative(runtime: PiRuntime, team: ReturnType<typeof creat
     },
     readEvents: async id => get(id).session.snapshotEvents(),
     readOwnEvents: async id => { const session = get(id).session; return session.snapshotEvents(session.inheritedEventCount) },
-    readDurableEvents: async id => { const session = get(id).session; runtime.flush(session); return session.snapshotEvents() },
-    async isCandidate(id) { try { return Boolean(identityOf(get(id))) } catch (error) { if (error?.code !== 'SESSION_QUERY_SESSION_NOT_FOUND') throw error; return false } },
+    readDurableEvents: async id => runtime.observe(id).events,
+    async isCandidate(id) {
+      try { return Boolean(identityOf(get(id))) }
+      catch (error) {
+        if (!hasErrorCode(error, 'SESSION_QUERY_SESSION_NOT_FOUND')) throw error
+        return false
+      }
+    },
     async setWorkbenchMemberArchived({ sessionId, runId, archived: value }) {
       if (!await this.isCandidate(sessionId)) return false
       const { agent, identity } = candidate(sessionId, true)
@@ -405,7 +481,7 @@ export function createPiNative(runtime: PiRuntime, team: ReturnType<typeof creat
       const selected = deliveryAgent(id, nativeSource).model.current()
       if (!isModel(selected)) return
       try { await runtime.requireSessionModel(selected, id) }
-      catch (error) { if (error?.code === 'session/model-unavailable') return; throw error }
+      catch (error) { if (hasErrorCode(error, 'session/model-unavailable')) return; throw error }
       return copyModel(selected)
     },
     async readLayoutModelSelection(id) {
@@ -429,7 +505,8 @@ export function createPiNative(runtime: PiRuntime, team: ReturnType<typeof creat
         const events = agent.session.snapshotEvents(agent.session.inheritedEventCount)
         if (pending) return pending
         if (events.some(event => event.type === 'user/message' && matches(event.data.message ?? event.data, input.requestId))) return { status: 'sent' }
-        if (events.some(event => event.type === 'agent/inbox/spliced' && event.data.inserted?.some(item => matches(item, input.requestId)))) return { status: 'timeout' }
+        if (events.some(event => event.type === 'agent/inbox/spliced' && Array.isArray(event.data.inserted) &&
+          event.data.inserted.some((item: unknown) => matches(item, input.requestId)))) return { status: 'timeout' }
         if (!agent.model.current()) throw new Error('请先在窗口选择模型')
         const content: Array<{ type: 'file'; receiptId: string } | { type: 'text'; text: string }> = (input.receipts ?? []).map(receiptId => ({ type: 'file', receiptId }))
         if (input.text.trim()) content.push({ type: 'text', text: input.text })

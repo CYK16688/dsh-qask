@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { chmod, lstat, mkdir, mkdtemp, readFile, readlink, realpath, rename, rm, symlink, writeFile } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
+import { chmod, lstat, mkdir, readFile, readlink, rename, rm, symlink, writeFile } from 'node:fs/promises'
 import { basename, dirname, join, relative } from 'node:path'
-import { test } from 'node:test'
+import { fixtureRoot, testWithWorkbenchData as test } from './fixtures/workbench-data.mjs'
+import { dshWorkbenchData } from '../lib/workbench-data.js'
 import {
   captureCommittedComparisonSnapshot, captureComparisonSnapshot, captureResultSnapshot, compareSnapshots, inspectSnapshotSource,
   materializeComparisonSnapshot, readComparisonSnapshot,
@@ -17,14 +17,7 @@ function git(cwd, ...args) {
 }
 
 async function repository(t) {
-  const fixture = await realpath(await mkdtemp(join(tmpdir(), 'dsh-comparison-snapshot-')))
-  const previous = process.env.DSH_HOME
-  process.env.DSH_HOME = join(fixture, 'dsh-home')
-  t.after(async () => {
-    if (previous === undefined) delete process.env.DSH_HOME
-    else process.env.DSH_HOME = previous
-    await rm(fixture, { recursive: true, force: true })
-  })
+  const fixture = fixtureRoot(t)
 
   const source = join(fixture, 'source')
   await mkdir(join(source, 'src'), { recursive: true })
@@ -205,11 +198,10 @@ test('result versions include route commits, renames, binary changes, and untrac
 
 test('blocks source overlaps, path traversal, external symlinks, submodules, and unresolved conflicts', async (t) => {
   const { source, fixture, head } = await repository(t)
-  const standardHome = process.env.DSH_HOME
-  process.env.DSH_HOME = join(source, 'overlap')
-  await assert.rejects(captureComparisonSnapshot(source), /storage overlaps/i)
-  await assert.rejects(lstat(process.env.DSH_HOME), { code: 'ENOENT' })
-  process.env.DSH_HOME = standardHome
+  const standardHome = join(fixture, 'dsh-home')
+  const overlappingHome = join(source, 'overlap')
+  await assert.rejects(dshWorkbenchData(overlappingHome).run(() => captureComparisonSnapshot(source)), /storage overlaps/i)
+  await assert.rejects(lstat(overlappingHome), { code: 'ENOENT' })
   await mkdir(standardHome)
   await symlink(source, join(standardHome, 'plugin-data'))
   await assert.rejects(captureComparisonSnapshot(source), /storage overlaps/i)
@@ -294,7 +286,7 @@ test('names independent routes using frozen settings and keeps historical restor
   const managed = await materializeComparisonSnapshot(snapshot, 'managed', {
     ...options, preferences: { ...options.preferences, location: 'managed' },
   })
-  assert.equal(dirname(dirname(managed.path)), join(process.env.DSH_HOME, 'plugin-data', 'dsh-multipane', 'comparison',
+  assert.equal(dirname(dirname(managed.path)), join(fixtureRoot(t), 'dsh-home', 'plugin-data', 'dsh-multipane', 'comparison',
     'routes', snapshot.id))
   assert.match(basename(dirname(managed.path)), /^source-检查-路径-/)
 })

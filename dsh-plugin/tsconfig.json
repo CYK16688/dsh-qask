@@ -8,10 +8,12 @@
     "module": "NodeNext",
     "moduleResolution": "NodeNext",
     "strict": true,
+    "noUnusedLocals": true,
     "jsx": "react-jsx",
     "outDir": "lib",
     "rootDir": "..",
     "noEmit": true,
+    "allowImportingTsExtensions": true,
     "typeRoots": [
       "./node_modules/@types"
     ]

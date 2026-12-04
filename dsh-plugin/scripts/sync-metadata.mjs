@@ -20,9 +20,12 @@ async function update(file, expected) {
   await writeFile(resolve(root, file), expected)
 }
 
-const { name, version, description } = await readJson(root, 'package.json')
+const { name, version, description, engines, dsh } = await readJson(root, 'package.json')
 if (typeof version !== 'string' || !version || typeof description !== 'string' || !description.trim() || /[\r\n]/.test(description)) {
   throw new Error('Expected a version and a single-line description in package.json')
+}
+if (typeof engines?.dsh !== 'string' || !engines.dsh.trim() || dsh?.manifestVersion !== 1) {
+  throw new Error('Expected a DSH engine range and manifest format version 1 in package.json')
 }
 
 const readme = await read(root, 'README.md')
@@ -36,9 +39,11 @@ if (zh.meta.description !== description) {
 }
 const updatedReadme = readme.replace(readmeIntro, (_, heading, _intro, spacing) => heading + description + spacing)
 if (updatedReadme !== readme) await update('README.md', updatedReadme)
-if (lock.version !== version || lock.packages[''].version !== version) {
+if (lock.version !== version || lock.packages[''].version !== version ||
+    lock.packages[''].engines?.node !== engines.node || lock.packages[''].engines?.dsh !== engines.dsh) {
   lock.version = version
   lock.packages[''].version = version
+  lock.packages[''].engines = engines
   await update('package-lock.json', json(lock))
 }
 
@@ -48,6 +53,8 @@ if (mode === '--check-distribution') {
   const publicZh = await readJson(distribution, 'locale/zh.json')
   const publicEn = await readJson(distribution, 'locale/en.json')
   if (manifest.name !== name || manifest.version !== version || manifest.description !== description ||
+      manifest.engines?.node !== engines.node || manifest.engines?.dsh !== engines.dsh ||
+      manifest.dsh?.manifestVersion !== dsh.manifestVersion ||
       readmeIntro.exec(publicReadme)?.[2] !== description ||
       publicZh.meta.description !== description || publicEn.meta.description !== en.meta.description) {
     throw new Error('Distribution metadata does not match the bundled dsh-plugin source')

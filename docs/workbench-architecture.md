@@ -12,15 +12,29 @@
 | `pi-plugin/theme.css` | Pi 独立颜色、字体、圆角、阴影 |
 | `workbench-adapters` | 旧构建、测试及模块路径的兼容入口，业务实现已移入 Pi 插件 |
 
-共享核心不导入任一宿主或 UI。`ComparisonService` 必须注入 `ComparisonNative` 与 `WorkbenchHostPort`；上下文和队列事件先由宿主适配为共同事件格式。共享工具只接收规范化的 sessionId、events、callId、子任务身份与取消信号，不访问 DSH 的服务容器。
+共享核心接收 `ComparisonNative`、`WorkbenchHostPort` 和已绑定数据目录的 `ComparisonStore`。宿主适配层负责工具注册，把原生会话、队列和模型事件转换为共享格式。共享工具接收 sessionId、events、callId、子任务身份与取消信号。
 
 共享 UI 使用 `--qask-*` 外观变量。DSH 注入自己的原生聊天组件，Pi 注入连接真实 Pi 会话的聊天组件；不要求 Pi 模仿 DSH 内部服务。网页 bridge 也是注入项，缺少嵌入能力时不假装已适配。
+
+## 运行时工具边界
+
+插件的运行时工具限于 Git 原生命令和当前宿主官方提供的原生工具、服务与界面。DSH、Pi 和后续适配的宿主都遵循这条规则。第三方插件、第三方 Git 客户端和其他外部应用均不作为用户完成操作的前提。
+
+分支、提交和工作树的状态以本地 Git 为准。工作台在宿主内把这些状态与窗口、会话和采纳决定对应起来，让用户查看差异、确认合入、分别选择要清理的工作树和本地分支，再进入下一轮。适配层探测官方可选能力，例如 DSH 的本地变更面板。宿主缺少展示能力时，工作台可以用 Git 提供的数据自行呈现。涉及写入或删除时，只有能核实权限、占用和归属才开放操作。
+
+Pi 的 `/qask` 入口使用 Pi SDK 的终端交互。DSH Desktop 提供原生网页承载。Pi 在 macOS 14 及以上使用两个插件随包提供的 WebKit 窗口。图形工作台只连接当前 Pi 实例的本地地址，AI 网站使用独立的窗口和数据域。两端使用同一个网页投递适配器。
+
+写入试做先探测当前系统能否建立隔离。macOS 使用 Seatbelt，Linux 使用插件自带的静态程序创建命名空间与系统调用过滤。系统策略拒绝时保留只读操作。进程锁和 Git 清理在 Linux 读取 `/proc`，在 macOS 使用随包的原生程序。发布包携带可执行文件和对应源代码。[Pi 平台支持](../pi-plugin/README.md)
 
 ## 数据兼容
 
 没有迁移或重新编号原会话/工作台。原 `state.json` 版本、run/session/request ID、继续执行引用、浏览器缓存 key 与 ownership record 保持兼容。历史 `dsh-multipane`、`dsh-turn` 字符串属于既有持久化协议，不表示运行时仍依赖 DSH。
 
-DSH 延续 DSH_HOME 数据路径；Pi 显式构造 `options.dataDir/plugin-data/dsh-multipane/comparisons` 的 Store，其他资源也在该 dataDir 作用域内。不能仅依赖异步 scope 来推断数据库位置。两个插件分别打包，安装后的运行文件无需查找仓库内另一插件的源码。
+每个宿主显式配置工作台状态、快照库和会话删除任务的目录。有旧版窗格数据的宿主可同时配置其读取位置。DSH 适配层从现有 `DSH_HOME` 解析历史路径，Pi 从自己的数据目录解析。同一个存储实例始终使用创建时配置的状态目录和快照库。低层快照操作需要所属宿主的数据作用域，缺少作用域会直接报错。
+
+两个插件分别打包，安装后的运行文件无需查找仓库内另一插件的源码。
+
+DSH 和 Pi 会协调同一数据目录的进程，将一次状态读写串行完成，并让快照回收等待正在访问快照的操作。最后一个快照引用从已保存状态中移除时，快照进入释放队列，重启后继续回收。旧版本遗下且没有释放记录的快照会保留。如果它后来被工作台重新引用，最后一次有记录的释放仍可将它加入队列。
 
 自动测试启动器强制隔离 DSH_HOME 和 QASK_WORKBENCH_DATA_DIR。目录隔离测试同时验证被保护目录原文件字节不变，历史兼容测试验证记录、ID 和未知字段保留。
 
@@ -28,13 +42,15 @@ DSH 延续 DSH_HOME 数据路径；Pi 显式构造 `options.dataDir/plugin-data/
 
 ```sh
 npm ci --prefix dsh-plugin
-npm test --prefix dsh-plugin
+npm run verify --prefix dsh-plugin
 npm ci --prefix pi-plugin
-npm test --prefix pi-plugin
+npm run verify --prefix pi-plugin
 node --test workbench-core/test/*.mjs workbench-ui/test/*.mjs
 ```
 
 DSH 产物是 `dsh-plugin/lib`，含共享 ESM chunks 与宿主原生 client bundle。Pi 产物是 `pi-plugin/dist`，插件入口 `pi-plugin/extension.mjs`；旧 `workbench-adapters/dist/pi` 仍输出兼容安装包。
+
+常规 CI 和发布共用的打包校验会先运行共享测试。依赖检查允许共享 UI 使用核心，核心只依赖自身和 Node 内置模块。主题检查自动发现有包清单的 `*-plugin` 目录。使用共享 UI 的宿主在根或 `src/` 提供一份 `theme.css`。仅使用核心的宿主可以提供自己的界面。
 
 共享功能变更应跑两端测试；宿主 SDK 改动先改该宿主 adapter。主题变更仅改本端 theme。每次升级必须再验证主线唤起、继承上下文、两模型广播、结果选择/带回、继续执行及重启恢复；mock provider 测试不能替代真实模型验收。
 
@@ -43,7 +59,8 @@ DSH 产物是 `dsh-plugin/lib`，含共享 ESM chunks 与宿主原生 client bun
 - Pi 已进入原生 steer 队列的单条消息不能可靠单独撤回；工作台排队阶段可取消，不将未确认取消标成成功。
 - 实施能力由真实沙箱探测和权限决定，不用提示词代替写入隔离。Pi Windows 等未验证能力不能宣称与 DSH 等同。
 - 测试“通过”需要可归属的真实退出码。`cd ... && node --test` 等组合命令仍保守标为报告结果；独立 `node --test` 才能确认为本轮复测。
-- 新宿主至少要实现会话恢复/上下文边界、模型选择、队列投递、子任务汇总、权限、结果事件和继续执行的契约，不能仅实现聊天 HTTP 接口。
+- 新宿主在自己的 `<name>-plugin/` 接入会话恢复、上下文边界、模型选择、队列投递、子任务汇总、权限、结果事件和继续执行。实测至少覆盖消息取消结果、事件顺序和结果归属，以及持久化后重启恢复。
+- 工作树清理、多轮采纳、从已有结果续聊、合入后的主线接续和新一轮广播的工作树隔离是独立的宿主策略。适配层按实际支持声明，UI 和服务端使用一致的策略。
 
 ## 2026-11-12 实际验收
 

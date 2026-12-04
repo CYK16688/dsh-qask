@@ -1,7 +1,28 @@
-import type { ComparisonNativeEvent } from './host.js'
+import type { PersistedEvent } from './broadcast-results.js'
+
 type Target = 'next-turn' | 'next-step'
 type PendingMessage = { id: string; source?: { kind?: string; rpcId?: string } }
 type Inbox = Record<Target, PendingMessage[]>
+
+/** Payloads required when an adapter emits events that determine a safe continuation. */
+interface BoundaryEventPayloads {
+  'turn/start': { turn: number }
+  'turn/end': { turn: number; reason: { kind: string } }
+  'step/start': { turn: number; step: number }
+  'step/end': { turn: number; step: number }
+  'agent/inbox/spliced': { target: Target; start: number; removedCount?: number; inserted: PendingMessage[] }
+}
+
+/** Full history is zero-based and contiguous. Own-event slices retain their original sequence. */
+export type ComparisonNativeEvent<Type extends string = string> = {
+  type: Type
+  seq: number
+  time: number
+  data: NonNullable<PersistedEvent['data']> & Record<string, any> &
+    (Type extends keyof BoundaryEventPayloads ? BoundaryEventPayloads[Type] : unknown)
+  surfaceOp?: 'append' | { op: 'replace'; startSeq: number; endSeq: number }
+  ignorable?: true
+}
 
 function foldInbox(events: readonly ComparisonNativeEvent[]): Inbox {
   const inbox: Inbox = { 'next-turn': [], 'next-step': [] }
@@ -25,7 +46,9 @@ function foldInbox(events: readonly ComparisonNativeEvent[]): Inbox {
   return inbox
 }
 
-function hasPending(inbox: Inbox) {
+/** Replays the two normalized queues. Malformed history cannot authorize continuation. */
+export function hasPendingNativeInput(events: readonly ComparisonNativeEvent[]): boolean {
+  const inbox = foldInbox(events)
   return inbox['next-turn'].length > 0 || inbox['next-step'].length > 0
 }
 
@@ -85,7 +108,7 @@ export function validateBoundary(events: readonly ComparisonNativeEvent[], atSeq
   }
   if (turn !== undefined || step !== undefined) throw new Error('共同起点包含未结束的轮次')
   if (pending.size > 0) throw new Error('共同起点缺少工具调用结果')
-  if (hasPending(foldInbox(prefix))) throw new Error('共同起点仍有待发或引导消息，请先处理 宿主队列')
+  if (hasPendingNativeInput(prefix)) throw new Error('共同起点仍有待发或引导消息，请先处理 宿主队列')
 }
 
 export function latestSafeBoundary(events: readonly ComparisonNativeEvent[]): number | null {

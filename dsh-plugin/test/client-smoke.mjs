@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { readFile } from 'node:fs/promises'
 import { runInNewContext } from 'node:vm'
+import { test } from 'node:test'
 import { browserLink } from '../lib/adapters.js'
 
 const source = await readFile(new URL('../lib/dsh-client.js', import.meta.url), 'utf8')
@@ -29,12 +30,13 @@ function instantiateClient(React, globals = {}) {
   return { plugin, dependencies }
 }
 
-export async function loadClient(React, globals = {}, layout = {}, context = {}, { sidebarLabel = '请外援' } = {}) {
+export async function loadClient(React, globals = {}, layout = {}, context = {},
+  { sidebarLabel = '请外援', strictWorkspaceAccess = false } = {}) {
   const { plugin, dependencies } = instantiateClient(React, globals)
   const { SIDEBAR_SLOT, SLOT } = plugin
   const slots = new Map()
   const panels = new Map()
-  plugin.apply({ layout, sessions: {}, ...context, slots: {
+  const ctx = { layout, sessions: {}, ...context, slots: {
     inject(slot, register) {
       const dispose = register()
       assert.ok([...slots.values()].some(({ spec }) => spec.name === slot))
@@ -52,9 +54,17 @@ export async function loadClient(React, globals = {}, layout = {}, context = {},
     entriesOfSlot(name) {
       return [...slots.values()].filter(({ spec }) => spec.name === name).map(({ spec }) => ({ options: spec }))
     },
-  } })
+  } }
+  if (strictWorkspaceAccess) assert.ok(plugin.inject.includes('workspaces'), 'Cordis must wait for the workspace provider')
+  plugin.apply(strictWorkspaceAccess ? new Proxy(ctx, {
+    get(target, key, receiver) {
+      if (key === 'workspaces') throw new Error('cannot get property "workspaces" without inject')
+      return Reflect.get(target, key, receiver)
+    },
+  }) : ctx)
   assert.deepEqual(dependencies, ['react', '@deepseek-ai/dsh-client-ui-primitives'])
-  const sidebar = [...slots.values()].find(({ spec }) => spec.name === SIDEBAR_SLOT)
+  const sidebarEntries = [...slots.values()].filter(({ spec }) => spec.name === SIDEBAR_SLOT)
+  const [sidebar] = sidebarEntries
   const sessionMenu = slots.get('sidebar.workspaces.session.menu.item:multipane.open-workbench')?.component
   const deleteMenu = slots.get('sidebar.workspaces.session.menu.item:multipane.delete-session')?.component
   assert.deepEqual([...panels.keys()], [sidebar.spec.id, 'multipane-web'])
@@ -68,10 +78,187 @@ export async function loadClient(React, globals = {}, layout = {}, context = {},
     assert.equal(typeof component, 'function')
   }
   assert.equal(typeof sidebar.component, 'function')
-  return { panels, panelId: sidebar.spec.id, sessionMenu, deleteMenu, sidebarLabel: sidebar.spec.label, parseReply: plugin.parseReply }
+  return { panels, panelId: sidebar.spec.id, sessionMenu, deleteMenu, sidebarLabel: sidebar.spec.label,
+    sidebarEntries: sidebarEntries.map(({spec}) => ({id: spec.id, label: spec.label()})), parseReply: plugin.parseReply }
 }
 
 if (process.argv[1] === new URL(import.meta.url).pathname) {
+  test('web chat opens from the workspace menu without adding a second plugin sidebar entry', async t => {
+    const React = {
+      createElement: (type, props, ...children) => ({type, props, children}),
+      useState: initial => [typeof initial === 'function' ? initial() : initial, () => {}],
+      useEffect() {},
+      useRef: value => ({current: value}),
+    }
+    const browser = {acquire() {}, release() {}, onOpenRequested() {}}
+    for (const [bridge, capable] of [[undefined, false], [{acquire() {}}, false], [browser, true]]) {
+      let panelId = 'existing-panel', update, workspaceMenu
+      const selected = []
+      const layout = {
+        panelInfo: {getSnapshot: () => ({activePanelId: panelId}), subscribe: listener => { update = listener; return () => {} }},
+        selectPanel(id) { selected.push(id); panelId = id; update?.() },
+      }
+      const client = await loadClient(React, {
+        dshDesktop: {browser: bridge},
+        fetch: () => assert.fail('opening the web panel must not open a project or a workbench'),
+      }, layout, {
+        effect(callback, label) {
+          if (label === 'multipane: panel selection') t.after(callback())
+        },
+        inject(keys, callback) {
+          if (!keys.includes('contextMenus')) return
+          callback({
+            get: () => ({register(spec) {
+              if (spec.target === 'workspace') workspaceMenu = spec
+              return () => {}
+            }}),
+            effect(register) { t.after(register()) },
+          })
+        },
+      })
+      assert.deepEqual(client.sidebarEntries.map(entry => entry.id), ['multipane'])
+      const action = workspaceMenu.resolve({path: '/workspace'}).find(entry => entry.id === 'web')
+      assert.equal(action?.label === '网页对话', capable)
+      assert.equal(typeof client.panels.get(client.panelId)({}).props.onWeb === 'function', capable)
+      if (action) action.run()
+      else layout.selectPanel('multipane-web')
+      const web = client.panels.get('multipane-web')()
+      assert.equal(web.props.standalone, true)
+      if (!capable) {
+        const rendered = web.type(web.props)
+        assert.equal(rendered.children.length, 1)
+        assert.deepEqual(Array.from(rendered.children[0].children[0].children), ['此宿主未提供内嵌浏览器'])
+      }
+      web.props.onBack()
+      assert.deepEqual(selected, ['multipane-web', 'existing-panel'])
+    }
+  })
+
+  test('first activation registers the workbench when an optional service read returns undefined', async () => {
+    let mounted = 0
+    let dispose
+    const { panels, panelId } = await loadClient({ createElement() {} }, { document: { body: {} } }, {}, {
+      get: () => undefined,
+      effect(register, label) {
+        if (label !== 'multipane: project workbench rows') return
+        mounted++
+        dispose = register()
+      },
+    }, { strictWorkspaceAccess: true })
+    assert.equal(mounted, 1)
+    assert.ok(panels.has(panelId))
+    assert.equal(typeof dispose, 'function')
+    dispose()
+  })
+
+  test('follows the native selection while the previous and next main views are both retained', async t => {
+    const retained = new Set()
+    const requests = []
+    const sessionListeners = new Set()
+    const selectionListeners = new Set()
+    let selected = 'old'
+    const workspace = { selection: {
+      getSnapshot: () => selected ? {sessionId: selected} : {},
+      subscribe(listener) {
+        selectionListeners.add(listener)
+        return () => selectionListeners.delete(listener)
+      },
+    } }
+    const client = await loadClient({
+      createElement: (type, props) => ({type, props}),
+      useState: initial => [typeof initial === 'function' ? initial() : initial],
+      useEffect() {},
+    }, {
+      AbortController,
+      setTimeout() { return 1 },
+      clearTimeout() {},
+      setInterval() { return 1 },
+      clearInterval() {},
+      async fetch(url, {body}) {
+        assert.equal(url, '/multipane/api/comparison.notifications')
+        requests.push(JSON.parse(body).sourceSessionId)
+        return {status: 200, text: async () => '{"ok":true,"value":{}}'}
+      },
+    }, {
+      panelInfo: {getSnapshot: () => ({activePanelId: null})},
+    }, {
+      sessions: {list: {
+        getSnapshot: () => ({byId: {
+          old: {retainedBy: {mainView: Number(retained.has('old'))}},
+          next: {retainedBy: {mainView: Number(retained.has('next'))}},
+        }}),
+        subscribe(listener) {
+          sessionListeners.add(listener)
+          return () => sessionListeners.delete(listener)
+        },
+      }},
+      get: name => name === 'uiWorkspace' ? workspace : undefined,
+      inject(names, callback) {
+        if (names.includes('uiWorkspace')) callback({
+          get: () => workspace,
+          effect: register => { t.after(register()) },
+        })
+      },
+      effect(register, label) {
+        if (label === 'multipane: comparison notifications') t.after(register())
+      },
+    })
+    const workbench = client.panels.get(client.panelId)
+    await new Promise(setImmediate)
+    assert.deepEqual(requests, [], 'persisted selection alone is not a mounted session')
+    // Origin capture may trust the persisted selection while the conversation
+    // owns the main panel; polling must keep requiring a retained view.
+    assert.equal(workbench({sessionId: 'old'}).props.intent.contextSessionId, 'old',
+      'the origin capture uses the persisted selection before the view is retained')
+
+    retained.add('old')
+    sessionListeners.forEach(listener => listener())
+    await new Promise(setImmediate)
+    assert.deepEqual(requests, ['old'])
+
+    // rc.5 retains the next view, updates uiWorkspace.selection, then releases the old view.
+    retained.add('next')
+    sessionListeners.forEach(listener => listener())
+    selected = 'next'
+    selectionListeners.forEach(listener => listener())
+    assert.equal(workbench({sessionId: 'old'}).props.intent.contextSessionId, 'next')
+    await new Promise(setImmediate)
+    assert.deepEqual(requests, ['old', 'next'])
+
+    selected = undefined
+    selectionListeners.forEach(listener => listener())
+    assert.equal(workbench({sessionId: 'old'}).props.intent.contextSessionId, undefined)
+    await new Promise(setImmediate)
+    assert.deepEqual(requests, ['old', 'next'])
+  })
+
+  test('closing a standalone workbench restores the native session selected during startup', async () => {
+    let selected = 'original'
+    const opened = []
+    const workspace = {
+      selection: {getSnapshot: () => ({sessionId: selected})},
+      openSession(id) { opened.push(id); selected = id },
+    }
+    const {panels, panelId} = await loadClient({
+      createElement: (type, props) => ({type, props}),
+      useState: initial => [typeof initial === 'function' ? initial() : initial],
+      useEffect() {},
+    }, {}, {
+      panelInfo: {getSnapshot: () => ({activePanelId: null})},
+      beginNavigation: () => new AbortController().signal,
+      selectPanel() {},
+    }, {
+      sessions: {list: {getSnapshot: () => ({byId: {}})}},
+      get: name => name === 'uiWorkspace' ? workspace : name === 'sidebarRight' ? {mounted: {}} : undefined,
+    })
+    panels.get(panelId)({}).props.onStandalone('/fixture/project')
+    const workbench = panels.get('conversation')({})
+    workbench.props.onOpenSession('candidate')
+    workbench.props.onExit()
+    assert.deepEqual(opened, ['candidate', 'original'])
+    assert.equal(panels.has('conversation'), false)
+  })
+
   let state, effect, selectedPanel, openedSession
   let requestedSession
   let includePending
@@ -171,7 +358,7 @@ if (process.argv[1] === new URL(import.meta.url).pathname) {
         run: {id: 'from-tool', phase, sourceSessionId: 'source', createdAt: new Date(Date.now() + 1000).toISOString()}}})}
     },
   }, {panelInfo: {getSnapshot: () => ({activePanelId: noticePanel})}, selectPanel: (id) => { noticePanel = id }}, {
-    sessions: {list: {getSnapshot: () => ({current: 'source'})}},
+    sessions: {list: {getSnapshot: () => ({byId: {source: {retainedBy: {mainView: 1}}}})}},
     effect(callback, label) { if (label === 'multipane: comparison notifications') callback() },
   })
   await new Promise(setImmediate)
@@ -274,8 +461,11 @@ if (process.argv[1] === new URL(import.meta.url).pathname) {
         }
         value = {title: '原生会话', directories: [previewCount === 2 ? '/tmp/native' : '/tmp/refreshed'],
           workbenches: [], token: 'token-' + previewCount}
+        if (previewCount === 4) value = {title: '', directories: [], workbenches: [], token: 'token-4', pending: true}
       } else if (payload.token === 'token-2') {
         return {status: 409, text: async () => JSON.stringify({ok: false, error: {code: 'stale', message: '删除确认已过期。'}})}
+      } else if (payload.token === 'token-3') {
+        return {status: 409, text: async () => JSON.stringify({ok: false, error: {code: 'pending', message: '删除尚未完成，请重新核对后再试。'}})}
       }
       return {status: 200, text: async () => JSON.stringify({ok: true, value})}
     },
@@ -319,12 +509,22 @@ if (process.argv[1] === new URL(import.meta.url).pathname) {
   assert.match(dialog.textContent, /\/tmp\/refreshed/)
   confirmation.click()
   await new Promise(setImmediate)
+  assert.equal(nativeDocument.activeElement, retryPreview())
+  retryPreview().click()
+  await new Promise(setImmediate)
+  assert.equal(confirmation.textContent, '继续永久删除')
+  assert.equal(confirmation.disabled, false)
+  assert.match(dialog.textContent, /此会话已确认删除。继续完成剩余步骤。/)
+  confirmation.click()
+  await new Promise(setImmediate)
   assert.deepEqual(deleted, [
     {url: '/multipane/api/native.session.delete.preview', payload: {sessionId: 'ordinary'}},
     {url: '/multipane/api/native.session.delete.preview', payload: {sessionId: 'ordinary'}},
     {url: '/multipane/api/native.session.delete', payload: {sessionId: 'ordinary', token: 'token-2'}},
     {url: '/multipane/api/native.session.delete.preview', payload: {sessionId: 'ordinary'}},
     {url: '/multipane/api/native.session.delete', payload: {sessionId: 'ordinary', token: 'token-3'}},
+    {url: '/multipane/api/native.session.delete.preview', payload: {sessionId: 'ordinary'}},
+    {url: '/multipane/api/native.session.delete', payload: {sessionId: 'ordinary', token: 'token-4'}},
   ])
   assert.deepEqual(body.children, [trigger], 'a removed session closes the dialog')
   assert.equal(nativeDocument.activeElement, trigger, 'closing restores focus to its trigger')
@@ -504,9 +704,11 @@ if (process.argv[1] === new URL(import.meta.url).pathname) {
       panelChanged?.()
     },
   }, {
-    sessions: {list: {getSnapshot: () => ({current: activeNativeSessionId, byId: {
-      'archive-exclusive': {updatedAt: memberUpdatedAt, running: sessionRunning},
-      'archive-pinned': {updatedAt: memberUpdatedAt + 3_600_000, blank: true},
+    sessions: {list: {getSnapshot: () => ({byId: {
+      'archive-exclusive': {updatedAt: memberUpdatedAt, running: sessionRunning,
+        retainedBy: {mainView: Number(activeNativeSessionId === 'archive-exclusive')}},
+      'archive-pinned': {updatedAt: memberUpdatedAt + 3_600_000, blank: true,
+        retainedBy: {mainView: Number(activeNativeSessionId === 'archive-pinned')}},
     }, projectionsBySession: {
       'archive-exclusive': {values: {subagentCatalog: [{id: 'child'}]}},
       'archive-source': {values: {subagentCatalog: [{id: 'child'}]}},

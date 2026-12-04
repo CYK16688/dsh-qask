@@ -1,42 +1,35 @@
 /** DSH compatibility entry. Workflows live in the host-independent core. */
 import { ComparisonService as SharedComparisonService } from '../../workbench-core/src/comparison.js'
-import { dirname } from 'node:path'
-import { testCommand } from '../../workbench-core/src/broadcast-results.js'
+import { pendingCheckoutTest } from '../../workbench-core/src/merge-test-checkout.js'
 import type { WorkbenchHostPort } from '../../workbench-core/src/host.js'
 import { createComparisonNative, comparisonAdapterSetting } from './comparison-native.js'
+import { optionalDshService } from './optional-host-service.js'
+import { ComparisonStore } from './comparison-store.js'
 export { ComparisonError } from '../../workbench-core/src/comparison.js'
 
 export class ComparisonService extends SharedComparisonService {
   declare readonly native: ReturnType<typeof createComparisonNative>
   readonly workbenchSessionDeletion: ReturnType<typeof createComparisonNative>['workbenchSessionDeletion']
 
-  constructor(readonly ctx: any, options: Omit<ConstructorParameters<typeof SharedComparisonService>[1], 'native'> & {
+  constructor(readonly ctx: any, options: Omit<ConstructorParameters<typeof SharedComparisonService>[1], 'native' | 'store'> & {
     native?: ReturnType<typeof createComparisonNative>
+    store?: SharedComparisonService['store']
     directWorktreeCleanupOnly?: boolean
+    adoption?: WorkbenchHostPort['adoption']
   }) {
-    const service = (name: string) => ctx.get?.(name) ?? ctx[name]
+    const service = (name: string) => optionalDshService(ctx, name)
+    const store = options.store ?? new ComparisonStore(undefined, { coordinateProcesses: true })
     let instance: SharedComparisonService
     const native = options.native ?? createComparisonNative(ctx, async ({sessionId, runId}) => {
       const run = (await instance.store.read()).runs.find(item => item.id === runId)
       const route = run?.routes.find(item => item.sessionId === sessionId || item.priorAttempts?.some(attempt => attempt.sessionId === sessionId))
       return route && {instruction: route.instruction, testCommand: run!.testCommand}
-    }, undefined, async (cwd, command) => {
-      const targets = await instance.store.readMergeTestTargets()
-      let path = cwd
-      while (targets.size) {
-        const commands = targets.get(path)
-        if (commands?.has(command) || (commands?.has('') && testCommand({name: 'bash', arguments: {command}})?.standalone)) return true
-        const parent = dirname(path)
-        if (parent === path) break
-        path = parent
-      }
-      return false
-    })
+    }, undefined, async (cwd, command) => pendingCheckoutTest(await instance.store.readMergeTestTargets(), cwd, command))
     const host: WorkbenchHostPort = {
       enableSnapshotCleanup: true,
       validateWorkbenchGitBeforeCreation: true,
       subscribeSessionEvents: listener => ctx.on?.('session/event', (session: any, event: any) => {
-        if (typeof session?.header?.id === 'string') listener(session.header.id, event)
+        if (typeof session?.header?.id === 'string') store.data.run(() => listener(session.header.id, event))
       }),
       listProjects: () => service('workspaceRegistry')?.list?.() ?? [],
       archivedSessionIds: () => service('workspaceRegistry')?.archivedSessionIds,
@@ -47,8 +40,9 @@ export class ComparisonService extends SharedComparisonService {
       get workspaceChanges() { return service('workspaceChanges') },
       get requiresTrialSandbox() { return comparisonAdapterSetting(ctx, 'comparisonNativeTrialSandbox') === true },
       directWorktreeCleanupOnly: options.directWorktreeCleanupOnly,
+      adoption: options.adoption,
     }
-    super(host, {...options, native})
+    super(host, {...options, store, native})
     instance = this
     this.workbenchSessionDeletion = native.workbenchSessionDeletion
   }

@@ -8,7 +8,7 @@ const repository = join(plugin, '..')
 const source = join(plugin, 'release-source')
 const notices = ['LICENSE', 'NOTICE', 'COMMERCIAL-LICENSE.md']
 const inputs = {
-  'pi-plugin': ['package.json', 'package-lock.json', 'build.mjs', 'extension.mjs', 'README.md', 'theme.css', 'scripts', 'src', 'test'],
+  'pi-plugin': ['package.json', 'package-lock.json', 'tsconfig.json', 'build.mjs', 'extension.mjs', 'README.md', 'theme.css', 'scripts', 'src', 'test'],
   'workbench-core': ['package.json', 'src', 'test'],
   'workbench-ui': ['package.json', 'src', 'test'],
 }

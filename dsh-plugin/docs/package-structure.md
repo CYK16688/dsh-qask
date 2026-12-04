@@ -12,21 +12,20 @@ DSH 插件以 **cordis 包**形式安装：安装器只发布 `package.json`、`
 ## 本仓库的包图
 
 ```
-Qask/
+qask-plugins/
 ├─ dsh-plugin/          ← DSH 插件包（宿主 + 客户端），发布 lib/
 ├─ pi-plugin/           ← Pi 插件包，复用同一批共享包
-├─ workbench-core/      ← 共享：工作流/持久化/原生桥接（无 UI）
+├─ workbench-core/      ← 共享：工作流、数据模型和宿主契约
 ├─ workbench-ui/        ← 共享：组件/布局（注入宿主能力）
-└─ workbench-adapters/  ← 共享：平台适配
+└─ workbench-adapters/  ← 旧 Pi 构建和导入的兼容入口
 ```
 
-dsh-plugin 与 pi-plugin 通过 `src/` 里的 re-export（`export * from '../../workbench-core/src/...'`）
-消费三个共享包。**这是有意的单仓多包结构**，不是冗余：两个插件共用同一套对比/工作树/持久化逻辑。
+两个插件在构建时引用 `workbench-core/` 和 `workbench-ui/`。宿主服务、主题和安装入口由各自的插件维护。
 
 ## 对官方规范的两点落实
 
 1. **自包含测试**：`npm test` 使用 `dsh-plugin/scripts/test-isolated.mjs`（随包附带），在隔离的 `DSH_HOME` 里跑，
-   不再依赖工作区外的 `../tools`。这样单独检出 `dsh-plugin` 也能构建与自测。
+   源码构建和自测使用仓库中的两个共享目录。发布包的 `release-source/` 附带同一布局。
 2. **发布自包含**：`npm run build` 用 esbuild bundle`splitting` 把共享包打进 `lib/` 与 `lib/shared/`，
    安装快照无需携带共享包源码即可运行。
 

@@ -180,6 +180,89 @@ test('packaged host opens a layout, remembers its models and restores a broadcas
   assert.ok(nextContext.includes(JSON.stringify({requestId: records[0].data.requestId,
     cwd: records[0].data.cwd, result: records[0].data.text})),
     'the real Pi SDK request must include the persisted adopted context: ' + nextContext)
+
+  await t.test('two Git rounds keep each Pi conversation, resume after restart and accept a different window', async () => {
+    const project = join(tmp, 'git-project')
+    await mkdir(project)
+    const git = (cwd, ...args) => execFileSync('git', ['-C', cwd, ...args], {encoding: 'utf8', stdio: 'pipe'}).trim()
+    git(project, 'init', '-q', '-b', 'main')
+    git(project, 'config', 'user.name', 'Qask Test')
+    git(project, 'config', 'user.email', 'qask@example.invalid')
+    await writeFile(join(project, 'base.txt'), 'initial\n')
+    git(project, 'add', 'base.txt')
+    git(project, 'commit', '-qm', 'initial')
+    const opened = await core('standalone.open', {cwd: project, layout: 'dual', nativeWorkbench: true,
+      requireGitChoice: true, clientRequestId: 'git-rounds'})
+    const get = () => core('get', {runId: opened.id})
+    const ready = await until(get, run => run.phase === 'ready' && run.routes.every(route => route.cwd))
+    const prompts = ['独立的甲窗口记忆', '独立的乙窗口记忆']
+    for (const [i, route] of ready.routes.entries()) {
+      assert.notEqual(route.cwd, project)
+      const filename = 'round-' + i + '.txt'
+      await writeFile(join(route.cwd, filename), prompts[i])
+      git(route.cwd, 'add', filename)
+      git(route.cwd, 'commit', '-qm', filename)
+      await core('layout.model.select', {sessionId: route.sessionId, selection: model})
+      await core('followup', {runId: opened.id, routeIds: [route.id], text: prompts[i], mode: 'queue', clientRequestId: filename})
+    }
+    const first = await until(get, run => run.routes.every(route => route.result?.replies.includes('独立回复')))
+    const select = (route, expectedDecisionId) => ({runId: opened.id, routeId: route.id, resultId: route.result.id,
+      continueCurrent: true, expectedDecisionId})
+    const [a, b] = first.routes
+    const firstDecision = (await core('select', select(a, null))).run.selection.decisionId
+    const stale = await (await (await client()).post('multipane/api/comparison.select', select(b, firstDecision))).json()
+    assert.equal(stale.error?.code, 'comparison-old-result')
+    const round = {runId: opened.id, decisionId: firstDecision}
+    assert.equal((await core('round.progress', round)).readyCount, 0)
+    const prepared = await core('round.prepare', round)
+    const chosenHead = git(a.cwd, 'rev-parse', 'HEAD')
+    assert.equal(prepared.adoptionRound.baseCommit, chosenHead)
+    assert.equal(prepared.adoptionRound.ready, true)
+    for (const [i, route] of prepared.routes.entries()) {
+      assert.notEqual(route.cwd, first.routes[i].cwd)
+      assert.notEqual(route.sessionId, first.routes[i].sessionId)
+      assert.equal(git(route.cwd, 'rev-parse', 'HEAD'), chosenHead)
+      assert.equal(git(route.cwd, 'ls-files', 'round-1.txt'), '')
+      assert.match(JSON.stringify((await api('api/session/get', {sessionId: route.sessionId})).events), new RegExp(prompts[i]))
+    }
+    assert.notEqual(prepared.routes[0].branch, prepared.routes[1].branch)
+    assert.equal(git(b.cwd, 'ls-files', 'round-1.txt'), 'round-1.txt')
+    const worktrees = git(project, 'worktree', 'list', '--porcelain')
+    await host.close()
+    host = await startWorkbench(options)
+    api = (await client()).api
+    assert.deepEqual((await core('round.prepare', round)).adoptionRound, prepared.adoptionRound)
+    assert.equal((await core('round.progress', round)).readyCount, 2)
+    assert.equal(git(project, 'worktree', 'list', '--porcelain'), worktrees)
+    const nextPrompt = '按各自窗口讨论过的内容继续'
+    const before = calls.length
+    await core('followup', {runId: opened.id, roundDecisionId: firstDecision, routeIds: prepared.adoptionRound.routeIds,
+      text: nextPrompt, mode: 'queue', clientRequestId: 'second-round-question'})
+    const second = await until(get, run => run.routes.every((route, i) => route.result?.replies.includes('独立回复') &&
+      route.result.id !== first.routes[i].result.id))
+    const requests = calls.slice(before).map(call => JSON.stringify(call.messages.filter(row => row.role === 'user')))
+    assert.equal(requests.length, 2)
+    for (const [i, prompt] of prompts.entries()) {
+      assert.ok(requests.some(request => request.includes(nextPrompt) && request.includes(prompt) && !request.includes(prompts[1 - i])),
+        'the real Pi SDK should receive just this window’s prior conversation')
+    }
+    const alternatives = await core('adoption.cleanup.preview', {runId: opened.id, routeId: b.id})
+    assert.equal(alternatives.items.find(item => item.path === second.routes[0].cwd)?.canRemove, false,
+      'the previously selected conversation remains protected until the new decision is recorded')
+    const switched = (await core('select', select(second.routes[1], firstDecision))).run
+    assert.notEqual(switched.selection.decisionId, firstDecision)
+    assert.equal(switched.selection.routeId, b.id)
+    assert.equal(switched.selectionHistory.at(-1).decisionId, firstDecision)
+    const scope = {runId: opened.id, routeId: b.id, decisionId: switched.selection.decisionId}
+    const rechecked = await core('adoption.cleanup.preview', {...scope, routeIds: [a.id]})
+    const other = rechecked.items.find(item => item.routeId === a.id && item.path === second.routes[0].cwd)
+    assert.equal(other?.canRemove, true, other?.reason)
+    const cleaned = await core('adoption.cleanup.apply', {...scope, recheck: true,
+      items: [{routeId: a.id, fingerprint: other.fingerprint}]})
+    assert.equal(cleaned.results[0].directoryRemoved, true, cleaned.results[0].reason)
+    assert.ok(!cleaned.results[0].branchDeleted)
+    assert.equal(git(project, 'rev-parse', 'refs/heads/' + other.branch), chosenHead)
+  })
 })
 
 test('Pi lists the original project of workbench sessions and keeps ordinary linked checkout projects', async (t) => {

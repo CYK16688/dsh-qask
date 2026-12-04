@@ -1,5 +1,6 @@
 import type { BroadcastCatalogs } from './broadcast-suggestions.js'
 import { installNativeWorktreeSkills } from './native-worktree-input.js'
+import { createNativeSidebarLink } from './native-sidebar-link.js'
 
 const G: any = globalThis
 
@@ -63,7 +64,7 @@ export function createNativeWorkspaceClient(ctx: any) {
     }
   }
   async function registerProjectDirectory(path: string): Promise<string> {
-    const workspaces = ctx.get?.('workspaces') ?? ctx.workspaces
+    const workspaces = ctx.get?.('workspaces')
     if (typeof workspaces?.create !== 'function') throw new Error('当前 DSH 无法添加项目。')
     const workspace = await workspaces.create({path})
     if (typeof workspace?.path !== 'string' || !workspace.path) throw new Error('DSH 未返回项目目录，请重试。')
@@ -84,29 +85,20 @@ export function createNativeWorkspaceClient(ctx: any) {
     }
   }
 
+  const changesSidebar = createNativeSidebarLink(ctx, openNativeSession)
+  ctx.effect?.(() => changesSidebar.cancel, 'multipane: workspace changes sidebar')
+
   function canReviewWorkspaceChanges(): boolean {
     const sidebar = ctx.get?.('sidebarRight')
-    return typeof sidebar?.openResource === 'function' && typeof sidebar?.mounted?.subscribe === 'function' &&
+    return canOpenSession() && typeof sidebar?.openResource === 'function' && typeof sidebar?.mounted?.getSnapshot === 'function' &&
       Boolean(ctx.get?.('sidebarRightTabs')?.get?.('forge-changes'))
   }
 
   function reviewWorkspaceChanges(sessionId: string): boolean {
     if (!canReviewWorkspaceChanges()) return false
     const sidebar = ctx.get('sidebarRight')
-    let release: (() => void) | undefined
-    let timer: ReturnType<typeof setTimeout> | undefined
-    const stop = () => { release?.(); clearTimeout(timer) }
-    const open = () => {
-      if (sidebar.mounted.getSnapshot() !== sessionId) return
-      stop()
-      try { sidebar.openResource(`dsh-resource://forge-changes/${encodeURIComponent(sessionId)}/local`) }
-      catch { /* The native session remains open if its review tab is unavailable. */ }
-    }
-    release = sidebar.mounted.subscribe(() => queueMicrotask(open))
-    timer = setTimeout(stop, 3_000)
-    if (!openNativeSession(sessionId)) { stop(); return false }
-    open()
-    return true
+    return changesSidebar.afterSelection(sessionId,
+      () => sidebar.openResource(`dsh-resource://forge-changes/${encodeURIComponent(sessionId)}/local`), true)
   }
 
   return {

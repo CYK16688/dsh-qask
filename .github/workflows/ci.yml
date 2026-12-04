@@ -34,6 +34,9 @@ jobs:
         run: |
           bash .github/scripts/verify-linux-package.sh "$PLUGIN" "$RUNNER_TEMP/packages"
           echo "filename=$(basename "$RUNNER_TEMP"/packages/*.tgz)" >> "$GITHUB_OUTPUT"
+      - name: Exercise seven offline website fixtures
+        if: matrix.plugin == 'dsh-plugin'
+        run: node dsh-plugin/scripts/test-web-fixtures.mjs "$(command -v google-chrome)"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: ${{ steps.pack.outputs.filename }}
@@ -70,3 +73,4 @@ jobs:
       - run: npm run build
       - run: npm run test:portability
       - run: node scripts/test-isolated.mjs test/client-smoke.mjs test/comparison-client.mjs test/comparison-git-status.mjs test/english-locale.mjs
+      - run: node --test --test-name-pattern="resolves the Windows bundled CLI" test/install-desktop.mjs

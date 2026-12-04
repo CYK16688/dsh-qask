@@ -1,10 +1,12 @@
+import { qaskNativeDarwinPath } from '../../workbench-core/src/native-runtime.ts'
 import { spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { lstat, mkdir, mkdtemp, opendir, readFile, readlink, realpath, rm, writeFile } from 'node:fs/promises'
+import { fileURLToPath } from 'node:url'
 import { dirname, isAbsolute, join, parse, relative, resolve, sep } from 'node:path'
 import { constants as osConstants, tmpdir } from 'node:os'
 import {
-  createBashToolDefinition, createEditToolDefinition, createWriteToolDefinition,
+  createBashToolDefinition, createEditToolDefinition, createWriteToolDefinition, defineTool,
 } from '@earendil-works/pi-coding-agent'
 
 type WriteTool = 'write' | 'edit' | 'bash'
@@ -70,7 +72,6 @@ export function createWorkspaceApprovalBroker({ timeoutMs = 120_000 } = {}) {
 
 const metadataName = /^\.git$/i
 const maxOutput = 8 * 1024 * 1024
-const bubblewrap = '/usr/bin/bwrap'
 
 function within(root: string, path: string): boolean {
   const offset = relative(root, path)
@@ -158,65 +159,6 @@ function seatbeltProfile(root: string, node: string, allowedWrites?: string[]) {
   ].join('\n')
 }
 
-// The workspace is a writable bind mount. New hardlinks are blocked by the
-// kernel so one path cannot become an alias for another mutable inode.
-function linuxHardlinkFilter(): Buffer {
-  const arch = process.arch === 'arm64' ? 0xc00000b7 : process.arch === 'x64' ? 0xc000003e : undefined
-  if (arch === undefined) throw new Error('当前 Linux 架构没有已验证的写入沙箱')
-  const load = 0x20
-  const equal = 0x15
-  const bitSet = 0x45
-  const ret = 0x06
-  const deny = 0x00050000 | osConstants.errno.EPERM
-  const instructions = [
-    [load, 0, 0, 4], // struct seccomp_data.arch
-    [equal, 1, 0, arch],
-    [ret, 0, 0, 0x80000000], // reject an alternate ABI
-    [load, 0, 0, 0], // struct seccomp_data.nr
-    ...(process.arch === 'x64' ? [
-      [bitSet, 0, 1, 0x40000000], [ret, 0, 0, deny], // reject x32 syscalls
-      [equal, 0, 1, 86], [ret, 0, 0, deny], // link
-    ] : []),
-    [equal, 0, 1, process.arch === 'arm64' ? 37 : 265], [ret, 0, 0, deny], // linkat
-    // The kernel's io_uring link operation does not pass through linkat's syscall filter.
-    [equal, 0, 1, 425], [ret, 0, 0, deny], // io_uring_setup
-    [equal, 0, 1, 426], [ret, 0, 0, deny], // io_uring_enter
-    [equal, 0, 1, 427], [ret, 0, 0, deny], // io_uring_register
-    [ret, 0, 0, 0x7fff0000], // allow
-  ]
-  const filter = Buffer.alloc(instructions.length * 8)
-  for (const [index, [code, trueSkip, falseSkip, value]] of instructions.entries()) {
-    const offset = index * 8
-    filter.writeUInt16LE(code, offset)
-    filter.writeUInt8(trueSkip, offset + 2)
-    filter.writeUInt8(falseSkip, offset + 3)
-    filter.writeUInt32LE(value, offset + 4)
-  }
-  return filter
-}
-
-function bubblewrapArgs(options: CommandOptions, node: string): string[] {
-  const systemDirs = [
-    '/usr/bin', '/usr/sbin', '/usr/lib', '/usr/lib64', '/usr/lib32', '/usr/libexec', '/usr/share', '/usr/include',
-    '/usr/local/bin', '/usr/local/lib', '/bin', '/sbin', '/lib', '/lib64', '/lib32',
-    '/etc/ld.so.cache', '/etc/nsswitch.conf',
-  ]
-  if (within(options.root, node) || systemDirs.some((path) => within(path, options.root))) {
-    throw new Error('候选工作树与沙箱运行环境重叠')
-  }
-  return [
-    '--unshare-user', '--disable-userns', '--unshare-pid', '--unshare-net', '--unshare-ipc', '--unshare-uts',
-    '--new-session', '--die-with-parent', '--cap-drop', 'ALL',
-    ...systemDirs.flatMap((path) => ['--ro-bind-try', path, path]),
-    ...(systemDirs.some((path) => within(path, node)) ? [] : ['--ro-bind', node, node]),
-    '--proc', '/proc', '--remount-ro', '/proc', '--dev', '/dev', '--remount-ro', '/dev',
-    options.allowedWrites?.length === 0 ? '--ro-bind' : '--bind', options.root, options.root,
-    ...(options.metadata ?? []).flatMap((path) => ['--ro-bind', path, path]),
-    '--remount-ro', '/', '--chdir', options.cwd, '--seccomp', '3',
-    '--', options.executable, ...options.args,
-  ]
-}
-
 interface CommandOptions {
   cwd: string
   root: string
@@ -241,16 +183,17 @@ async function runSandbox(options: CommandOptions): Promise<CommandResult> {
   if (process.platform !== 'darwin' && !linux) throw new Error('当前系统无可用的工作树写入沙箱')
   options.signal?.throwIfAborted()
   const node = await realpath(process.execPath)
-  const filter = linux ? linuxHardlinkFilter() : undefined
-  const executable = linux ? bubblewrap : '/usr/bin/sandbox-exec'
-  const args = linux ? bubblewrapArgs(options, node) :
-    ['-p', seatbeltProfile(options.root, node, options.allowedWrites), options.executable, ...options.args]
+  if (linux && process.arch !== 'x64' && process.arch !== 'arm64') throw new Error('当前 Linux 架构没有已验证的写入沙箱')
+  const executable = linux ? fileURLToPath(new URL('./native/qask-sandbox-linux-' + process.arch, import.meta.url)) : qaskNativeDarwinPath()
+  const args = linux ? [JSON.stringify({root: options.root, cwd: options.cwd, node, executable: options.executable,
+    args: options.args, metadata: options.metadata, readOnly: options.allowedWrites?.length === 0})] :
+    ['sandbox', seatbeltProfile(options.root, node, options.allowedWrites), options.executable, ...options.args]
   options.signal?.throwIfAborted()
   return new Promise((resolveCommand, reject) => {
     const child = spawn(executable, args, {
       cwd: options.cwd,
       detached: true,
-      stdio: ['pipe', 'pipe', 'pipe', ...(filter ? ['pipe' as const] : [])],
+      stdio: ['pipe', 'pipe', 'pipe'],
       env: {
         PATH: [dirname(node), '/opt/homebrew/bin', '/usr/local/bin', '/usr/bin', '/bin', '/usr/sbin', '/sbin'].join(':'),
         HOME: '/var/empty',
@@ -299,11 +242,6 @@ async function runSandbox(options: CommandOptions): Promise<CommandResult> {
     })
     child.stdin.on('error', () => {})
     child.stdin.end(options.input)
-    if (filter) {
-      const stream = child.stdio[3] as import('node:stream').Writable
-      stream.on('error', () => {})
-      stream.end(filter)
-    }
     child.once('error', (error) => { failure = error })
     let remainingPipes: ReturnType<typeof setTimeout> | undefined
     child.once('exit', () => {
@@ -316,7 +254,7 @@ async function runSandbox(options: CommandOptions): Promise<CommandResult> {
       clearTimeout(remainingPipes)
       options.signal?.removeEventListener('abort', abort)
       if (failure !== undefined) reject(failure)
-      else if (code !== 0 && /^(?:bwrap|sandbox-exec): /.test(runnerDiagnostic)) {
+      else if (code !== 0 && /^qask-sandbox: /.test(runnerDiagnostic)) {
         reject(new Error('工作树沙箱未能启动命令：' + runnerDiagnostic.trim()))
       }
       else resolveCommand({
@@ -345,7 +283,7 @@ export function probeWorkspaceSandbox(): Promise<boolean> {
         'if (printf escaped > "$1") 2>/dev/null; then exit 11; fi',
         'if (printf escaped > .git) 2>/dev/null; then exit 12; fi',
         'if /bin/ln local.txt alias 2>/dev/null; then exit 13; fi',
-        ...(networkNamespace ? ['test "$(readlink /proc/self/ns/net)" != "$2"'] : []),
+        ...(networkNamespace ? ['network=$(readlink /proc/self/ns/net)', 'test -n "$network" && test "$network" != "$2"'] : []),
       ].join('\n')
       const result = await runSandbox({
         cwd: root, root, executable: '/bin/bash',
@@ -510,5 +448,5 @@ export function createWorkspaceWriteTools({ cwd, workspaceRoot, approve }: {
       }).execute(id, { command, timeout }, signal, update, ctx)
     },
   }
-  return [approvedWrite, approvedEdit, approvedBash]
+  return [defineTool(approvedWrite), defineTool(approvedEdit), defineTool(approvedBash)]
 }

@@ -1,50 +1,16 @@
-import { execFile } from 'node:child_process'
-import { createRequire } from 'node:module'
-import { promisify } from 'node:util'
-import { fileURLToPath } from 'node:url'
-import { colorToHex } from '@earendil-works/pi-tui'
-import { createPiLiveBridge, piTeamToolDefinitions, piThemeRoles, startWorkbench } from './dist/server.mjs'
-
-const run = promisify(execFile)
-const require = createRequire(import.meta.url)
-
-async function open(url) {
-  let electron = process.env.QASK_ELECTRON
-  if (!electron) {
-    try { electron = require('electron') } catch { /* Electron is optional. */ }
-  }
-  if (electron) {
-    const launcher = fileURLToPath(new URL('./dist/desktop.cjs', import.meta.url))
-    const { spawn } = await import('node:child_process')
-    const child = spawn(electron, [launcher, url], { stdio: 'ignore', detached: true })
-    await new Promise((resolve, reject) => { child.once('spawn', resolve); child.once('error', reject) })
-    child.unref()
-    return
-  }
-  if (process.platform === 'win32') await run('rundll32.exe', ['url.dll,FileProtocolHandler', url])
-  else await run(process.platform === 'darwin' ? 'open' : 'xdg-open', [url])
-}
-
-function addTheme(url, theme) {
-  if (theme?.appearance === 'light' || theme?.appearance === 'dark') url.searchParams.set('theme', theme.appearance)
-  const colors = theme?.colors
-  if (!colors) return
-  const palette = {}
-  for (const role of piThemeRoles) {
-    const color = colors[role]
-    if (color) palette[role] = colorToHex(color)
-  }
-  url.searchParams.set('palette', JSON.stringify(palette))
-}
+import { createPiLiveBridge, piTeamToolDefinitions, runPiWorkbench, startWorkbench } from './dist/server.mjs'
 
 export default function qask(pi) {
   const live = createPiLiveBridge(pi)
   let workbench
   let attached
   let openedSource
+  let presentation
   let openedRun
+  let getTheme
   const start = () => workbench ??= startWorkbench({
     dataDir: process.env.QASK_WORKBENCH_DATA_DIR || undefined,
+    getTheme: () => getTheme?.(),
   }).catch((error) => { workbench = undefined; throw error })
 
   async function attach(instance, ctx) {
@@ -60,16 +26,31 @@ export default function qask(pi) {
   }
 
   async function present(instance, ctx, { sessionId, runId, fresh } = {}) {
-    const url = new URL(instance.url)
-    url.searchParams.set('cwd', ctx.cwd)
-    if (sessionId) url.searchParams.set('session', sessionId)
-    if (runId) url.searchParams.set('run', runId)
-    if (fresh) url.searchParams.set('fresh', '1')
-    if (ctx.mode === 'tui') {
-      addTheme(url, ctx.ui.theme)
-      await open(url.href)
+    if (ctx.mode === 'tui' && ctx.hasUI) {
+      getTheme = () => ctx.ui.theme
+      if (presentation) return
+      const active = new AbortController()
+      presentation = active
+      try {
+        await runPiWorkbench(ctx.ui, instance.request, { cwd: ctx.cwd, sessionId, runId, fresh,
+          openWeb: instance.canOpenProject ? () => instance.openWeb() : undefined,
+          openProject: instance.canOpenProject ? view => instance.openProject(view) : undefined, signal: active.signal })
+      } catch (error) {
+        if (!active.signal.aborted) throw error
+      } finally {
+        if (presentation === active) presentation = undefined
+      }
+    } else if (ctx.mode === 'rpc') {
+      // Existing RPC clients discover the bound local API through this notification.
+      const url = new URL(instance.url)
+      url.searchParams.set('cwd', ctx.cwd)
+      if (sessionId) url.searchParams.set('session', sessionId)
+      if (runId) url.searchParams.set('run', runId)
+      if (fresh) url.searchParams.set('fresh', '1')
+      ctx.ui.notify('请外援 ' + url.href, 'info')
+    } else {
+      ctx.ui.notify('请在 Pi 交互终端运行 /qask 打开工作台。', 'info')
     }
-    ctx.ui.notify('请外援 ' + url.href, 'info')
   }
 
   pi.registerCommand('qask', {
@@ -125,6 +106,7 @@ export default function qask(pi) {
     }
   })
   function disconnectBranch(_event, ctx) {
+    presentation?.abort()
     if (openedSource) ctx.ui.notify('Pi 对话上下文已变化，请运行 /qask 连接当前分支。', 'info')
     attached = undefined
     openedSource = undefined
@@ -135,11 +117,13 @@ export default function qask(pi) {
   })
   pi.on('session_compact', disconnectBranch)
   pi.on('session_shutdown', async () => {
+    presentation?.abort()
     const current = workbench
     workbench = undefined
     attached = undefined
     openedSource = undefined
     openedRun = undefined
+    getTheme = undefined
     if (current) await (await current).close()
   })
 }

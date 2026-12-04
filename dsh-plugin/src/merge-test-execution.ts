@@ -1,21 +1,9 @@
-import {realpath, stat} from 'node:fs/promises'
+import {realpath} from 'node:fs/promises'
 import {isAbsolute, resolve} from 'node:path'
 import {isDeepStrictEqual} from 'node:util'
-import {comparisonStorageGit, inspectSnapshotSource, readComparisonRepositoryIdentity} from '../../workbench-core/src/comparison-snapshot.js'
-import {gitWorktreeBranch} from '../../workbench-core/src/worktree.js'
+import {inspectTestCheckout} from '../../workbench-core/src/merge-test-checkout.js'
 import {testCommand} from '../../workbench-core/src/broadcast-results.js'
 import {TEST_CHECKOUT_RECORD} from '../../workbench-core/src/test-evidence.js'
-
-async function inspectTestCheckout(cwd: string) {
-  const [snapshot, branch, repositoryIdentity, log] = await Promise.all([
-    inspectSnapshotSource(cwd, {includeUntracked: 'all'}), gitWorktreeBranch(cwd), readComparisonRepositoryIdentity(cwd),
-    comparisonStorageGit(cwd, ['rev-parse', '--path-format=absolute', '--git-path', 'logs/HEAD']),
-  ])
-  if (!branch || snapshot.dirty || snapshot.untracked.length) return
-  const revision = await stat(log, {bigint: true})
-  return {checkout: {root: snapshot.repoRoot, repositoryIdentity, branch, head: snapshot.head,
-    contentFingerprint: snapshot.contentFingerprint}, reflog: [revision.dev, revision.ino, revision.size, revision.ctimeNs]}
-}
 
 /** Observe the DSH foreground shell dispatch inside its normal approval and sandbox policies. */
 export function mergeTestExecution(

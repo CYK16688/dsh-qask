@@ -6,25 +6,36 @@ import { createSessionDeleteDialog } from '../../workbench-ui/src/session-delete
 import { WORKBENCHES_CHANGED_EVENT } from '../../workbench-ui/src/workbench-groups.js'
 import type { ComparisonProject, WorkbenchGroup } from '../../workbench-core/src/comparison-types.js'
 import { setPlatformName } from '../../workbench-core/src/platform.js'
-import { createWebChatWorkbench } from '../../workbench-ui/src/web-chat.js'
 import { subscribeToForeground } from '../../workbench-ui/src/foreground.js'
-import { core, fileUpload, request, value, READ_TIMEOUT_MS } from './api.js'
+import { core, fileUpload, request, value, READ_TIMEOUT_MS, readSignal, pollWhileVisible } from './api.js'
+import { nativeConflictResolution } from './conflict-resolution.js'
 import { NativeConversation } from './conversation.js'
-import { appendNativeDraft, discardNativeDraft, preserveNativeDraft, readNativeDraft } from './conversation-drafts.js'
+import { appendNativeDraft, captureRoundDrafts, discardNativeDraft, preserveNativeDraft, readNativeDraft, restoreRoundDrafts } from './conversation-drafts.js'
+import { piWorkbenchAdoption } from './workbench-adoption.js'
 import { Approvals } from './approvals.js'
 import { installPiBrowserStorage } from './browser-storage-client.js'
 import { PiProjectSidebar, refreshWorkbenchLists, sessionTitle, type PiSessionRow } from './project-sidebar.js'
 import { createPiBroadcastSuggestions } from './broadcast-catalogs.js'
 import { PiWorkspaceChanges } from './workspace-changes.js'
-import { applyPiTheme } from './theme.js'
+import { applyPiTheme, readPiTheme, type PiAppearance } from './theme.js'
 
-const desktop = (globalThis as any).dshDesktop
+const projectWindow = (globalThis as typeof globalThis & {
+  webkit?: { messageHandlers?: { qaskProject?: { postMessage(action: 'pickDirectory'): Promise<string | null> } } }
+}).webkit?.messageHandlers?.qaskProject
 setPlatformName('Pi')
 const BroadcastComposer = createBroadcastComposer(React, createPiBroadcastSuggestions(value))
-const WebChat = createWebChatWorkbench(React, undefined, 'Pi 会话')
 const query = new URLSearchParams(location.search)
 document.documentElement.lang = query.get('lang') || 'zh-CN'
-applyPiTheme(document.documentElement.style, query)
+const fallbackTheme = readPiTheme(query)
+function updateAppearance(appearance: PiAppearance | null) {
+  const root = document.documentElement
+  const theme = appearance ?? fallbackTheme
+  applyPiTheme(root.style, theme)
+  if (theme.scheme) root.dataset.piScheme = theme.scheme
+  else delete root.dataset.piScheme
+}
+const initialTheme = document.querySelector<HTMLMetaElement>('meta[name="qask-appearance"]')?.content
+updateAppearance(initialTheme ? JSON.parse(decodeURIComponent(initialTheme)) : null)
 
 type View = 'workbench' | 'session' | 'web' | 'home'
 let intentKey = 0
@@ -41,9 +52,11 @@ async function workbenchCall<T>(method: string, payload: object = {}, signal?: A
 }
 
 function App() {
+  useEffect(() => pollWhileVisible(3500, signal => value<PiAppearance | null>('api/appearance', {}, signal),
+    updateAppearance), [])
   const [view, setView] = useState<View>(() => query.get('view') === 'web' ? 'web' : 'workbench')
   const [intent, setIntent] = useState(() => startSession ? task(startSession, query.get('run') || undefined) :
-    standalone(query.get('cwd') || undefined, undefined, true, query.get('fresh') === '1'))
+    standalone(query.get('cwd') || undefined, query.get('run') || undefined, true, query.get('fresh') === '1'))
   const [sessionId, setSessionId] = useState(startSession)
   const [visibleRun, setVisibleRun] = useState<{ key: number; id: string }>()
   const [groups, setGroups] = useState<WorkbenchGroup[]>([])
@@ -64,7 +77,9 @@ function App() {
   const [Comparison] = useState(() => createComparisonWorkbench(React, {
     request, NativeConversation, BroadcastComposer, fileUpload,
     appendNativeDraft, readNativeDraft, preserveNativeDraft, discardNativeDraft,
-    directoryPicker: () => desktop?.pickDirectory,
+    captureRoundDrafts, restoreRoundDrafts,
+    directoryPicker: () => projectWindow && (async () =>
+      await projectWindow.postMessage('pickDirectory') ?? undefined),
     async registerProjectDirectory(path) {
       const project = await workbenchCall<{ path: string }>('comparison.project.register', { path })
       refreshWorkbenchLists()
@@ -72,6 +87,9 @@ function App() {
     },
     workbenchArchiving: true,
     workbenchCleanupActions: true,
+    prepareConflictsWithGit: nativeConflictResolution,
+    webSettingsInWorkbench: false,
+    adoption: {...piWorkbenchAdoption, reviewBeforeAdoption: true},
     canReviewWorkspaceChanges: () => true,
     reviewWorkspaceChanges: id => { setReviewedSessionId(id); return true },
     dissolveGroup: group => deleteDialog.current?.open(group.id, 'dissolve', group.title),
@@ -172,16 +190,18 @@ function App() {
   useEffect(() => {
     let pending: AbortController | undefined
     let timer: ReturnType<typeof setTimeout> | undefined
+    let initial = true
     function stopRefresh() {
       clearTimeout(timer)
       pending?.abort()
     }
     async function refresh() {
-      if (!foreground.isActive()) return
+      if (!initial && !foreground.isActive()) return
+      initial = false
       stopRefresh()
       const controller = pending = new AbortController()
       const deadline = AbortSignal.timeout(READ_TIMEOUT_MS)
-      const signal = AbortSignal.any([controller.signal, deadline])
+      const signal = readSignal(controller.signal, deadline)
       function publish<T>(update: (items: T) => void) {
         return (items: T) => { if (!signal.aborted) update(items) }
       }
@@ -194,7 +214,7 @@ function App() {
       pending = undefined
       const failure = reads.find(result => result.status === 'rejected')
       setLoadError(failure ? deadline.aborted ? '读取工作台和会话超时。' : failure.reason?.message || '无法读取工作台和会话。' : '')
-      timer = setTimeout(refresh, 3500)
+      if (foreground.isActive()) timer = setTimeout(refresh, 3500)
     }
     const foreground = subscribeToForeground(refresh, stopRefresh)
     window.addEventListener(WORKBENCHES_CHANGED_EVENT, refresh)
@@ -298,8 +318,13 @@ function App() {
           <NativeConversation sessionId={sessionId} />
         </section>}
         {view === 'web' && <div className="web-view">
-          {!desktop?.browser && <p role="status" className="desktop-hint">请在 Electron 工作台中登录网站和广播。</p>}
-          <WebChat onBack={() => setView('workbench')} />
+          <div className="desktop-hint">
+            <button type="button" onClick={() => {
+              setActionError('')
+              void value<boolean>('api/web/open', {}).catch(error => setActionError(error.message))
+            }}>打开 Pi 网页窗口</button>
+            {actionError && <p role="alert">{actionError}</p>}
+          </div>
         </div>}
       </main>
     </div>

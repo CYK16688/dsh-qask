@@ -44,6 +44,20 @@ test('approvals are one-shot, scoped to a session and invalidated when cancelled
 })
 
 const sandboxAvailable = await probeWorkspaceSandbox()
+test('the package supports both native Linux architectures', async () => {
+  for (const [arch, machine] of [['x64', 62], ['arm64', 183]]) {
+    const elf = await readFile(new URL('../src/native/qask-sandbox-linux-' + arch, import.meta.url))
+    assert.equal(elf.toString('hex', 0, 6), '7f454c460201')
+    assert.equal(elf.readUInt16LE(18), machine)
+  }
+})
+if (!sandboxAvailable) {
+  test('a restricted host rejects a workspace write before approval', async () => {
+    const cwd = process.cwd()
+    const [write] = createWorkspaceWriteTools({cwd, workspaceRoot: cwd, approve: () => assert.fail('unexpected approval')})
+    await assert.rejects(write.execute('probe', {path: 'unused-test-file', content: 'no'}, undefined, undefined, {cwd}), /无可用的工作树写入沙箱/)
+  })
+}
 if (process.platform === 'darwin' || process.env.QASK_REQUIRE_WORKSPACE_SANDBOX === '1') {
   test('the OS workspace sandbox passes its capability probe', () => assert.equal(sandboxAvailable, true))
 }
@@ -100,6 +114,10 @@ test('OS sandbox approves native Pi writes, blocks escape paths and aborts activ
   t.after(() => new Promise((resolve) => listener.close(resolve)))
   const target = JSON.stringify(outside)
   const command = [
+    ...(process.platform === 'linux' ? [
+      "grep -Eq '^NoNewPrivs:[[:space:]]+1$' /proc/self/status || exit 17",
+      "grep -Eq '^CapBnd:[[:space:]]+0+$' /proc/self/status || exit 18",
+    ] : []),
     'if (printf bad > ' + target + ') 2>/dev/null; then exit 11; fi',
     'if (printf bad > alias) 2>/dev/null; then exit 12; fi',
     'if (printf bad > .git) 2>/dev/null; then exit 13; fi',

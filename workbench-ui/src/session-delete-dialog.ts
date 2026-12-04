@@ -6,6 +6,7 @@ interface RemovalImpact {
   workbenches: string[]
   requiresRestart: boolean
   token: string
+  pending?: true
 }
 
 interface GroupRemovalImpact extends RemovalImpact {
@@ -146,7 +147,7 @@ export function createSessionDeleteDialog(document: Document, actions: SessionDe
       } catch (failure) {
         if (!dialog.open) return
         status.hidden = true
-        if (target && failure instanceof Error && 'code' in failure && failure.code === 'stale') {
+        if (target && failure instanceof Error && 'code' in failure && (failure.code === 'stale' || failure.code === 'pending')) {
           offerPreviewRetry(failure, '删除确认已过期。')
           retry.focus()
         } else {
@@ -183,6 +184,17 @@ export function createSessionDeleteDialog(document: Document, actions: SessionDe
         }
         const groupImpact = group && 'sessionCount' in value ? value as GroupRemovalImpact : undefined
         impact = value
+        if (value.pending) {
+          title.textContent = '继续永久删除'
+          description.textContent = '此会话已确认删除。继续完成剩余步骤。'
+          confirm.textContent = '继续永久删除'
+          confirm.disabled = false
+          retry.remove()
+          needsPreview = false
+          cancel.focus()
+          return
+        }
+        confirm.textContent = group ? '永久删除组合会话' : '永久删除'
         title.textContent = group ? `永久删除组合会话「${value.title}」？` : `永久删除「${value.title}」？`
         if (groupImpact) {
           const count = groupImpact.sessionCount > 0

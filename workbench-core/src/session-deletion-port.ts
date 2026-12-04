@@ -1,8 +1,8 @@
 export class NativeSessionDeleteError extends Error {
-  readonly code: 'busy' | 'stale' | 'not-found' | 'unsupported'
+  readonly code: 'busy' | 'stale' | 'not-found' | 'unsupported' | 'pending'
 
-  constructor(code: NativeSessionDeleteError['code'], message: string) {
-    super(message)
+  constructor(code: NativeSessionDeleteError['code'], message: string, options?: ErrorOptions) {
+    super(message, options)
     this.code = code
     this.name = 'NativeSessionDeleteError'
   }

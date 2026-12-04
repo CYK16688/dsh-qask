@@ -1,9 +1,8 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { chmod, link, lstat, mkdir, mkdtemp, readFile, realpath, rename, rm, symlink, writeFile } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
+import { chmod, link, lstat, mkdir, readFile, rename, rm, symlink, writeFile } from 'node:fs/promises'
 import { delimiter, join } from 'node:path'
-import { test } from 'node:test'
+import { fixtureRoot, testWithWorkbenchData as test } from './fixtures/workbench-data.mjs'
 import { applyComparisonApplication, checkComparisonApplication, previewComparisonApplication } from '../lib/comparison-apply.js'
 import { captureCommittedComparisonSnapshot, captureComparisonSnapshot, captureResultSnapshot, compareSnapshots, inspectSnapshotSource, materializeComparisonSnapshot } from '../lib/comparison-snapshot.js'
 import { ensureReservedNamedWorktree } from '../lib/worktree.js'
@@ -15,14 +14,7 @@ function git(cwd, ...args) {
 }
 
 async function fixture(t, change) {
-  const parent = await realpath(await mkdtemp(join(tmpdir(), 'dsh-comparison-apply-')))
-  const previousHome = process.env.DSH_HOME
-  process.env.DSH_HOME = join(parent, 'dsh-home')
-  t.after(async () => {
-    if (previousHome === undefined) delete process.env.DSH_HOME
-    else process.env.DSH_HOME = previousHome
-    await rm(parent, { recursive: true, force: true })
-  })
+  const parent = fixtureRoot(t)
   const source = join(parent, 'source')
   const cwd = join(source, 'src')
   await mkdir(cwd, { recursive: true })

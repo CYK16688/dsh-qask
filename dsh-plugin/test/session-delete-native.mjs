@@ -1,18 +1,16 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { lstatSync } from 'node:fs'
-import { mkdtemp, mkdir, readFile, rm, symlink, writeFile } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
+import { mkdir, mkdtemp, readFile, symlink, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
-import { test } from 'node:test'
+import { fixtureRoot, testWithWorkbenchData as test } from './fixtures/workbench-data.mjs'
 import { createNativeSessionDeletion } from '../lib/session-delete-native.js'
 import { createSessionDeletion, createWorkbenchSessionDeletion } from '../lib/session-deletion.js'
 import { ComparisonService } from '../lib/comparison.js'
 import { ComparisonStore } from '../lib/comparison-store.js'
 
 async function fixture(t, id = 'session-test-delete') {
-  const root = await mkdtemp(join(tmpdir(), 'qask-delete-test-'))
-  t.after(() => rm(root, { recursive: true, force: true }))
+  const root = await mkdtemp(join(fixtureRoot(t), 'native-session-'))
   const sessions = join(root, 'sessions')
   const recordDirectory = join(sessions, 'project', id)
   const cwd = join(root, 'worktree')
@@ -20,6 +18,7 @@ async function fixture(t, id = 'session-test-delete') {
   const path = join(recordDirectory, 'session.v4.jsonl.zstd')
   const oldPath = join(recordDirectory, 'session.v3.jsonl.zstd')
   const artifact = join(cwd, 'result.txt')
+  const indexCleanupDirectory = join(root, 'index-cleanup')
   const localArtifact = join(recordDirectory, 'diagram.svg')
   await Promise.all([
     writeFile(path, 'current chat'), writeFile(oldPath, 'old chat'),
@@ -63,11 +62,21 @@ async function fixture(t, id = 'session-test-delete') {
         state.indexed = false
       },
     },
-    sessionProjectionCache: { table: { delete: async () => { state.cache = false } } },
+    sessionProjectionCache: {
+      table: {
+        get: requestedId => requestedId === id && state.cache ? { title: '测试会话' } : undefined,
+        async delete(requestedId) {
+          assert.equal(requestedId, id)
+          const existed = state.cache
+          state.cache = false
+          return existed
+        },
+      },
+    },
     subagents: { listDescendants: async () => [] },
   }
   return { id, root, path, oldPath, cwd, recordDirectory, artifact, localArtifact, state, ctx,
-    deletion: createNativeSessionDeletion(ctx) }
+    deletion: createNativeSessionDeletion(ctx, {}, indexCleanupDirectory), indexCleanupDirectory }
 }
 
 test('removes every verified chat generation and indices, preserving both kinds of file artifacts', async t => {
@@ -83,6 +92,82 @@ test('removes every verified chat generation and indices, preserving both kinds 
   assert.deepEqual(f.state, { busy: false, live: false, archived: false, linked: false, lease: false,
     cache: false, indexed: false, emitted: [['api-session/removed', f.id]] })
   await f.deletion.remove(f.id, { expectedRevision: preview.revision })
+})
+
+test('refuses permanent deletion when the DSH projection cache is incompatible or inactive', async t => {
+  const f = await fixture(t)
+  const { revision } = await f.deletion.preview(f.id)
+  const cache = f.ctx.sessionProjectionCache
+  f.ctx.sessionProjectionCache = { table: { get: cache.table.get } }
+  const unsupported = { code: 'unsupported', message: /会话投影缓存/ }
+  await assert.rejects(f.deletion.preview(f.id), unsupported)
+  await assert.rejects(f.deletion.remove(f.id, { expectedRevision: revision }), unsupported)
+  assert.equal(f.state.archived, false)
+
+  // A Cordis provider can be registered while its service is still inactive.
+  f.ctx.get = (key, strict = true) => key === 'sessionProjectionCache'
+    ? strict ? undefined : cache
+    : f.ctx[key]
+  Object.defineProperty(f.ctx, 'sessionProjectionCache', { get() {
+    throw new Error('cannot get property "sessionProjectionCache" without inject')
+  } })
+  await assert.rejects(f.deletion.preview(f.id), unsupported)
+  await assert.rejects(f.deletion.remove(f.id, { expectedRevision: revision }), unsupported)
+  assert.equal(await readFile(f.path, 'utf8'), 'current chat')
+  assert.equal(await readFile(f.oldPath, 'utf8'), 'old chat')
+  assert.equal(f.state.archived, false)
+})
+
+test('a cache failure after log deletion retains the job across restart and can be retried without the log', async t => {
+  const f = await fixture(t)
+  const directory = join(f.root, 'pending')
+  const jobPath = join(directory, f.id + '.json')
+  const comparisons = {
+    sessionRemovalImpact: async () => ({ directories: [], workbenches: [] }),
+    forgetSession: async (id, remove) => { assert.equal(id, f.id); await remove() },
+  }
+  const deletion = createSessionDeletion(f.deletion, comparisons, directory)
+  const cache = f.ctx.sessionProjectionCache
+  const table = cache.table
+  const removeCache = table.delete
+  table.delete = async () => false
+  const preview = await deletion.preview(f.id)
+  await assert.rejects(deletion.remove(f.id, preview.token), error => {
+    assert.equal(error.name, 'NativeSessionDeleteError')
+    assert.equal(error.code, 'pending')
+    assert.match(error.message, /清理尚未完成/)
+    return true
+  })
+  assert.equal(JSON.parse(await readFile(jobPath, 'utf8')).sessionId, f.id)
+  assert.equal(lstatSync(f.path, { throwIfNoEntry: false }), undefined)
+  assert.equal(lstatSync(f.oldPath, { throwIfNoEntry: false }), undefined)
+  assert.equal(f.state.cache, true)
+  assert.equal(f.state.indexed, true)
+  assert.equal(f.state.linked, true)
+  assert.deepEqual(f.state.emitted, [])
+
+  const resumed = await deletion.preview(f.id)
+  assert.equal(resumed.pending, true)
+  await assert.rejects(deletion.remove(f.id, resumed.token), { code: 'pending' })
+  delete f.ctx.sessionProjectionCache
+  const reopened = createSessionDeletion(createNativeSessionDeletion(f.ctx, {}, f.indexCleanupDirectory), comparisons, directory)
+  const recoveryErrors = []
+  await reopened.resume(error => recoveryErrors.push(error.code))
+  assert.deepEqual(recoveryErrors, ['pending'])
+  assert.equal(JSON.parse(await readFile(jobPath, 'utf8')).sessionId, f.id)
+  assert.equal(f.state.cache, true)
+
+  f.ctx.sessionProjectionCache = cache
+  table.delete = removeCache
+  const retry = await reopened.preview(f.id)
+  assert.equal(retry.pending, true)
+  assert.deepEqual(await reopened.remove(f.id, retry.token), {status: 'removed'})
+  assert.equal(lstatSync(jobPath, { throwIfNoEntry: false }), undefined)
+  assert.equal(f.state.cache, false)
+  assert.equal(f.state.indexed, false)
+  assert.equal(f.state.linked, false)
+  assert.deepEqual(f.state.emitted, [['api-session/removed', f.id]])
+  assert.equal(await readFile(f.artifact, 'utf8'), 'uncommitted worktree result')
 })
 
 test('ordinary deletion blocks a retained session and completes the same legacy approval when the session is released', async t => {

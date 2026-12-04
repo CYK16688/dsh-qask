@@ -1,23 +1,15 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
+import { mkdir, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
-import { test } from 'node:test'
+import { fixtureRoot, testWithWorkbenchData as test } from './fixtures/workbench-data.mjs'
 import { ComparisonService } from '../lib/comparison.js'
 
 const model = { provider: 'local-test', model: 'team-fixture' }
 const blocks = text => [{ type: 'text', text }]
 
 async function adoptedRoute(t) {
-  const root = await realpath(await mkdtemp(join(tmpdir(), 'qask-team-results-')))
-  const previousHome = process.env.DSH_HOME
-  process.env.DSH_HOME = join(root, 'dsh')
-  t.after(async () => {
-    if (previousHome === undefined) delete process.env.DSH_HOME
-    else process.env.DSH_HOME = previousHome
-    await rm(root, { recursive: true, force: true })
-  })
+  const root = fixtureRoot(t)
   const cwd = join(root, 'source')
   await mkdir(cwd)
   const git = (...args) => execFileSync('git', args, { cwd })

@@ -61,7 +61,7 @@ export function translateDiagnostic(message: string): string {
   return message
 }
 
-const feedbackKeys = new Set(['message', 'notice', 'reason', 'branchReason', 'error', 'warning', 'gitWarning',
+const feedbackKeys = new Set(['message', 'notice', 'reason', 'branchReason', 'error', 'warning', 'gitWarning', 'worktreeError',
   'cleanupNote', 'note', 'detail', 'waitReason', 'failureLabel'])
 
 const generatedLabels = new Set(['主线', '原主线', '其他窗口', '工作树'])

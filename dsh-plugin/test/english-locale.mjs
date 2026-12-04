@@ -49,6 +49,7 @@ test('the DSH bundle follows the active locale for startup and diagnostics and p
 
   const { panelId, panels, sidebarLabel, parseReply } = await loadClient(React, {
     AbortController,
+    dshDesktop: {browser: {acquire() {}, release() {}, onOpenRequested() {}}},
     document: { documentElement: { lang: 'zh-CN' } },
     async fetch(url) {
       const method = url.split('/').at(-1)
@@ -107,6 +108,11 @@ test('the DSH bundle follows the active locale for startup and diagnostics and p
     assert.deepEqual(structuredClone(parseReply(errorReply, 404)), {
       ok: false, error: { code: 'not-found', message: 'Window not found.' },
     })
+    const modelReply = JSON.stringify({ ok: false, error: {
+      code: 'model-unavailable', message: '当前模型不支持此推理强度，请重新选择推理强度或模型。',
+    } })
+    assert.equal(parseReply(modelReply, 400).error.message,
+      'This model does not support the selected reasoning effort. Choose another effort level or model.')
     assert.deepEqual(structuredClone(parseReply(contentReply, 200)), {
       ok: true, value: { ...userContent, notice: 'Window not found.' },
     })
@@ -133,6 +139,13 @@ test('the DSH bundle follows the active locale for startup and diagnostics and p
       ['Window 1', 'Window 1 · Restore', '主线 · Restore', '窗口 1 old worktree'])
     assert.deepEqual(generated.custom.map(({title}) => title), userTitles,
       'custom and legacy titles without title provenance stay unchanged')
+    for (const [activeRoute, expected] of [
+      [{id: 'second', title: '窗口 2', generatedTitle: true}, 'Window 2'],
+      [{id: 'second', title: '窗口 2'}, '窗口 2'],
+    ]) {
+      const progress = parseReply(JSON.stringify({ok: true, value: {readyCount: 1, total: 3, activeRoute}}), 200).value
+      assert.equal(progress.activeRoute.title, expected)
+    }
     assert.equal(generated.note, 'The mainline context has not yet been saved. Please recheck. Other windows are saved.')
     const project = visibleNodes(english).find(node => node.type === 'button' && node.props.className?.includes('dsh-comparison__project-trigger'))
     assert.ok(project)
@@ -145,8 +158,11 @@ test('the DSH bundle follows the active locale for startup and diagnostics and p
     const webStrings = visibleStrings(web)
     assert.equal(web.props['aria-label'], 'Web chat workbench')
     assert.ok(webStrings.includes('Two panes layout'))
-    assert.ok(webStrings.includes('Back to DSH session'))
-    assert.ok(webStrings.includes('Add site'))
+    assert.ok(webStrings.includes('Close web chat'))
+    assert.deepEqual(visibleNodes(web).filter(node => node.props?.site).map(node => node.props.site.name), ['ChatGPT', 'Gemini'])
+    visibleNodes(web).find(node => node.type === 'button' && node.children.includes('Settings')).props.onClick()
+    const siteEditor = visibleNodes(render('multipane-web')).find(node => Array.isArray(node.props?.value) && node.props.onSave)
+    assert.ok(visibleStrings(renderComponent(siteEditor.type, siteEditor.props)).includes('Add site'))
     assert.equal(subscriptions.size, 2)
 
     needsRender = false
@@ -157,7 +173,7 @@ test('the DSH bundle follows the active locale for startup and diagnostics and p
     assert.equal(chinese.props['aria-label'], '请外援工作台')
     assert.equal(sidebarLabel(), '请外援')
     assert.ok(visibleStrings(chinese).includes('请在顶部选择项目'))
-    assert.ok(visibleStrings(render('multipane-web')).includes('返回 DSH 会话'))
+    assert.ok(visibleStrings(render('multipane-web')).includes('关闭网页对话'))
     assert.equal(parseReply(errorReply, 404).error.message, diagnostic)
   } finally {
     for (const component of componentHooks.values()) for (const hook of component) hook?.cleanup?.()

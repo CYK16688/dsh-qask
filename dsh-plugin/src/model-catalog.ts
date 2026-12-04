@@ -1,6 +1,7 @@
 import { ComparisonError } from './comparison.js'
 import type { ComparisonModel } from './comparison-types.js'
 import type { MultipaneHostContext } from './host-context.js'
+import { dshModelConfigError, unavailableModel } from './host-errors.js'
 
 export function sessionControllerOf(ctx: MultipaneHostContext) {
   const service = ctx.sessionController ?? ctx.get?.('sessionController')
@@ -8,10 +9,6 @@ export function sessionControllerOf(ctx: MultipaneHostContext) {
     throw new ComparisonError('unavailable', 'the sessionController service is unavailable', 503)
   }
   return service as NonNullable<MultipaneHostContext['sessionController']>
-}
-
-function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error)
 }
 
 const timedOut = Symbol('timed out')
@@ -46,13 +43,14 @@ export async function validateComparisonModel(ctx: MultipaneHostContext, selecti
     throw new ComparisonError('unavailable', '当前 DSH 无法校验指定模型。请将供应商和模型留空，使用默认模型。', 503)
   }
 
-  const { provider, model } = selection
+  const { provider, model, reasoningEffort } = selection
   async function check() {
     if (typeof registry?.listModels === 'function') {
       const models = await registry.listModels(provider)
-      if (!models.some((entry) => entry.id === model)) throw new Error('该模型不在供应商的 DSH 模型列表中。')
+      if (!models.some((entry) => entry.id === model)) throw unavailableModel()
     }
-    if (typeof registry?.resolveCallConfig === 'function') await registry.resolveCallConfig({ provider, model })
+    if (typeof registry?.resolveCallConfig === 'function') await registry.resolveCallConfig(selection)
+    else if (reasoningEffort !== undefined) throw new ComparisonError('unavailable', '当前 DSH 无法校验此模型的推理强度。', 503)
     else if (typeof registry?.resolveModelInfo === 'function') await registry.resolveModelInfo(provider, model)
   }
 
@@ -60,7 +58,8 @@ export async function validateComparisonModel(ctx: MultipaneHostContext, selecti
   try {
     result = await waitFor(check(), modelValidationTimeoutMs())
   } catch (error) {
-    throw new ComparisonError('bad-request', `模型「${provider}/${model}」不可用。${errorMessage(error)}`)
+    if (error instanceof ComparisonError) throw error
+    throw dshModelConfigError(error) ?? new ComparisonError('unavailable', '暂时无法校验 DSH 模型，请稍后重试。', 503)
   }
   if (result === timedOut) throw new ComparisonError('unavailable', '校验模型超时，请重试。', 503)
 }

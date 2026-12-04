@@ -28,21 +28,26 @@
     ]
   },
   "dependencies": {
-    "@earendil-works/pi-coding-agent": "1.5.2",
     "@earendil-works/pi-agent-core": "1.5.2",
     "@earendil-works/pi-ai": "1.5.2",
+    "@earendil-works/pi-coding-agent": "1.5.2",
     "@earendil-works/pi-tui": "1.5.2",
     "react": "19.2.8",
     "react-dom": "19.2.8"
   },
   "devDependencies": {
-    "esbuild": "0.25.12"
+    "@types/node": "22.19.19",
+    "@types/react": "19.2.17",
+    "@types/react-dom": "19.2.4",
+    "esbuild": "0.25.12",
+    "typescript": "5.9.3"
   },
   "scripts": {
+    "typecheck": "tsc --noEmit",
     "build": "node build.mjs",
     "prepack": "npm run build && node scripts/stage-source.mjs",
     "test": "npm run build && node scripts/test-isolated.mjs test/*.mjs",
-    "verify": "npm run build && node --test ../workbench-core/test/portability-guard.mjs && node scripts/test-isolated.mjs test/*.mjs"
+    "verify": "npm run typecheck && npm run build && node --test ../workbench-core/test/portability-guard.mjs && node scripts/test-isolated.mjs test/*.mjs"
   },
   "repository": {
     "type": "git",

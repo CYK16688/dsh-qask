@@ -4,7 +4,6 @@ import { isAbsolute } from 'node:path'
 import type { ComparisonService } from './comparison.js'
 import { wrapNativeWorktreeMethod } from './comparison-native.js'
 import type { AgentFace, SessionFace, MultipaneHostContext } from './host-context.js'
-import { sessionControllerOf } from './model-catalog.js'
 
 function committedCwd(ctx: MultipaneHostContext, session: SessionFace | undefined, agent?: AgentFace): string | undefined {
   if (session === undefined) return undefined
@@ -18,19 +17,29 @@ function committedCwd(ctx: MultipaneHostContext, session: SessionFace | undefine
 }
 
 export function installNativeWorktreeHooks(ctx: MultipaneHostContext, comparisons: ComparisonService) {
-  ctx.effect(() => wrapNativeWorktreeMethod(sessionControllerOf(ctx), 'prompt', ([request], next) => {
-    const sessionId = (request as {sessionId?: unknown} | undefined)?.sessionId
-    return typeof sessionId === 'string' ? comparisons.native.withNativePrompt(sessionId, next) : next()
-  }), 'multipane: native prompt admission')
+  const controller = () => ctx.sessionController ?? ctx.get?.('sessionController')
+  comparisons.native.setNativePromptAdmissionCheck(() => false)
+  ctx.effect(() => {
+    const dispose = wrapNativeWorktreeMethod(controller(), 'prompt', ([request], next) => {
+      const sessionId = (request as {sessionId?: unknown} | undefined)?.sessionId
+      return typeof sessionId === 'string' ? comparisons.native.withNativePrompt(sessionId, next) : next()
+    })
+    if (!dispose) return
+    comparisons.native.setNativePromptAdmissionCheck(() => dispose.isInstalledOn(controller()))
+    return () => {
+      comparisons.native.setNativePromptAdmissionCheck(() => false)
+      dispose()
+    }
+  }, 'multipane: native prompt admission')
   async function prepareNativeWorktree(sessionId: string | undefined, cwd: string | undefined, signal?: AbortSignal) {
     signal?.throwIfAborted()
     if (!cwd || (sessionId && ctx.get?.('workspaceRegistry')?.archivedSessionIds?.includes(sessionId))) return false
     const directoryExists = () => stat(cwd).then(info => info.isDirectory(), () => false)
     if (await directoryExists()) return false
-    return comparisons.withWorktreeContinuation(cwd, async () => {
+    return comparisons.store.data.run(() => comparisons.withWorktreeContinuation(cwd, async () => {
       signal?.throwIfAborted()
       return directoryExists()
-    }, true)
+    }, true))
   }
   const fileCandidateSession = new AsyncLocalStorage<string>()
   ctx.inject?.(['sessionFileReferences'], scope => {
@@ -51,10 +60,10 @@ export function installNativeWorktreeHooks(ctx: MultipaneHostContext, comparison
     const archived = id && ctx.get?.('workspaceRegistry')?.archivedSessionIds?.includes(id)
     const shouldRestore = !archived && (agent.status === 'running' || Boolean(id && fileCandidateSession.getStore() === id))
     signal.throwIfAborted()
-    return comparisons.withWorktreeContinuation(cwd, () => {
+    return comparisons.store.data.run(() => comparisons.withWorktreeContinuation(cwd, () => {
       signal.throwIfAborted()
       return next()
-    }, shouldRestore)
+    }, shouldRestore))
   })
   return prepareNativeWorktree
 }

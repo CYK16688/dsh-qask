@@ -2,6 +2,22 @@ const token = document.querySelector<HTMLMetaElement>('meta[name="qask-token"]')
 const headers = { 'x-qask-token': token }
 export const READ_TIMEOUT_MS = 12_000
 
+// WebKit on earlier macOS 14 releases exposes timeout() without any().
+export function readSignal(cancel: AbortSignal, deadline: AbortSignal): AbortSignal {
+  if (typeof AbortSignal.any === 'function') return AbortSignal.any([cancel, deadline])
+  if (cancel.aborted) return cancel
+  if (deadline.aborted) return deadline
+  const read = new AbortController()
+  function stop(event: Event) {
+    cancel.removeEventListener('abort', stop)
+    deadline.removeEventListener('abort', stop)
+    read.abort((event.target as AbortSignal).reason)
+  }
+  cancel.addEventListener('abort', stop)
+  deadline.addEventListener('abort', stop)
+  return read.signal
+}
+
 export async function call(path: string, body: object = {}, signal?: AbortSignal) {
   const response = await fetch(path, {
     method: 'POST', headers: { ...headers, 'Content-Type': 'application/json' }, body: JSON.stringify(body), signal,
@@ -20,6 +36,7 @@ export function pollWhileVisible<T>(intervalMs: number, read: (signal: AbortSign
   let active: AbortController | undefined
   let timer: ReturnType<typeof setTimeout> | undefined
   let disposed = false
+  let initial = true
 
   function pause(): void {
     clearTimeout(timer)
@@ -28,10 +45,11 @@ export function pollWhileVisible<T>(intervalMs: number, read: (signal: AbortSign
   }
 
   async function poll(): Promise<void> {
-    if (disposed || document.hidden || active) return
+    if (disposed || (!initial && document.hidden) || active) return
+    initial = false
     clearTimeout(timer)
     const controller = active = new AbortController()
-    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(READ_TIMEOUT_MS)])
+    const signal = readSignal(controller.signal, AbortSignal.timeout(READ_TIMEOUT_MS))
     try {
       const result = await read(signal)
       if (!signal.aborted) onValue(result)
@@ -40,7 +58,7 @@ export function pollWhileVisible<T>(intervalMs: number, read: (signal: AbortSign
     } finally {
       if (active === controller) {
         active = undefined
-        timer = setTimeout(poll, intervalMs)
+        if (!document.hidden) timer = setTimeout(poll, intervalMs)
       }
     }
   }

@@ -1,5 +1,5 @@
 import { build } from 'esbuild'
-import { access, copyFile, cp, mkdir, readFile, writeFile } from 'node:fs/promises'
+import { access, copyFile, cp, mkdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { join, resolve } from 'node:path'
 
@@ -32,6 +32,8 @@ const localStyles = await readFile(join(root, 'src/app.css'), 'utf8')
 const directory = process.env.QASK_ADAPTERS_DIST ? join(process.env.QASK_ADAPTERS_DIST, 'pi') : join(root, '../workbench-adapters/dist/pi')
 const output = join(root, 'dist')
 const web = join(output, 'web')
+const native = join(output, 'native')
+await mkdir(native, { recursive: true })
 await mkdir(web, { recursive: true })
 await mkdir(directory, {recursive: true})
 const { scripts, ...manifest } = JSON.parse(await readFile(join(root, 'package.json'), 'utf8'))
@@ -50,8 +52,15 @@ await Promise.all([
   writeFile(join(web, 'app.css'), [...sharedStyles, theme, localStyles].join('\n')),
   copyFile(join(root, 'src/index.html'), join(web, 'index.html')),
   writeFile(join(web, 'icon.svg'), (await import(pathToFileURL(join(workbenchCoreSrc, 'brand.ts')).href)).BRAND_ICON_SVG),
-  ...['desktop.cjs', 'web-guest.cjs', 'web-guest-preload.cjs'].map((name) => copyFile(join(root, 'src', name), join(output, name))),
+  build({ entryPoints: [join(sharedUI, 'web-chat-adapters.ts')], outfile: join(native, 'web-adapters.js'),
+    bundle: true, format: 'iife', globalName: 'QaskWeb', platform: 'browser', target: 'safari17' }),
+  cp(join(workbenchCoreSrc, 'native/qask-darwin'), join(native, 'qask-darwin')),
+  ...['qask-sandbox-linux-arm64', 'qask-sandbox-linux-x64', 'GO-LICENSE', 'qask-web-darwin', 'qask-project-darwin']
+    .map(name => cp(join(root, 'src/native', name), join(native, name))),
 ])
 
 // Preserve the old artifact location for existing installation scripts.
+for (const name of ['desktop.cjs', 'web-guest.cjs', 'web-guest-preload.cjs']) {
+  await Promise.all([output, join(directory, 'dist')].map(dir => rm(join(dir, name), { force: true })))
+}
 await cp(output, join(directory, 'dist'), {recursive: true})

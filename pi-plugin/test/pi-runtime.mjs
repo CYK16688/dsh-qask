@@ -7,6 +7,10 @@ import { randomUUID } from 'node:crypto'
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { createPiRuntime } from '../src/pi-runtime.ts'
+import { latestSafeBoundary, validateBoundary } from '../../workbench-core/src/native-events.ts'
+import { testNativeEventBoundary } from '../../workbench-core/test/fixtures/native-event-contract.mjs'
+
+testNativeEventBoundary({ latestSafeBoundary, validateBoundary })
 
 async function until(predicate) {
   for (let attempt = 0; attempt < 150; attempt += 1) {
@@ -104,6 +108,7 @@ export default function () { writeFileSync(${JSON.stringify(sideEffect)}, 'loade
   const seed = runtime.observe(agent.session.id).events
   assert.equal(seed.find(event => event.type === 'user/message').data.source.rpcId, initial.requestId)
   assert.equal(seed.findLast(event => event.type === 'turn/end').data.reason.kind, 'completed')
+  assert.equal(latestSafeBoundary(seed), seed.findLast(event => event.type === 'turn/end').seq)
   assert.match(seed.findLast(event => event.type === 'assistant/message').data.message.content[0].text, /初步回答完成/)
 
   const { agent: fork } = await runtime.create({

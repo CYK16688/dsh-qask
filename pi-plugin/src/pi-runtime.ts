@@ -1,19 +1,23 @@
 import { createHash, randomUUID } from 'node:crypto'
-import { constants, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
+import { closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, readSync, realpathSync, renameSync, unlinkSync, writeFileSync, type BigIntStats } from 'node:fs'
 import { realpath, stat } from 'node:fs/promises'
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
 import {
-  buildSessionContext, createAgentSessionFromServices, createAgentSessionServices, createReadToolDefinition,
+  buildSessionContext, createAgentSessionFromServices, createAgentSessionServices, createReadToolDefinition, defineTool,
   generateUnifiedPatch, getAgentDir, parseSessionEntries, SessionManager,
   type AgentSession, type AgentSessionEvent, type Skill, type ToolDefinition,
 } from '@earendil-works/pi-coding-agent'
 import type { ThinkingLevel } from '@earendil-works/pi-agent-core'
 import type { ImageContent, Message } from '@earendil-works/pi-ai'
+import type {PiCheckoutRecord, PiTestHooks} from './pi-test-checkout.js'
+import {TEST_CHECKOUT_RECORD} from '../../workbench-core/src/test-evidence.ts'
 import type { PiLiveConnection, PiLiveEvent } from './pi-live.js'
 import { requestedSkillNames, verifiedDirectory, withSkillReferences, type PiSkillReference } from './session-catalogs.ts'
 import type { SnapshotFile } from '../../workbench-core/src/comparison-snapshot.js'
 import { NativeSessionDeleteError, type NativeSessionDeletionOptions } from '../../workbench-core/src/session-deletion-port.ts'
+import { createPiSessionWriter } from './pi-session-writer.ts'
+import type { ComparisonNativeEvent } from '../../workbench-core/src/native-events.js'
 
 export interface PiSelection {
   provider: string
@@ -21,13 +25,9 @@ export interface PiSelection {
   reasoningEffort?: string
 }
 
-export interface WorkbenchEvent {
-  type: string
-  seq: number
-  time: number
+export interface WorkbenchEvent extends Omit<ComparisonNativeEvent, 'data'> {
   data: Record<string, any>
   surfaceOp?: 'append'
-  ignorable?: true
 }
 
 export function isTranscriptEvent({ type, surfaceOp }: WorkbenchEvent): boolean {
@@ -66,7 +66,9 @@ interface StoredSession {
   approval: 'ask' | 'never'
   liveSource?: boolean
   liveOwnerPid?: number
+  liveWriter?: string
   runningOwnerPid?: number
+  runningWriter?: string
   nativeFile?: string
   events: WorkbenchEvent[]
   nextTurn: QueuedPrompt[]
@@ -111,6 +113,7 @@ export interface PiRuntimeOptions {
   dataDir: string
   agentDir?: string
   workspaceSandbox?: boolean
+  createTestHooks?(record: (data: PiCheckoutRecord) => void): PiTestHooks
   scanWorktree?(cwd: string, visit: (file: SnapshotFile, content: Buffer) => void): Promise<{ repoRoot: string; head: string }>
 }
 interface Attachment {
@@ -125,8 +128,7 @@ interface Live {
   agent: PiRuntimeAgent
   historyId: string
   transcriptSeq: number
-  displayedArchive?: { revision: string; archived: boolean }
-  saved: boolean
+  revision?: string
   sdk?: AgentSession
   open?: Promise<AgentSession>
   running?: Promise<void>
@@ -147,6 +149,7 @@ interface Live {
     source: PiLiveConnection
     unsubscribe: () => void
     submitted: Map<string, ReturnType<typeof setTimeout>>
+    releaseWriter: () => void
     retry?: ReturnType<typeof setTimeout>
   }
 }
@@ -184,20 +187,20 @@ function assertId(id: string) {
 
 function writeJson(path: string, data: unknown) {
   const temporary = path + '.' + randomUUID() + '.tmp'
-  writeFileSync(temporary, JSON.stringify(data), { mode: 0o600, flag: 'wx' })
-  renameSync(temporary, path)
+  const file = openSync(temporary, 'wx', 0o600)
+  try {
+    try { writeFileSync(file, JSON.stringify(data)) }
+    finally { closeSync(file) }
+    renameSync(temporary, path)
+  } catch (error) {
+    try { unlinkSync(temporary) } catch { /* Preserve the write error. */ }
+    throw error
+  }
 }
 
 function isWithin(root: string, path: string) {
   const offset = relative(root, path)
   return !isAbsolute(offset) && offset !== '..' && !offset.startsWith('..' + sep)
-}
-
-function processMayBeRunning(pid: number | undefined) {
-  if (!Number.isSafeInteger(pid) || !pid || pid < 1) return false
-  try { process.kill(pid, 0); return true } catch (error) {
-    return (error as NodeJS.ErrnoException).code !== 'ESRCH'
-  }
 }
 
 function snapshotFile(root: string, path: string): Buffer | null {
@@ -288,6 +291,8 @@ export function createPiRuntime(options: PiRuntimeOptions) {
   mkdirSync(sessionsDir, { recursive: true, mode: 0o700 })
   mkdirSync(filesDir, { recursive: true, mode: 0o700 })
   const canonicalSessionsDir = join(realpathSync(dataDir), 'sessions')
+  const writers = createPiSessionWriter(canonicalSessionsDir)
+  const acquireWriter = writers.acquire
   const sessions = new Map<string, Live>()
   const creating = new Map<string, { cwd: string; workingDirectory: string }>()
   const eventListeners = new Set<(session: PiRuntimeSession, event: WorkbenchEvent) => unknown>()
@@ -304,21 +309,57 @@ export function createPiRuntime(options: PiRuntimeOptions) {
     return join(sessionsDir, id + '.json')
   }
 
-  function persist(data: StoredSession) {
-    const owner = sessions.get(data.header.id)
-    const file = pathFor(data.header.id)
-    if (owner?.data !== data || (owner.saved && !existsSync(file))) throw missingSession(data.header.id)
-    writeJson(file, data)
-    owner.saved = true
+  const writerBusy = () => Object.assign(new NativeSessionDeleteError('busy', '此会话正在使用中，请稍后重试。'), {status: 409})
+  const changedSession = () => Object.assign(new NativeSessionDeleteError('stale', '会话记录已变化，请重新确认操作。'), {status: 409})
+  const hasLiveOwner = (data: StoredSession) => writers.ownerActive(data.header.id, data.liveOwnerPid, data.liveWriter)
+  const hasRunningOwner = (data: StoredSession) => writers.ownerActive(data.header.id, data.runningOwnerPid, data.runningWriter)
+
+  function withWriter<T>(id: string, operation: () => T): T {
+    const release = acquireWriter(id)
+    if (!release) throw writerBusy()
+    try { return operation() } finally { release() }
   }
 
-  function append(live: Live, type: string, data: WorkbenchEvent['data'], surfaceOp?: 'append', time = Date.now()) {
+  function revisionOf(file: string): string | undefined {
+    const info = lstatSync(file, {bigint: true, throwIfNoEntry: false})
+    return info && fileRevision(info)
+  }
+
+  function fileRevision(info: BigIntStats): string {
+    if (!info.isFile() || info.nlink > 1n) throw invalidDeletionStorage()
+    return [info.dev, info.ino, info.ctimeNs, info.mtimeNs, info.size].join(':')
+  }
+
+  function persist(data: StoredSession) {
+    const id = data.header.id
+    withWriter(id, () => {
+      const owner = sessions.get(id)
+      if (owner?.data !== data) throw missingSession(id)
+      const file = pathFor(id)
+      const revision = revisionOf(file)
+      if (owner.revision !== undefined && revision === undefined) throw missingSession(id)
+      if (revision !== owner.revision) throw changedSession()
+      writeJson(file, data)
+      owner.revision = revisionOf(file)
+    })
+  }
+
+  function editSession<T>(id: string, edit: (live: Live) => T): T {
+    return withWriter(id, () => {
+      const live = openStored(id)
+      if ((!live.attached && hasLiveOwner(live.data)) || (!live.running && hasRunningOwner(live.data))) throw writerBusy()
+      return edit(live)
+    })
+  }
+
+  function append<Type extends string>(live: Live, type: Type, data: ComparisonNativeEvent<Type>['data'], surfaceOp?: 'append', time = Date.now()) {
     const event: WorkbenchEvent = {
       type, seq: live.data.events.length, time, data, ...(surfaceOp ? { surfaceOp } : {}),
     }
     live.data.events.push(event)
+    try { persist(live.data) }
+    catch (error) { live.data.events.pop(); throw error }
     if (isTranscriptEvent(event)) live.transcriptSeq = event.seq
-    persist(live.data)
     for (const listener of eventListeners) {
       void Promise.resolve().then(() => listener(live.agent.session, event)).catch(error => {
         console.error('Qask session event:', failure(error))
@@ -327,7 +368,7 @@ export function createPiRuntime(options: PiRuntimeOptions) {
     return event
   }
 
-  function register(data: StoredSession, saved = false): Live {
+  function register(data: StoredSession, revision?: string): Live {
     // Historical models remain provenance, never a default for a new task window.
     const owner = data.events[data.inheritedEventCount + 1]
     if (owner?.type === 'plugin:dsh-multipane/comparison-candidate' && owner.data.taskModelManaged === true) {
@@ -357,29 +398,35 @@ export function createPiRuntime(options: PiRuntimeOptions) {
     }
     const agent: PiRuntimeAgent = {
       session,
-      get status() { return live.running || (live.attached && !live.attached.source.isIdle()) ? 'running' : 'idle' },
+      get status() {
+        return live.running || (live.attached && !live.attached.source.isIdle()) ||
+          hasRunningOwner(data) ? 'running' : 'idle'
+      },
       get liveReply() { return live.streamed },
       inbox,
       ctx: { get: key => serviceLookup(key, session) },
       model: {
         current: () => data.selection,
         recordedSelection: () => data.selection,
-        select(selection) {
-          if (agent.status === 'running') throw new Error('请等当前会话空闲后再切换模型')
-          if (data.liveSource) {
-            if (!live.attached) throw new Error('请在原 Pi 会话运行 /qask 重新连接')
-            return live.attached.source.selectModel(selection)
+        select: selection => editSession(session.id, current => {
+          if (current.agent.status === 'running') throw new Error('请等当前会话空闲后再切换模型')
+          if (current.data.archived) throw new Error('此会话已归档')
+          if (current.data.liveSource) {
+            if (!current.attached) throw new Error('请在原 Pi 会话运行 /qask 重新连接')
+            return current.attached.source.selectModel(selection)
           }
-          data.selection = { ...selection }
-          closeSdk(live)
-          append(live, 'model/selection', { ...selection })
-        },
+          const previous = current.data.selection
+          current.data.selection = { ...selection }
+          try { append(current, 'model/selection', { ...selection }) }
+          catch (error) { current.data.selection = previous; throw error }
+          closeSdk(current)
+        }),
       },
       followup: message => send(message, 'queue'),
       steer: message => send(message, 'steer'),
     }
     const live: Live = { data, agent, historyId: randomUUID(), transcriptSeq: data.events.findLast(isTranscriptEvent)?.seq ?? -1,
-      saved, aborting: false, streamed: '',
+      revision, aborting: false, streamed: '',
       admittedSteers: new Map(), shellExits: new Map() }
     sessions.set(session.id, live)
     return live
@@ -392,33 +439,67 @@ export function createPiRuntime(options: PiRuntimeOptions) {
     live.sdk = undefined
   }
 
-  function openStored(id: string) {
+  function readStoredSnapshot(id: string) {
+    let fd: number
+    try { fd = openSync(pathFor(id), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK) }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return
+      throw error
+    }
+    try {
+      const revision = fileRevision(fstatSync(fd, {bigint: true}))
+      const data = JSON.parse(readFileSync(fd, 'utf8')) as StoredSession
+      if (data?.header?.id !== id) throw invalidDeletionStorage()
+      return {data, revision}
+    } finally { closeSync(fd) }
+  }
+
+  function openStored(id: string): Live {
     const loaded = sessions.get(id)
     const file = pathFor(id)
-    if (loaded && (!loaded.saved || existsSync(file))) return loaded
-    if (loaded) {
-      closeSdk(loaded)
-      sessions.delete(id)
-    }
-    if (!existsSync(file)) throw missingSession(id)
-    const data = JSON.parse(readFileSync(file, 'utf8')) as StoredSession
-    const live = register(data, true)
-    if (processMayBeRunning(data.liveOwnerPid) || processMayBeRunning(data.runningOwnerPid)) return live
-    const unfinished = [...data.events].reverse().find(event => event.type === 'turn/start' || event.type === 'turn/end')
-    if (unfinished?.type === 'turn/start') {
-      append(live, 'turn/end', { turn: unfinished.data.turn, reason: { kind: 'interrupted' } })
-    }
-    if (data.liveSource) {
-      for (const [target, requests] of [['next-turn', data.nextTurn], ['next-step', data.nextStep]] as const) {
-        for (const request of [...requests]) removeQueue(live, request, target, 'unconfirmed')
+    if (loaded && loaded.revision === undefined) return loaded
+    const revision = revisionOf(file)
+    if (loaded && loaded.revision === revision) return recoverStored(loaded)
+    if (loaded?.running || loaded?.open || loaded?.attached) throw changedSession()
+    if (loaded) { closeSdk(loaded); sessions.delete(id) }
+    if (revision === undefined) throw missingSession(id)
+    const stored = readStoredSnapshot(id)
+    if (!stored) throw missingSession(id)
+    return recoverStored(register(stored.data, stored.revision))
+  }
+
+  function recoverStored(live: Live): Live {
+    const { data } = live
+    if (live.running || live.open || live.attached || hasLiveOwner(data) || hasRunningOwner(data)) return live
+    const unfinished = data.events.findLast(event => event.type === 'turn/start' || event.type === 'turn/end')
+    if (unfinished?.type !== 'turn/start' && !data.nextStep.length && !(data.liveSource && data.nextTurn.length)) return live
+    const release = acquireWriter(data.header.id)
+    if (!release) return live
+    try {
+      if (revisionOf(pathFor(data.header.id)) !== live.revision) return openStored(data.header.id)
+      if (unfinished?.type === 'turn/start') {
+        append(live, 'turn/end', { turn: unfinished.data.turn, reason: { kind: 'interrupted' } })
       }
-      return live
-    }
-    for (const request of [...data.nextStep]) {
-      removeQueue(live, request, 'next-step', 'recovered')
-      enqueue(live, { ...request, mode: 'queue' }, 'next-turn')
-    }
+      if (data.liveSource) {
+        for (const [target, requests] of [['next-turn', data.nextTurn], ['next-step', data.nextStep]] as const) {
+          for (const request of [...requests]) removeQueue(live, request, target, 'unconfirmed')
+        }
+      } else {
+        for (const request of [...data.nextStep]) {
+          removeQueue(live, request, 'next-step', 'recovered')
+          enqueue(live, { ...request, mode: 'queue' }, 'next-turn')
+        }
+      }
+    } finally { release() }
     return live
+  }
+
+  function checkoutHooks(live: Live, attached?: PiLiveConnection) {
+    return options.createTestHooks?.(evidence => {
+      if (realpathSync(live.data.cwd) === evidence.cwd && (!attached || live.attached?.source === attached)) {
+        append(live, TEST_CHECKOUT_RECORD, {...evidence, sessionId: live.data.header.id})
+      }
+    })
   }
 
   async function services(cwd: string, live?: Live) {
@@ -427,6 +508,11 @@ export function createPiRuntime(options: PiRuntimeOptions) {
       resourceLoaderOptions: {
         noExtensions: true,
         extensionFactories: live ? [pi => {
+          const witnesses = checkoutHooks(live)
+          if (witnesses) {
+            pi.on('tool_call', (event, ctx) => witnesses.start(event, ctx.cwd))
+            pi.on('tool_result', (event, ctx) => witnesses.finish(event, ctx.cwd))
+          }
           pi.on('before_agent_start', async event => {
             const addition = (await systemContext(live.agent)).trim()
             if (addition) return { systemPrompt: [event.systemPrompt, addition].join('\n\n') }
@@ -457,11 +543,7 @@ export function createPiRuntime(options: PiRuntimeOptions) {
   }
 
   function readSessionData(sessionId: string) {
-    const loaded = sessions.get(sessionId)
-    if (loaded) return loaded.data
-    const file = pathFor(sessionId)
-    if (!existsSync(file)) throw missingSession(sessionId)
-    return JSON.parse(readFileSync(file, 'utf8')) as StoredSession
+    return openStored(sessionId).data
   }
 
   function allowedSkillReferences(data: StoredSession, entries: Skill[]): PiSkillReference[] {
@@ -481,7 +563,7 @@ export function createPiRuntime(options: PiRuntimeOptions) {
     return allowedSkillReferences(data, loader.getSkills().skills)
   }
 
-  function promptWithSkillReferences(live: Live, request: PiPrompt, text: string) {
+  function promptWithSkillReferences(live: Live, request: QueuedPrompt, text: string) {
     if (request.source?.kind === 'agent') return text
     const requested = requestedSkillNames(text)
     if (!requested.length) return text
@@ -578,7 +660,7 @@ export function createPiRuntime(options: PiRuntimeOptions) {
   function checkedRead(live: Live) {
     const read = createReadToolDefinition(live.data.cwd)
     const original = read.execute.bind(read)
-    return {
+    return defineTool({
       ...read,
       async execute(...[id, args, signal, update, ctx]: Parameters<typeof read.execute>) {
         const path = await realpath(resolve(live.data.cwd, args.path))
@@ -594,7 +676,7 @@ export function createPiRuntime(options: PiRuntimeOptions) {
         }
         return original(id, { ...args, path }, signal, update, ctx)
       },
-    } as ToolDefinition<any>
+    })
   }
 
   function loadNativeMessages(data: StoredSession, manager: SessionManager) {
@@ -901,17 +983,20 @@ export function createPiRuntime(options: PiRuntimeOptions) {
     const binding = live?.attached
     if (!live || !binding) return
     live.attached = undefined
-    binding.unsubscribe()
-    clearTimeout(binding.retry)
-    for (const timer of binding.submitted.values()) clearTimeout(timer)
-    for (const [target, requests] of [['next-turn', live.data.nextTurn], ['next-step', live.data.nextStep]] as const) {
-      for (const request of [...requests]) {
-        removeQueue(live, request, target, binding.submitted.has(request.requestId) ? 'unconfirmed' : 'canceled')
+    try {
+      binding.unsubscribe()
+      clearTimeout(binding.retry)
+      for (const timer of binding.submitted.values()) clearTimeout(timer)
+      for (const [target, requests] of [['next-turn', live.data.nextTurn], ['next-step', live.data.nextStep]] as const) {
+        for (const request of [...requests]) {
+          removeQueue(live, request, target, binding.submitted.has(request.requestId) ? 'unconfirmed' : 'canceled')
+        }
       }
-    }
-    finishTurn(live, 'interrupted')
-    delete live.data.liveOwnerPid
-    persist(live.data)
+      finishTurn(live, 'interrupted')
+      delete live.data.liveOwnerPid
+      delete live.data.liveWriter
+      persist(live.data)
+    } finally { binding.releaseWriter() }
   }
 
   function syncAttachedSelection(live: Live, selection: PiSelection | undefined) {
@@ -974,8 +1059,19 @@ export function createPiRuntime(options: PiRuntimeOptions) {
     const sessionId = 'pi-live-' + createHash('sha256').update(JSON.stringify([source.id, cwd])).digest('hex')
     if (sessions.get(sessionId)?.attached?.source === source) return sessionId
     if (sessions.get(sessionId)?.attached) throw new Error('这个 Pi 会话已连接到工作台')
+    const releaseWriter = acquireWriter(sessionId)
+    if (!releaseWriter) throw new Error('这个 Pi 会话已连接到工作台')
+    try { return attachSessionUnderWriter(source, cwd, sessionId, releaseWriter) }
+    catch (error) {
+      releaseWriter()
+      throw error
+    }
+  }
+
+  function attachSessionUnderWriter(source: PiLiveConnection, cwd: string, sessionId: string,
+    releaseWriter: NonNullable<ReturnType<typeof acquireWriter>>) {
     const saved = readDeletionState(sessionId)
-    if (processMayBeRunning(saved?.data.liveOwnerPid)) throw new Error('这个 Pi 会话已连接到工作台')
+    if (saved && hasLiveOwner(saved.data)) throw new Error('这个 Pi 会话已连接到工作台')
     const history = source.history.filter((message): message is Message =>
       message.role === 'user' || message.role === 'assistant' || message.role === 'toolResult')
     const live = existsSync(pathFor(sessionId))
@@ -988,25 +1084,33 @@ export function createPiRuntime(options: PiRuntimeOptions) {
     if (!isDeepStrictEqual(existing, history.slice(0, existing.length))) {
       throw new Error('Pi 对话历史已改写。请在当前分支重新打开工作台。')
     }
-    live.data.title = source.title || live.data.title
-    live.data.liveOwnerPid = process.pid
-    replayHistory(live, history.slice(existing.length), source.isIdle())
-    syncAttachedSelection(live, source.selection)
-    persist(live.data)
-    const binding: NonNullable<Live['attached']> = { source, submitted: new Map(), unsubscribe: () => {} }
+    const binding: NonNullable<Live['attached']> = { source, submitted: new Map(), unsubscribe: () => {}, releaseWriter }
     live.attached = binding
     try {
-      binding.unsubscribe = source.subscribe(event => handleAttachedEvent(live, event))
+      live.data.title = source.title || live.data.title
+      live.data.liveOwnerPid = process.pid
+      live.data.liveWriter = releaseWriter.token
+      replayHistory(live, history.slice(existing.length), source.isIdle())
+      syncAttachedSelection(live, source.selection)
+      persist(live.data)
+      const detachEvents = source.subscribe(event => handleAttachedEvent(live, event))
+      const witnesses = checkoutHooks(live, source)
+      const detachTools = witnesses && source.observeTools?.(witnesses)
+      binding.unsubscribe = () => { detachEvents(); detachTools?.() }
       for (const event of source.initialEvents) handleAttachedEvent(live, event)
     }
-    catch (error) { detachLiveSession(sessionId); throw error }
+    catch (error) {
+      try { detachLiveSession(sessionId) } catch { /* Preserve the attachment error. */ }
+      throw error
+    }
     return sessionId
   }
 
   function enqueue(live: Live, request: QueuedPrompt, target: 'next-turn' | 'next-step') {
     const queue = target === 'next-turn' ? live.data.nextTurn : live.data.nextStep
     const start = queue.push(request) - 1
-    append(live, 'agent/inbox/spliced', { target, start, removedCount: 0, inserted: [request] })
+    try { append(live, 'agent/inbox/spliced', { target, start, removedCount: 0, inserted: [request] }) }
+    catch (error) { queue.splice(start, 1); throw error }
   }
 
   function removeQueue(live: Live, request: QueuedPrompt, target: 'next-turn' | 'next-step', outcome: string) {
@@ -1014,17 +1118,28 @@ export function createPiRuntime(options: PiRuntimeOptions) {
     const start = queue.findIndex(item => item.id === request.id)
     if (start < 0) return
     queue.splice(start, 1)
-    append(live, 'agent/inbox/spliced', { target, start, removedCount: 1, inserted: [], outcome })
+    try { append(live, 'agent/inbox/spliced', { target, start, removedCount: 1, inserted: [], outcome }) }
+    catch (error) { queue.splice(start, 0, request); throw error }
   }
 
   function schedule(live: Live) {
     if (live.data.liveSource) { scheduleAttached(live); return }
-    if (disposed || live.running || live.data.archived || !live.data.nextTurn.length) return
+    if (disposed || live.running || hasRunningOwner(live.data) || live.data.archived || !live.data.nextTurn.length) return
+    const releaseWriter = acquireWriter(live.data.header.id)
+    if (!releaseWriter) throw writerBusy()
     const request = live.data.nextTurn[0]
-    live.sharedWorktree = false
-    markSharedWorktrees(live)
-    live.data.runningOwnerPid = process.pid
-    persist(live.data)
+    try {
+      live.sharedWorktree = false
+      markSharedWorktrees(live)
+      live.data.runningOwnerPid = process.pid
+      live.data.runningWriter = releaseWriter.token
+      persist(live.data)
+    } catch (error) {
+      delete live.data.runningOwnerPid
+      delete live.data.runningWriter
+      releaseWriter()
+      throw error
+    }
     const running = (async () => {
       try {
         const sdk = await sdkFor(live)
@@ -1060,21 +1175,24 @@ export function createPiRuntime(options: PiRuntimeOptions) {
         }
         finishTurn(live, live.aborting ? 'aborted' : 'error', failure(error))
       } finally {
-        live.active = undefined
-        live.aborting = false
-        live.running = undefined
-        live.worktreeEvidence = undefined
-        live.sharedWorktree = false
-        for (const pending of [...live.data.nextStep]) {
-          removeQueue(live, pending, 'next-step', 'recovered')
-          enqueue(live, { ...pending, mode: 'queue' }, 'next-turn')
-        }
-        live.admittedSteers.clear()
-        live.shellExits.clear()
-        live.sdk?.agent.clearSteeringQueue()
-        delete live.data.runningOwnerPid
-        persist(live.data)
-        schedule(live)
+        try {
+          live.active = undefined
+          live.aborting = false
+          live.running = undefined
+          live.worktreeEvidence = undefined
+          live.sharedWorktree = false
+          for (const pending of [...live.data.nextStep]) {
+            removeQueue(live, pending, 'next-step', 'recovered')
+            enqueue(live, { ...pending, mode: 'queue' }, 'next-turn')
+          }
+          live.admittedSteers.clear()
+          live.shellExits.clear()
+          live.sdk?.agent.clearSteeringQueue()
+          delete live.data.runningOwnerPid
+          delete live.data.runningWriter
+          persist(live.data)
+          schedule(live)
+        } finally { releaseWriter() }
       }
     })()
     live.running = running
@@ -1085,7 +1203,10 @@ export function createPiRuntime(options: PiRuntimeOptions) {
     signal?.throwIfAborted()
     if (disposed) throw new Error('工作台服务已关闭')
     assertId(input.requestId)
-    const live = openStored(input.sessionId)
+    return editSession(input.sessionId, live => admitPrompt(live, input, signal))
+  }
+
+  function admitPrompt(live: Live, input: PiPrompt, signal?: AbortSignal) {
     if (live.data.archived) throw new Error('此会话已归档')
     if (input.mode !== 'queue' && input.mode !== 'steer') throw new Error('无效的发送方式')
     if (!Array.isArray(input.content)) throw new Error('无效的消息内容')
@@ -1126,7 +1247,10 @@ export function createPiRuntime(options: PiRuntimeOptions) {
   }
 
   async function cancel(sessionId: string, messageId: string) {
-    const live = openStored(sessionId)
+    return editSession(sessionId, live => cancelPending(live, messageId))
+  }
+
+  function cancelPending(live: Live, messageId: string) {
     const matches = (item: QueuedPrompt) => item.id === messageId || item.requestId === messageId
     const nextTurnRequest = live.data.nextTurn.find(matches)
     if (nextTurnRequest) {
@@ -1150,15 +1274,16 @@ export function createPiRuntime(options: PiRuntimeOptions) {
   }
 
   async function stop(sessionId: string) {
-    const live = openStored(sessionId)
-    if (live.attached && !live.attached.source.isIdle()) {
-      live.attached.source.abort()
+    return editSession(sessionId, async live => {
+      if (live.attached && !live.attached.source.isIdle()) {
+        live.attached.source.abort()
+        return true
+      }
+      if (!live.running) return false
+      live.aborting = true
+      await live.sdk?.abort()
       return true
-    }
-    if (!live.running) return false
-    live.aborting = true
-    await live.sdk?.abort()
-    return true
+    })
   }
 
   async function doCreate(id: string, options: PiCreateOptions) {
@@ -1222,7 +1347,12 @@ export function createPiRuntime(options: PiRuntimeOptions) {
   }
 
   function get(sessionId: string) {
-    return sessions.get(sessionId)?.agent
+    if (!sessions.has(sessionId)) return
+    try { return openStored(sessionId).agent }
+    catch (error) {
+      if ((error as {code?: unknown}).code === 'SESSION_QUERY_SESSION_NOT_FOUND') return
+      throw error
+    }
   }
 
   function observe(sessionId: string) {
@@ -1244,19 +1374,21 @@ export function createPiRuntime(options: PiRuntimeOptions) {
       streaming: agent.liveReply, model: agent.model.current(), status: agent.status,
       queue: [...agent.inbox.nextTurn, ...agent.inbox.nextStep],
       connection: data.liveSource ? attached ? 'connected' as const : 'disconnected' as const : undefined,
-      teamMember: data.header.origin === 'subagent', archived: readDisplayedArchive(sessionId, live),
+      teamMember: data.header.origin === 'subagent', archived: data.archived,
     }
   }
 
   function listSessions() {
-    return readdirSync(sessionsDir).filter(name => name.endsWith('.json')).map(name => {
+    return readdirSync(sessionsDir).filter(name => name.endsWith('.json')).flatMap(name => {
       const id = name.slice(0, -5)
-      const data = sessions.get(id)?.data ?? JSON.parse(readFileSync(pathFor(id), 'utf8')) as StoredSession
-      return {
+      const agent = get(id)
+      const data = sessions.get(id)?.data ?? readStoredSnapshot(id)?.data
+      if (!data) return []
+      return [{
         id, cwd: data.header.cwd, workingDirectory: data.cwd, title: data.title, archived: data.archived,
         origin: data.header.origin, parentSession: data.header.parentSession, model: data.selection,
-        status: sessions.get(id)?.agent.status ?? 'idle',
-      }
+        status: agent?.status ?? (hasRunningOwner(data) ? 'running' as const : 'idle' as const),
+      }]
     })
   }
 
@@ -1307,27 +1439,37 @@ export function createPiRuntime(options: PiRuntimeOptions) {
   }
 
   async function setDirectory(session: PiRuntimeSession, cwd: string) {
-    const live = openStored(session.id)
-    if (live.data.liveSource) throw new Error('Pi 当前会话的目录由终端管理')
-    if (live.running || live.agent.inbox.hasPending) throw new Error('请等会话空闲后再切换目录')
     const directory = await checkedDirectory(cwd)
-    if (live.data.permission !== 'danger-full-access' && !isWithin(live.data.header.cwd, directory)) {
-      throw new Error('受限会话的工作目录必须保留在授权目录内')
-    }
-    closeSdk(live)
-    live.data.cwd = directory
-    append(live, 'working-directory/change', { cwd: directory })
-    return directory
+    return editSession(session.id, live => {
+      if (live.data.liveSource) throw new Error('Pi 当前会话的目录由终端管理')
+      if (live.running || live.agent.inbox.hasPending) throw new Error('请等会话空闲后再切换目录')
+      if (live.data.permission !== 'danger-full-access' && !isWithin(live.data.header.cwd, directory)) {
+        throw new Error('受限会话的工作目录必须保留在授权目录内')
+      }
+      const previous = live.data.cwd
+      live.data.cwd = directory
+      try { append(live, 'working-directory/change', { cwd: directory }) }
+      catch (error) { live.data.cwd = previous; throw error }
+      closeSdk(live)
+      return directory
+    })
   }
 
   function rename(session: PiRuntimeSession, title: string) {
-    const live = openStored(session.id)
-    live.data.title = title.trim()
-    if (live.data.title) live.sdk?.setSessionName(live.data.title)
-    persist(live.data)
+    editSession(session.id, live => {
+      const previous = live.data.title
+      live.data.title = title.trim()
+      try { persist(live.data) }
+      catch (error) { live.data.title = previous; throw error }
+      if (live.data.title) live.sdk?.setSessionName(live.data.title)
+    })
   }
 
   function archive(sessionId: string, archived: boolean) {
+    return withWriter(sessionId, () => archiveUnderWriter(sessionId, archived))
+  }
+
+  function archiveUnderWriter(sessionId: string, archived: boolean) {
     const saved = readDeletionState(sessionId)
     if (!saved) throw missingSession(sessionId)
     const live = sessions.get(sessionId)
@@ -1342,9 +1484,11 @@ export function createPiRuntime(options: PiRuntimeOptions) {
       writeJson(saved.path, { ...saved.data, archived })
       return
     }
+    const before = live.data.archived
     live.data.archived = archived
+    try { persist(live.data) }
+    catch (error) { live.data.archived = before; throw error }
     if (archived) closeSdk(live)
-    persist(live.data)
   }
 
   const invalidDeletionStorage = () => new NativeSessionDeleteError('unsupported', '无法确认此 Pi 会话的存储位置。')
@@ -1368,7 +1512,10 @@ export function createPiRuntime(options: PiRuntimeOptions) {
           current.ino !== info.ino || current.ctimeMs !== info.ctimeMs) throw stale()
     }
     let raw: Buffer
-    try { raw = readFileSync(path, { flag: constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK }) }
+    try {
+      const file = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
+      try { raw = readFileSync(file) } finally { closeSync(file) }
+    }
     catch (error) {
       if (['ENOENT', 'ELOOP'].includes((error as NodeJS.ErrnoException).code ?? '')) throw stale()
       throw error
@@ -1390,26 +1537,71 @@ export function createPiRuntime(options: PiRuntimeOptions) {
     }
   }
 
-  function readDisplayedArchive(sessionId: string, live: Live): boolean | undefined {
-    const info = lstatSync(join(deletionDirectory(), sessionId + '.json'), {bigint: true, throwIfNoEntry: false})
-    if (!info) return
-    const revision = [info.dev, info.ino, info.ctimeNs, info.mtimeNs, info.size].join(':')
-    if (live.displayedArchive?.revision === revision) return live.displayedArchive.archived
-    const archived = readDeletionState(sessionId)?.data.archived
-    if (archived !== undefined) live.displayedArchive = { revision, archived }
-    return archived
-  }
-
   function sessionActivity(data: StoredSession, live: Live | undefined) {
-    if (live?.attached || processMayBeRunning(data.liveOwnerPid)) {
+    if (live?.attached || hasLiveOwner(data)) {
       return '此会话仍连接到 Pi 终端，请先断开工作台连接。'
     }
     const latestTurn = data.events.findLast(event => event.type === 'turn/start' || event.type === 'turn/end')
     if (creating.has(data.header.id) || live?.open || live?.running || live?.active || live?.turn !== undefined ||
-        processMayBeRunning(data.runningOwnerPid) ||
+        hasRunningOwner(data) ||
         latestTurn?.type === 'turn/start' || data.nextTurn.length || data.nextStep.length) {
       return '会话仍在运行或有待发消息，请处理后再删除。'
     }
+  }
+
+  /** Read only the native SDK header. Native histories need not be opened or imported to protect a branch. */
+  function nativeSessionDirectory(path: string) {
+    const file = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
+    try {
+      if (!fstatSync(file).isFile()) throw invalidDeletionStorage()
+      const block = Buffer.alloc(4096)
+      const chunks: Buffer[] = []
+      for (let total = 0; total < 1024 * 1024;) {
+        const size = readSync(file, block, 0, block.length, null)
+        const end = block.subarray(0, size).indexOf(10)
+        chunks.push(Buffer.from(block.subarray(0, end < 0 ? size : end)))
+        if (!size || end >= 0) {
+          const header = JSON.parse(Buffer.concat(chunks).toString('utf8'))
+          if (header?.type !== 'session' || typeof header.id !== 'string' || !header.id ||
+              typeof header.cwd !== 'string' || !isAbsolute(header.cwd)) throw invalidDeletionStorage()
+          return header.cwd as string
+        }
+        total += size
+      }
+      throw invalidDeletionStorage()
+    } finally { closeSync(file) }
+  }
+
+  /** Unlike the sidebar catalog, a proof of absence must account for every saved session. */
+  function referencedWorktreePaths(): Set<string> {
+    const paths = new Set<string>()
+    const add = (header: string, current: string) => { paths.add(header); paths.add(current) }
+    for (const session of creating.values()) add(session.cwd, session.workingDirectory)
+    for (const {data} of sessions.values()) add(data.header.cwd, data.cwd)
+    for (const file of readdirSync(deletionDirectory())) {
+      if (!file.endsWith('.json')) continue
+      const saved = readDeletionState(file.slice(0, -5))
+      if (!saved) throw invalidDeletionStorage()
+      add(saved.data.header.cwd, saved.data.cwd)
+    }
+    const nativeRoot = join(agentDir, 'sessions')
+    const override = options.agentDir === undefined ? process.env.PI_CODING_AGENT_SESSION_DIR : undefined
+    const roots = [...new Set([nativeRoot, ...(override ? [resolve(override)] : [])])]
+    for (const root of roots) {
+      if (!lstatSync(root, {throwIfNoEntry: false})) continue
+      const folders = [realpathSync(root)]
+      for (const entry of readdirSync(folders[0], {withFileTypes: true})) {
+        if (entry.isDirectory() || entry.isSymbolicLink() && !entry.name.endsWith('.jsonl')) {
+          folders.push(realpathSync(join(folders[0], entry.name)))
+        }
+      }
+      for (const folder of new Set(folders)) {
+        for (const file of readdirSync(folder)) {
+          if (file.endsWith('.jsonl')) paths.add(nativeSessionDirectory(join(folder, file)))
+        }
+      }
+    }
+    return paths
   }
 
   function activeWorktreeSessions(cwd: string) {
@@ -1469,6 +1661,10 @@ export function createPiRuntime(options: PiRuntimeOptions) {
   }
 
   function removeSession(sessionId: string, options: NativeSessionDeletionOptions, hasPendingApproval: () => boolean) {
+    return withWriter(sessionId, () => removeSessionUnderWriter(sessionId, options, hasPendingApproval))
+  }
+
+  function removeSessionUnderWriter(sessionId: string, options: NativeSessionDeletionOptions, hasPendingApproval: () => boolean) {
     const target = deletionTarget(sessionId, options)
     if (!target) return // The shared deletion service may be retrying after the record was removed.
     if (target.preview.blockedReason || hasPendingApproval()) {
@@ -1510,7 +1706,10 @@ export function createPiRuntime(options: PiRuntimeOptions) {
   }
 
   function setWorkspacePermission(session: PiRuntimeSession, permission: 'read-only' | 'workspace-write') {
-    const live = openStored(session.id)
+    return editSession(session.id, live => updateWorkspacePermission(live, permission))
+  }
+
+  function updateWorkspacePermission(live: Live, permission: 'read-only' | 'workspace-write') {
     if (live.data.liveSource) throw new Error('Pi 当前会话的工具权限由终端管理')
     if (live.agent.status !== 'idle' || live.agent.inbox.hasPending || live.data.archived) {
       throw new Error('请等会话空闲后再更改权限')
@@ -1538,7 +1737,8 @@ export function createPiRuntime(options: PiRuntimeOptions) {
     create, resolveAgent, get, observe, readConversation, listSessions, importSession, models, requireModel, requireSessionModel, setWorkspacePermission,
     sessionSkillReferences,
     sessionDirectory: (id: string) => readSessionData(id).cwd,
-    attachLiveSession, detachLiveSession, activeWorktreeSessions,
+    attachLiveSession, detachLiveSession, activeWorktreeSessions, referencedWorktreePaths,
+    sessionExists: (id: string) => creating.has(id) || sessions.has(id) || Boolean(readDeletionState(id)),
     sessionArchived: (id: string) => readDeletionState(id)?.data.archived,
     sessionDeletion: {
       preview(id: string, options?: NativeSessionDeletionOptions) {
@@ -1568,7 +1768,7 @@ export function createPiRuntime(options: PiRuntimeOptions) {
         return event?.type === 'workspace/changes' ? event.data.changes[index]?.diff : undefined
       },
     },
-    flush(session: PiRuntimeSession) { persist(openStored(session.id).data) },
+    flush(session: PiRuntimeSession) { openStored(session.id) },
     policy(session?: PiRuntimeSession) {
       const live = session && openStored(session.id)
       return {
@@ -1578,8 +1778,7 @@ export function createPiRuntime(options: PiRuntimeOptions) {
     },
     approval(session: PiRuntimeSession) { return openStored(session.id).data.approval },
     appendEvent(sessionId: string, type: string, data: WorkbenchEvent['data'], surfaceOp?: 'append') {
-      const live = openStored(sessionId)
-      return append(live, type, { turn: live.turn, ...data }, surfaceOp)
+      return editSession(sessionId, live => append(live, type, { turn: live.turn, ...data }, surfaceOp))
     },
     setServiceLookup(lookup: typeof serviceLookup) { serviceLookup = lookup },
     setTools(factory: typeof getTools) { getTools = factory },

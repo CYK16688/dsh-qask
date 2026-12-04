@@ -15,11 +15,13 @@ import type {
 import { PRESETS } from './layout-ui.js'
 import type { LayoutPresetId } from '../../workbench-core/src/layout.js'
 import type { InitialGitPreview, WorkbenchGitState } from '../../workbench-core/src/comparison-git-setup.js'
+import type { IntegrationPreview, IntegrationStep } from '../../workbench-core/src/comparison-git-merge.js'
 import { comparisonPreferences } from '../../workbench-core/src/comparison-settings.js'
 import type { NativeConversationKit } from './host-contract.js'
 import type { PaneLayout } from '../../workbench-core/src/store.js'
 import type { OpenWorkbenchGroupMenu } from './workbench-groups.js'
 import { verifiedTestStatus } from '../../workbench-core/src/test-evidence.js'
+import type { WorkbenchAdoptionCapabilities } from '../../workbench-core/src/host.js'
 
 export interface ReactHost {
   createElement(type: any, props: any, ...children: any[]): any
@@ -59,6 +61,10 @@ export interface Services {
   directWorktreeCleanupOnly?: boolean
   workbenchCleanupActions?: boolean
   explicitWorkbenchActions?: boolean
+  prepareConflictsWithGit?(preview: IntegrationPreview, step: IntegrationStep, cwd?: string):
+    {waiting?: string; instructions?: string[]; prompt?: string} | undefined
+  webSettingsInWorkbench?: boolean
+  adoption?: WorkbenchAdoptionCapabilities & { reviewBeforeAdoption?: boolean }
   localizeLabel?(label: string): string
   request(method: string, payload: object, signal?: AbortSignal): Promise<Reply>
   NativeConversation: (props: any) => any
@@ -72,6 +78,9 @@ export interface Services {
   appendNativeDraft?(sessionId: string, text: string): boolean
   readNativeDraft?(sessionId: string): 'empty' | 'present' | 'busy' | 'unknown'
   preserveNativeDraft?(sessionId: string): boolean
+  captureRoundDrafts?(run: ComparisonRun, decisionId: string, routeIds?: readonly string[]): void
+  restoreRoundDrafts?(run: ComparisonRun, routeIds?: readonly string[]): void
+  clearRoundDrafts?(runId: string): void
   discardNativeDraft?(sessionId: string): boolean
   openWorkspaceDirectory?(cwd: string): Promise<boolean>
   canReviewWorkspaceChanges?(): boolean
@@ -285,6 +294,7 @@ export interface ComparisonPresentation {
   choice?: PaneLayout
   defaultLayout: DefaultLayout
   focused?: string
+  manuallyFocusedDecision?: string
 }
 
 export interface ComparisonWebReturnView extends ComparisonPresentation {
@@ -312,6 +322,15 @@ export function savedPresentation(id?: string): ComparisonPresentation | undefin
       return { ...value, focused: typeof value.focused === 'string' ? value.focused : undefined }
     }
   } catch { /* Local presentation can be reconstructed when storage is unavailable. */ }
+}
+
+/** Remove local-only records once the host has deleted the workbench itself. */
+export function clearWorkbenchLocalState(runId: string): void {
+  const storage = browserStorage()
+  if (!storage?.removeItem || !runId) return
+  for (const key of [presentationKey(runId), 'qask:adoption-cleanup:' + runId, 'dsh-multipane:merge-conflict:' + runId]) {
+    try { storage.removeItem(key) } catch { /* Other records can still be removed. */ }
+  }
 }
 
 export function comparisonSections(replies: readonly string[]): Array<{ label: string; text: string }> | undefined {
@@ -500,8 +519,9 @@ export function resultVersions(route: ComparisonRoute, includePending = true): E
 export function comparisonRecipients(run: ComparisonRun, chosen: readonly string[] | null, expanded = false): ComparisonRoute[] {
   if (run.dismissedAt || (run.nativeWorkbench && run.entry === 'task' &&
     (run.phase === 'waiting_source' || run.phase === 'preparing'))) return []
-  return run.routes.filter((route) => route.sessionId && route.cwd && !route.cleanedAt && !route.releasedWorktree && !route.detachedAt && followupReady.has(route.phase)
-    && (!run.selection || (route.id === run.selection.routeId
+  const continuingRound = run.adoptionRound && run.adoptionRound.decisionId === (run.selection?.decisionId ?? run.selection?.selectedAt)
+  return run.routes.filter((route) => route.sessionId && route.cwd && !route.cleanedAt && !route.purgedAt && !route.releasedWorktree && !route.detachedAt && followupReady.has(route.phase)
+    && (continuingRound && expanded ? route.id !== mainlineId : !run.selection || (route.id === run.selection.routeId
       ? !run.selection.sessionId || route.sessionId === run.selection.sessionId : run.nativeWorkbench && expanded))
     && (chosen === null || chosen.includes(route.id)))
 }

@@ -1,6 +1,8 @@
 import { createHash } from 'node:crypto'
-import { lstat, readdir, realpath, unlink } from 'node:fs/promises'
+import { lstat, mkdir, open, readdir, realpath, rm, unlink } from 'node:fs/promises'
 import { basename, dirname, isAbsolute, join, relative, sep } from 'node:path'
+import { optionalDshService } from './optional-host-service.js'
+import { activeDshWorkbenchData } from './workbench-data.js'
 
 import {
   NativeSessionDeleteError,
@@ -15,6 +17,7 @@ const logFilename = /^session(?:\.v([1-9]\d*))?\.jsonl(?:\.zstd)?$/
 const busyText = '此会话或其子任务仍在运行，或有待处理消息。请先结束再删除。'
 const occupiedText = 'DSH 仍在使用此会话，请稍后重试。'
 const storageText = '当前 DSH 无法安全确认此会话的记录位置。'
+const projectionCacheText = '当前 DSH 无法安全清理会话投影缓存。'
 
 function absolutePath(value: unknown): value is string {
   return typeof value === 'string' && isAbsolute(value) && !value.includes('\0')
@@ -38,8 +41,20 @@ export interface NativeSessionDeletionLifecycle {
   allowSubagent?(sessionId: string, parentSessionId: string | undefined): boolean
 }
 
-export function createNativeSessionDeletion(ctx: any, lifecycle: NativeSessionDeletionLifecycle = {}): NativeSessionDeletionPort {
-  const service = (key: string) => ctx.get?.(key) ?? ctx[key]
+interface ProjectionCacheTable {
+  get(sessionId: string): unknown
+  delete(sessionId: string): Promise<boolean>
+}
+
+function defaultIndexCleanupDirectory(): string {
+  const {legacyPanesDirectory, sessionDeletionDirectory} = activeDshWorkbenchData().paths
+  return join(legacyPanesDirectory ?? dirname(sessionDeletionDirectory), 'session-deletion-indices')
+}
+
+export function createNativeSessionDeletion(ctx: any, lifecycle: NativeSessionDeletionLifecycle = {},
+  indexCleanupDirectory = defaultIndexCleanupDirectory(),
+): NativeSessionDeletionPort {
+  const service = (key: string) => optionalDshService(ctx, key)
   const persistence = () => {
     const store = service('sessionPersistence')
     if (!absolutePath(store?.root) || typeof store.stat !== 'function' ||
@@ -59,6 +74,52 @@ export function createNativeSessionDeletion(ctx: any, lifecycle: NativeSessionDe
   }
   const live = (id: string) => Boolean(service('sessions')?.get?.(id) || service('agents')?.get?.(id))
   const inflight = new Set<string>()
+
+  function indexCleanupPath(id: string) {
+    return join(indexCleanupDirectory, createHash('sha256').update(id).digest('hex'))
+  }
+
+  async function indexCleanupPending(path: string): Promise<boolean> {
+    const entry = await lstat(path).catch(error => {
+      if (error.code !== 'ENOENT') throw error
+    })
+    if (entry && !entry.isFile()) throw new Error(projectionCacheText)
+    return entry !== undefined
+  }
+
+  async function markIndexCleanup(path: string) {
+    await mkdir(indexCleanupDirectory, { recursive: true, mode: 0o700 })
+    try {
+      const marker = await open(path, 'wx', 0o600)
+      try { await marker.sync() } finally { await marker.close() }
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'EEXIST' || !await indexCleanupPending(path)) throw error
+    }
+  }
+
+  function projectionCacheTable(required = false): ProjectionCacheTable | undefined {
+    try {
+      const key = 'sessionProjectionCache'
+      const active: unknown = ctx.get?.(key)
+      // Cordis's non-strict lookup can identify a registered service that is
+      // still initializing or stopping. Only use an active service's table.
+      if (active === undefined && ctx.get?.(key, false) !== undefined) {
+        throw new NativeSessionDeleteError('unsupported', projectionCacheText)
+      }
+      const cache = active === undefined ? service(key) : active
+      if (cache === undefined && !required) return
+      // The cache table is host-internal; a replaced or getter-only field must
+      // fail closed instead of aborting the deletion halfway through.
+      const table = cache?.table as ProjectionCacheTable | undefined
+      if (typeof table?.get !== 'function' || typeof table?.delete !== 'function') {
+        throw new NativeSessionDeleteError('unsupported', projectionCacheText)
+      }
+      return table
+    } catch (error) {
+      if (error instanceof NativeSessionDeleteError) throw error
+      throw new NativeSessionDeleteError('unsupported', projectionCacheText, { cause: error })
+    }
+  }
 
   async function activity(id: string, values?: any) {
     const agent = service('agents')?.get?.(id)
@@ -144,12 +205,23 @@ export function createNativeSessionDeletion(ctx: any, lifecycle: NativeSessionDe
     if (live(id)) throw new NativeSessionDeleteError('busy', occupiedText)
   }
 
-  async function removeIndex(id: string, registry: any) {
+  async function removeIndex(id: string, registry: any, hadProjectionCache: boolean) {
+    try {
+      const path = indexCleanupPath(id)
+      const table = projectionCacheTable(hadProjectionCache || await indexCleanupPending(path))
+      if (table) {
+        await table.delete(id)
+        if (table.get(id) !== undefined) throw new Error('DSH session projection cache still contains the deleted session')
+        await rm(path, { force: true })
+      }
+    } catch (error) {
+      // The logs can already be gone. Keep the confirmed deletion pending
+      // until a retry can clear the derived record.
+      throw new NativeSessionDeleteError('pending', 'DSH 会话投影缓存清理尚未完成。', { cause: error })
+    }
     for (const project of registry.list()) {
       if (project.sessionIds.includes(id)) await project.detachSession(id)
     }
-    const projectionTable = service('sessionProjectionCache')?.table
-    if (typeof projectionTable?.delete === 'function') await projectionTable.delete(id)
     const query = service('sessionQuery')
     if (typeof query?.searchSessions === 'function') {
       try {
@@ -193,6 +265,7 @@ export function createNativeSessionDeletion(ctx: any, lifecycle: NativeSessionDe
     async preview(sessionId: string, options: NativeSessionDeletionOptions = {}) {
       validSessionId(sessionId)
       workspace()
+      projectionCacheTable()
       const agent = service('agents')?.get?.(sessionId)
       const sessions = service('sessions')
       if (agent?.status === 'idle' && !agent.inbox?.hasPending && lifecycle.canReleaseIdle?.(sessionId) &&
@@ -218,6 +291,7 @@ export function createNativeSessionDeletion(ctx: any, lifecycle: NativeSessionDe
       try {
         const store = persistence()
         const registry = workspace()
+        const hadProjectionCache = projectionCacheTable() !== undefined
         if (live(sessionId) && lifecycle.canReleaseIdle?.(sessionId) && lifecycle.releaseIdle) {
           const beforeRelease = await inspect(sessionId, store, options.parentSessionId)
           expectRevision(beforeRelease.revision, options.expectedRevision)
@@ -227,7 +301,7 @@ export function createNativeSessionDeletion(ctx: any, lifecycle: NativeSessionDe
         await assertCold(sessionId)
         const first = await location(sessionId, store)
         if (!first) {
-          await removeIndex(sessionId, registry)
+          await removeIndex(sessionId, registry, hadProjectionCache)
           return
         }
         // Use the host's kernel lease without opening a write handle, which can
@@ -265,14 +339,18 @@ export function createNativeSessionDeletion(ctx: any, lifecycle: NativeSessionDe
           }
           if (!logs.includes(target.path)) throw new NativeSessionDeleteError('stale', '会话记录已经变化，请重新查看删除确认。')
           await assertCold(sessionId)
+          const indexPath = indexCleanupPath(sessionId)
+          const cacheBeforeArchive = projectionCacheTable(hadProjectionCache || await indexCleanupPending(indexPath)) !== undefined
           await registry.archiveSession(sessionId)
+          const activeProjectionCache = projectionCacheTable(cacheBeforeArchive) !== undefined
+          if (activeProjectionCache) await markIndexCleanup(indexPath)
           // Remove older generations first so an interrupted deletion keeps the
           // selected log visible to a retry. The directory and its contents that
           // are not verified chat logs stay in place, including the lease inode.
           for (const path of logs) if (path !== target.path) await unlink(path)
           await unlink(target.path)
           if (await store.stat(sessionId)) throw new NativeSessionDeleteError('stale', 'DSH 仍能读取此会话，请重新检查。')
-          await removeIndex(sessionId, registry)
+          await removeIndex(sessionId, registry, activeProjectionCache)
         } finally {
           await lease.release()
         }

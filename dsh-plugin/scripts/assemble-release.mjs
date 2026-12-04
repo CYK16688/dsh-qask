@@ -6,9 +6,9 @@ const repository = join(root, '..')
 const notices = ['LICENSE', 'NOTICE', 'COMMERCIAL-LICENSE.md']
 const source = join(root, 'release-source')
 const inputs = {
-  'dsh-plugin': ['package.json', 'package-lock.json', 'tsconfig.json', 'cordis.patch.yml', 'icon.svg', 'README.md', 'docs/user-guide.md', 'docs/release.md', 'locale', 'src', 'scripts', 'test'],
+  'dsh-plugin': ['package.json', 'package-lock.json', 'tsconfig.json', 'cordis.patch.yml', 'icon.svg', 'README.md', 'docs/user-guide.md', 'docs/release.md', 'locale', 'media', 'src', 'scripts', 'test'],
   'workbench-core': ['package.json', 'src', 'test'],
-  'workbench-ui': ['package.json', 'src'],
+  'workbench-ui': ['package.json', 'src', 'test'],
 }
 
 await rm(source, { recursive: true, force: true })

@@ -36,7 +36,8 @@ concurrency:
 jobs:
   package:
     if: github.repository_id == '1476371050' && github.ref == 'refs/heads/main'
-    runs-on: ubuntu-latest
+    # Use the same kernel and sandbox validation environment as Plugin CI.
+    runs-on: ubuntu-24.04
     timeout-minutes: 45
     env:
       PLUGIN: ${{ inputs.package == 'pi-qask-workbench' && 'pi-plugin' || 'dsh-plugin' }}

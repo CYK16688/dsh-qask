@@ -12,7 +12,8 @@ permissions:
 jobs:
   package:
     name: Test and pack ${{ matrix.plugin }}
-    runs-on: ubuntu-latest
+    # Keep the Linux kernel baseline explicit for Pi's user-namespace sandbox tests.
+    runs-on: ubuntu-24.04
     timeout-minutes: 45
     strategy:
       fail-fast: false

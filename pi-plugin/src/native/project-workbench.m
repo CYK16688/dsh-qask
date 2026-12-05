@@ -186,6 +186,8 @@ int main(int argc, const char *argv[]) {
         NSMenuItem *edit = [NSMenuItem new]; [menu addItem:edit]; edit.submenu = [[NSMenu alloc] initWithTitle:@"编辑"];
         for (NSArray *item in @[@[@"撤销",@"undo:",@"z"],@[@"剪切",@"cut:",@"x"],@[@"复制",@"copy:",@"c"],@[@"粘贴",@"paste:",@"v"],@[@"全选",@"selectAll:",@"a"]])
             [edit.submenu addItemWithTitle:item[0] action:NSSelectorFromString(item[1]) keyEquivalent:item[2]];
+        [edit.submenu addItem:NSMenuItem.separatorItem];
+        [edit.submenu addItemWithTitle:@"开始听写…" action:@selector(startDictation:) keyEquivalent:@""];
         NSApp.mainMenu = menu;
         [NSApp run];
         return app.ready ? 0 : 1;

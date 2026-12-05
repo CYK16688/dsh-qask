@@ -32,7 +32,7 @@ export default function qask(pi) {
       const active = new AbortController()
       presentation = active
       try {
-        await runPiWorkbench(ctx.ui, instance.request, { cwd: ctx.cwd, sessionId, runId, fresh,
+        await runPiWorkbench(ctx.ui, instance.request, { cwd: ctx.cwd, sessionId, runId, fresh, broadcastFiles: instance.broadcastFiles,
           openWeb: instance.canOpenProject ? () => instance.openWeb() : undefined,
           openProject: instance.canOpenProject ? view => instance.openProject(view) : undefined, signal: active.signal })
       } catch (error) {

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { mkdtemp, mkdir, realpath, rm } from 'node:fs/promises'
+import { mkdtemp, mkdir, readFile, realpath, rm, truncate, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
@@ -229,10 +229,124 @@ test('native comparison, adoption and next broadcast retain the decision and eac
   assert.ok(calls.findIndex(c => c.method === 'comparison.round.prepare') < calls.findIndex(c => c.method === 'comparison.followup'))
 })
 
+test('Pi terminal broadcasts original bytes with route-scoped receipts and retries only the failed window', async t => {
+  const dir = await realpath(await mkdtemp(join(tmpdir(), 'qask-native-attachments-')))
+  const cwd = join(dir, 'project'), agentDir = join(dir, 'agent'), dataDir = join(dir, 'state')
+  await Promise.all([mkdir(cwd), mkdir(agentDir)])
+  const image = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAACklEQVR4nGNgAAAAAgABSK+kcQAAAABJRU5ErkJggg==', 'base64')
+  const text = Buffer.from('原始文件\n')
+  await Promise.all([writeFile(join(cwd, 'preview.png'), image), writeFile(join(cwd, 'note file.txt'), text)])
+  const instance = await startWorkbench({agentDir, dataDir})
+  t.after(async () => { await instance.close(); await rm(dir, {recursive:true,force:true}) })
+  const run = await instance.request('comparison.standalone.open', {
+    cwd, layout:'dual', nativeWorkbench:true, chatOnly:true, clientRequestId:'native-broadcast-fixture',
+  })
+  for (const route of run.routes) {
+    const {sessionId} = await instance.request('api/session/create', {cwd})
+    route.sessionId = sessionId
+  }
+  const [first, second] = run.routes
+  const attempts = [], delivered = [], retries = []
+  const transport = {
+    ...instance.broadcastFiles,
+    upload: {
+      ...instance.broadcastFiles.upload,
+      async uploadImage(id, file, media, name, signal) {
+        attempts.push({id, media, name, bytes:Buffer.from(await file.arrayBuffer())})
+        if (id === second.sessionId && attempts.filter(item => item.id === id).length === 1) {
+          throw new Error('fixture upload interruption')
+        }
+        return instance.broadcastFiles.upload.uploadImage(id, file, media, name, signal)
+      },
+    },
+  }
+  run.broadcasts = []
+  let batch
+  async function request(method, data) {
+    if (method === 'comparison.get') return run
+    if (method === 'api/browser/preferences') return {}
+    if (method === 'comparison.followup.reserve') {
+      assert.equal(data.mode, 'steer')
+      assert.equal(data.text, '', 'attachment-only broadcast should be available')
+      assert.deepEqual(data.routeIds, [first.id, second.id])
+      assert.deepEqual(data.attachments.map(({name, type}) => [name, type]), [
+        ['preview.png', 'image/png'], ['note file.txt', 'application/octet-stream'],
+      ])
+      assert.ok(data.attachments.every(item => /^[0-9a-f]{64}$/.test(item.sha256)))
+      batch = {id:data.clientRequestId, attachments:data.attachments}
+      run.broadcasts = [batch]
+      for (const route of run.routes) route.dispatches.push({
+        id:'dispatch-' + route.id, broadcastId:batch.id, hasAttachments:true, phase:'not-sent', question:'附件广播',
+      })
+      return run
+    }
+    if (method === 'comparison.followup.deliver') {
+      const route = run.routes.find(item => item.id === data.delivery.routeId)
+      assert.equal(data.delivery.sessionId, route.sessionId)
+      assert.equal(data.delivery.dispatchId, route.dispatches[0].id)
+      assert.equal(data.clientRequestId, batch.id)
+      delivered.push(route.id)
+      if (route === second) {
+        assert.match(data.uploadErrors?.[route.id] ?? JSON.stringify(data.attachmentReceipts), /fixture upload interruption/)
+        assert.equal(data.attachmentReceipts, undefined)
+        route.dispatches[0].error = '附件上传失败'
+      } else {
+        assert.ok(data.attachmentReceipts, data.uploadErrors?.[route.id] || 'Missing attachment receipts')
+        const receipts = data.attachmentReceipts[route.id]
+        assert.equal(receipts.length, 2)
+        assert.deepEqual(await readFile(join(dataDir, 'attachments', receipts[0], 'preview.png')), image)
+        assert.deepEqual(await readFile(join(dataDir, 'attachments', receipts[1], 'note file.txt')), text)
+        route.dispatches[0].phase = 'sent'
+      }
+      return {accepted:true}
+    }
+    if (method === 'comparison.followup.retry') {
+      retries.push(data.routeId)
+      assert.equal(data.routeId, second.id)
+      assert.equal(data.broadcastId, batch.id)
+      assert.equal(data.dispatchId, second.dispatches[0].id)
+      assert.equal(data.attachmentReceipts.length, 2)
+      assert.deepEqual(await readFile(join(dataDir, 'attachments', data.attachmentReceipts[0], 'preview.png')), image)
+      assert.deepEqual(await readFile(join(dataDir, 'attachments', data.attachmentReceipts[1], 'note file.txt')), text)
+      second.dispatches[0].phase = 'sent'
+      return run
+    }
+    throw new Error(method)
+  }
+  const send = terminal([['select','广播附件或引导当前轮次'], ['select','完成选择'], ['select','引导当前轮次'],
+    ['editor',''], ['editor','preview.png\nnote file.txt'], ['select','返回 Pi']])
+  const entry = {cwd, runId:run.id, signal:AbortSignal.timeout(15000), broadcastFiles:transport}
+  await runPiWorkbench(send.ui, request, entry)
+  send.verify()
+  assert.deepEqual(delivered.sort(), [first.id, second.id].sort())
+  await Promise.all([rm(join(cwd, 'preview.png')), writeFile(join(cwd, 'note file.txt'), '修改后的版本')])
+  const retry = terminal([['select','核对或补发广播'], ['select',second.title], ['select','返回 Pi']])
+  // A separate TUI invocation recovers the original bytes from Pi's persisted cache.
+  await runPiWorkbench(retry.ui, request, entry)
+  retry.verify()
+  assert.deepEqual(retries, [second.id])
+  assert.equal(attempts.filter(attempt => attempt.id === first.sessionId).length, 1, 'the sent window must not receive another upload')
+  assert.ok(attempts.every(attempt => attempt.bytes.equals(image)))
+
+  for (const [paths, diagnosis] of [
+    [Array.from({length:17}, (_, i) => 'file-' + i).join('\n'), /最多发送 16 个附件/],
+    ['oversized.bin', /每个附件最多 20 MiB/],
+  ]) {
+    await writeFile(join(cwd, 'oversized.bin'), '')
+    await truncate(join(cwd, 'oversized.bin'), 20 * 1024 * 1024 + 1)
+    const rejected = terminal([['select','广播附件或引导当前轮次'], ['select','完成选择'], ['select','按顺序排队'],
+      ['editor',''], ['editor',paths]])
+    await assert.rejects(runPiWorkbench(rejected.ui, request, entry), diagnosis)
+    rejected.verify()
+  }
+  assert.deepEqual(retries, [second.id])
+  assert.equal(delivered.length, 2)
+})
+
 test('Pi terminal selects commit paths and requires confirmation against the exact merge preview', async () => {
-  const run = {id:'workbench', sourceCwd:'/repo', mode:'trial', entry:'standalone', phase:'ready',
-    mergeTarget:{cwd:'/repo'}, routes:['A','B'].map(id => ({id, sessionId:id, title:id, cwd:'/repo-'+id,
-      phase:'idle', branch:id, dispatches:[], allocatedWorktree:{linked:{ready:true}}}))}
+  const run = {id:'workbench', sourceCwd:'/repo', mode:'trial', entry:'standalone', nativeWorkbench:true, phase:'ready',
+    mergeTarget:{cwd:'/repo'}, routes:['A','B'].map(id => ({id, sessionId:id, title:id, cwd:'/repo-'+id, repoRoot:'/repo-'+id,
+      phase:'idle', branch:id, dispatches:[], allocatedWorktree:{path:'/repo-'+id, branch:id, createdBranch:id, linked:{ready:true}}}))}
   const records = []
   const gitRequest = async (method, data) => {
     records.push({method,data})
@@ -258,6 +372,96 @@ test('Pi terminal selects commit paths and requires confirmation against the exa
     {runId:run.id,routeId:'A',fingerprint:'before',paths:['reviewed.txt'],message:'selected only'})
   assert.deepEqual(records.filter(c => c.method === 'comparison.git.integration.apply').map(c => c.data),
     [{runId:run.id,routeIds:['B','A'],fingerprint:'merge-before'}])
+})
+
+test('Pi terminal selects a checked-out target and repeats the merge preview after committing source files', async () => {
+  const source = {id:'A', sessionId:'source', title:'A', cwd:'/repo-A', repoRoot:'/repo-A', phase:'idle', branch:'candidate',
+    dispatches:[], allocatedWorktree:{path:'/repo-A', branch:'candidate', createdBranch:'candidate', linked:{ready:true}}}
+  const run = {id:'run', sourceCwd:'/repo', entry:'standalone', nativeWorkbench:true, phase:'ready',
+    mergeTarget:{cwd:'/repo'}, routes:[source]}
+  const main = {cwd:'/repo',branch:'main',head:'main-head'}
+  const release = {cwd:'/repo-release',branch:'release',head:'release-head'}
+  const merge = {targetBranch:release.branch,targetCwd:release.cwd}
+  const records = []
+  let committed = false
+  const request = async (method, data) => {
+    records.push({method,data})
+    switch (method) {
+      case 'comparison.get': case 'api/browser/preferences': return run
+      case 'comparison.git.integration.preview':
+        if (!data.merge) return {target:main, targets:[main,release], steps:[], canApply:false}
+        assert.deepEqual(data.merge,merge)
+        return committed ? {target:release, steps:[], canApply:true, fingerprint:'new-release-preview'} :
+          {target:release, steps:[], canApply:false, fingerprint:'',
+            uncommitted:{cwd:source.cwd,sessionId:source.sessionId,files:['a.txt'],truncated:false}}
+      case 'comparison.git.commit.preview': return {branch:source.branch, head:'base', fingerprint:'selected-file', files:[{path:'a.txt'}]}
+      case 'comparison.git.commit.apply': committed = true; return {branch:source.branch,head:'new-commit'}
+      case 'comparison.git.integration.apply': return {applied:true,target:release}
+      case 'comparison.git.integration.cleanup': return {removed:[source.cwd],kept:[]}
+      default: throw new Error(method)
+    }
+  }
+  const view = terminal([['select','合入所选窗口'],['select','☐ A'],['select','完成选择'],['select','release · /repo-release'],
+    ['select','选择文件并提交'],['select','☐ a.txt'],['select','完成选择'],['editor','one reviewed file'],['confirm',true],
+    ['confirm',true],['select','返回 Pi']])
+  await runPiWorkbench(view.ui,request,{cwd:'/repo',runId:run.id,signal:new AbortController().signal})
+  view.verify()
+  const scope = {runId:run.id,routeIds:['A']}
+  assert.deepEqual(records.filter(item => item.method === 'comparison.git.integration.preview').map(item => item.data),
+    [scope,{...scope,merge},{...scope,merge}])
+  assert.deepEqual(records.filter(item => item.method === 'comparison.git.commit.apply').map(item => item.data),
+    [{runId:run.id,routeId:'A',fingerprint:'selected-file',paths:['a.txt'],message:'one reviewed file'}])
+  assert.deepEqual(records.filter(item => item.method === 'comparison.git.integration.apply').map(item => item.data),
+    [{...scope,merge,fingerprint:'new-release-preview'}])
+  assert.match(view.screens.flat().join('\n'), /未提交改动.*repo-A/)
+  run.integrations = [{id:'receipt',target:release,after:'release-merged',sources:[{routeId:source.id,label:source.title,worktree:{path:source.repoRoot}}]}]
+  const cleanup = terminal([['select','清理已合入的工作树'],['select','release'],['confirm',false],
+    ['select','清理已合入的工作树'],['select','release'],['confirm',true],['select','返回 Pi']])
+  await runPiWorkbench(cleanup.ui,request,{cwd:'/repo',runId:run.id,signal:new AbortController().signal})
+  cleanup.verify()
+  assert.deepEqual(records.filter(item => item.method === 'comparison.git.integration.cleanup').map(item => item.data),
+    [{runId:run.id,integrationId:'receipt'}])
+})
+
+test('Pi terminal changes the window worktree or its branch through the shared Git service', async () => {
+  const source = {id:'A',sessionId:'session-A',title:'A',cwd:'/repo-A',repoRoot:'/repo-A',branch:'A',phase:'idle',dispatches:[]}
+  const run = {id:'workbench',sourceCwd:'/repo',entry:'standalone',nativeWorkbench:true,phase:'ready',
+    mergeTarget:{cwd:'/repo'},routes:[source]}
+  const records = []
+  const request = async (method,data) => {
+    records.push({method,data})
+    switch (method) {
+      case 'comparison.get': case 'api/browser/preferences': return run
+      case 'comparison.worktree.list': return {git:true,canCreate:true,projectWorktree:'/repo',worktrees:[
+        {path:'/repo',branch:'main'}, {path:source.repoRoot,branch:source.branch}, {path:'/borrowed',branch:'borrowed',inUse:'B'},
+      ],branches:['main',source.branch,'borrowed','next','reserved'],resumableBranches:['reserved']}
+      case 'comparison.worktree.set':
+        source.cwd = source.repoRoot = data.workspace.path ?? '/repo-new'
+        source.branch = data.workspace.path ? 'borrowed' : 'new'
+        return run
+      case 'comparison.git.status':
+        return {source:{...source},sessions:{[source.sessionId]:{branch:source.branch,changed:0}}}
+      case 'comparison.worktree.branch':
+        source.branch = data.branch
+        return run
+      case 'comparison.worktree.create': return {path:'/unbound',branch:'unbound'}
+      default: throw new Error(method)
+    }
+  }
+  const open = [['select','打开窗口'],['select','A ·'],['select','切换或新建工作树']]
+  const view = terminal([...open,['select','切换工作目录'],['select','borrowed'],['confirm',true],
+    ...open,['select','新建并切换工作树'],['confirm',true],
+    ...open,['select','在当前目录切换分支'],['select','next'],['confirm',true],
+    ['select','管理项目 Git 工作树'],['select','新建工作树'],['confirm',true],['select','返回 Pi']])
+  await runPiWorkbench(view.ui,request,{cwd:'/repo',runId:run.id,signal:new AbortController().signal})
+  view.verify()
+  const scope = {runId:run.id,routeId:'A'}
+  assert.deepEqual(records.filter(item => item.method === 'comparison.worktree.set').map(item => item.data),
+    [{...scope,workspace:{mode:'existing',path:'/borrowed'}},{...scope,workspace:{mode:'create'}}])
+  assert.deepEqual(records.filter(item => item.method === 'comparison.worktree.branch').map(item => item.data),
+    [{...scope,branch:'next'}])
+  assert.deepEqual(records.filter(item => item.method === 'comparison.worktree.create').map(item => item.data),
+    [{runId:run.id,workspace:{mode:'create'}}])
 })
 
 test('native handoff reviews the frozen reply, files and target before updating the original Pi conversation', async () => {

@@ -9,6 +9,8 @@ import { mapPiHostError } from './host-errors.js'
 import { readPiAppearance } from './pi-appearance.js'
 import { createHost, type PiWorkbenchRoute } from './host.js'
 import { attachmentWireContentType, createBrowserStorage, MAX_ATTACHMENT_WIRE_BYTES } from './browser-storage.js'
+import { packAttachmentWire, unpackAttachmentWire } from './browser-storage-wire.js'
+import { MAX_PI_ATTACHMENT_BYTES, type NativeBroadcastFiles } from './native-broadcast.js'
 import { filterSessionSkills, listSessionFileReferences } from './session-catalogs.js'
 import { readSessionChanges } from './session-changes.js'
 import { isTranscriptEvent, type PiPrompt, type PiRuntimeOptions, type PiSelection, type WorkbenchEvent } from './pi-runtime.js'
@@ -24,7 +26,6 @@ const assets = new Map([
   ['app.css', 'text/css; charset=utf-8'],
   ['icon.svg', 'image/svg+xml'],
 ])
-const fileLimit = 20 * 1024 * 1024
 
 async function readBody(request: IncomingMessage, limit: number) {
   let size = 0
@@ -98,6 +99,7 @@ export async function startWorkbench({
   })
   const { runtime } = workbench
   const index = (await readFile(join(web, 'index.html'), 'utf8')).replace('__WORKBENCH_TOKEN__', secret)
+    .replace('__QASK_NATIVE_WEB__', String(supportsNativeWindow()))
   let origin = ''
   let expectedHost = ''
   const server = createServer((request, response) => {
@@ -146,7 +148,7 @@ export async function startWorkbench({
         const sessionId = url.searchParams.get('sessionId')
         if (sessionId === null) throw new Error('无效的会话、消息或附件 ID')
         if (!runtime.get(sessionId)) runtime.observe(sessionId)
-        const bytes = await readBody(request, fileLimit)
+        const bytes = await readBody(request, MAX_PI_ATTACHMENT_BYTES)
         const receipt = await runtime.storeAttachment(sessionId, { name: url.searchParams.get('name') || '附件',
           mimeType: request.headers['content-type'] || 'application/octet-stream', bytes })
         json(response, 200, { ok: true, value: { receiptId: receipt.id } })
@@ -292,8 +294,30 @@ export async function startWorkbench({
     throw error
   }
   const projectWindows = createNativeProjectWindows(origin + mount)
+  const upload: NativeBroadcastFiles['upload']['upload'] = async (sessionId, file, name, signal) => {
+    signal?.throwIfAborted()
+    if (!file.size || file.size > MAX_PI_ATTACHMENT_BYTES) throw new Error('附件须为非空文件，每个附件最多 20 MiB。')
+    const bytes = new Uint8Array(await file.arrayBuffer())
+    signal?.throwIfAborted()
+    const receipt = await workbench.scope(() => runtime.storeAttachment(sessionId,
+      {name: name || file.name, mimeType: file.type || attachmentWireContentType, bytes}))
+    return {ok: true, value: {receiptId: receipt.id}}
+  }
+  const broadcastFiles: NativeBroadcastFiles = {
+    upload: {upload, uploadImage: (id, file, _media, name, signal) => upload(id, file, name, signal)},
+    cache: {
+      async save(id, files) {
+        await browserStorage.saveAttachments(id, Buffer.from(await packAttachmentWire(files).arrayBuffer()))
+      },
+      async load(id) {
+        const data = await browserStorage.loadAttachments(id)
+        if (data) return unpackAttachmentWire(new Blob([new Uint8Array(data)]))
+      },
+    },
+  }
   return {
     url: origin + mount,
+    broadcastFiles,
     canOpenProject: supportsNativeWindow(),
     openProject: projectWindows.open,
     openWeb: webWindow.open,

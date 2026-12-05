@@ -4896,6 +4896,7 @@ async function exerciseComparisonClient({ mergeOnly = false, mergeEmptyOnly = fa
     await settle()
     assert.equal(countSettingsSaves(), beforeSplitSave + 1, 'saving websites never submits workbench settings')
     assert.equal(JSON.parse(storage.get('dsh-multipane.web-chat')).sites[7].name, '草稿网站')
+    assert.ok(storage.has('dsh-multipane:web-chat:broadcast'), 'project settings notify the active web broadcast state')
     selectSettingsTab('Agent 发起')
     assert.equal(byName('Agent 发起时').props.value, 'ask', 'the unsaved workbench draft survives saving websites')
     assert.equal(standaloneSettings.agentAutoLayout, 'direct')

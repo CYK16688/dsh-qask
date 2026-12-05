@@ -54,6 +54,10 @@ int main(void) {
                 @"the initial project window did not use the Pi theme");
             require([evaluate(app.web, @"(()=>{const input=document.querySelector('form textarea:not([readonly])').form.querySelector('input[type=file]');const d=new DataTransfer();d.items.add(new File(['native fixture'],'project-attachment.txt'));input.files=d.files;input.dispatchEvent(new Event('change',{bubbles:true}));return true})()") boolValue], @"attachment could not be selected");
             require(waitFor(^BOOL{return [evaluate(app.web,@"document.body.innerText.includes('project-attachment.txt') || !!document.querySelector('[title*=project-attachment]')") boolValue];}),@"attachment was not rendered");
+            require([evaluate(app.web,@"(()=>{const nav=document.querySelector('nav[aria-label=工作台入口]');const button=[...nav.querySelectorAll('button')].find(b=>b.textContent==='网页对话');if(!button)return false;const original=window.fetch;window.fetch=(url,...args)=>url==='api/web/open'?(window.webOpens=(window.webOpens??0)+1,Promise.resolve({json:()=>Promise.resolve({ok:true,value:true})})):original.call(window,url,...args);button.click();return true})()") boolValue],
+                @"native web launcher missing");
+            require(waitFor(^BOOL{return [evaluate(app.web,@"window.webOpens===1 && document.querySelectorAll('[data-multipane-native-conversation]').length===2 && (document.body.innerText.includes('project-attachment.txt') || !!document.querySelector('[title*=project-attachment]'))") boolValue];}),
+                @"opening the native web window should keep the project workbench and its draft mounted");
             // The fixture may run without the window being frontmost. Exercise the visible-window refresh.
             (void)evaluate(app.web,@"Object.defineProperty(document,'hidden',{configurable:true,value:false}); true");
             fprintf(stdout,"CHANGE_THEME\n"); fflush(stdout);
@@ -64,6 +68,10 @@ int main(void) {
                 @"refreshing the theme removed the current attachment");
             require([evaluate(app.web,@"(()=>{const b=document.querySelector('button[aria-label=设置]');if(!b)return false;b.click();return true})()") boolValue],@"settings action missing");
             require(waitFor(^BOOL{return [evaluate(app.web,@"!!document.querySelector('[aria-label=对比设置]')") boolValue];}),@"settings UI did not open");
+            require([evaluate(app.web,@"(()=>{const dialog=document.querySelector('[aria-label=对比设置]');const button=[...dialog.querySelectorAll('button')].find(b=>b.textContent.trim()==='工作树与分支');if(!button)return false;button.click();return true})()") boolValue],
+                @"worktree settings tab missing");
+            require(waitFor(^BOOL{return [evaluate(app.web,@"(()=>{const text=document.querySelector('[aria-label=对比设置]').innerText;return text.includes('工作树清理')&&!text.includes('采纳后取消其他窗口的待发广播')})()") boolValue];}),
+                @"Pi must preserve pending broadcasts on adoption while retaining worktree cleanup preferences");
             dispatch_sync(dispatch_get_main_queue(), ^{ require(!app.web.configuration.websiteDataStore.persistent, @"local project should use ephemeral WebKit storage"); });
             NSString *other = fixture[@"other"];
             NSData *encoded = [NSJSONSerialization dataWithJSONObject:@[other] options:0 error:nil];

@@ -11,17 +11,6 @@
   text-overflow: ellipsis;
   white-space: nowrap;
   padding: 2px 4px;
-  border: 0;
-  background: transparent;
-  color: inherit;
-  font: inherit;
-  text-align: start;
-  cursor: pointer;
-}
-
-.dsh-comparison__group-title:hover {
-  background: var(--qask-hover);
-  border-radius: var(--qask-radius);
 }
 
 .dsh-workbench-groups {

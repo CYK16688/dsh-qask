@@ -1,5 +1,6 @@
 import { browserLink } from './adapters.js'
 import { createBroadcastComposer } from './broadcast-composer.js'
+import { browserStorage } from './browser-storage.js'
 import { layoutIcon } from './layout-icons.js'
 import { PRESETS, MULTI_WINDOW_PRESETS } from './layout-ui.js'
 import { createSettingsOverlay } from './settings-overlay.js'
@@ -7,6 +8,7 @@ import { buildWebChatDispatchScript, canDispatchWebChat, getWebChatAdapter, type
 import { createWebChatSitesEditor, readWebChatSettings, saveWebChatSettings, type WebChatSite, type WebChatSettings } from './web-chat-settings.js'
 
 const storageIdentity = 'dsh-multipane:web-chat'
+const broadcastStorageKey = storageIdentity + ':broadcast'
 const css = (name: string) => 'dsh-multipane__' + name
 type GuestState = 'loading' | 'ready' | 'failed'
 type GuestDispatch = (text: string) => Promise<WebChatDispatchResult>
@@ -16,7 +18,8 @@ type WebBroadcastState = {
   excluded: ReadonlySet<string>
   retryRecipients?: ReadonlyMap<string, string>
   results: ReadonlyMap<string, WebBroadcastOutcome>
-  sending: boolean
+  inFlight?: { text: string; targets: readonly WebChatSite[] }
+  unsaved?: boolean
 }
 
 function unconfirmedDelivery(url: string): WebChatDispatchResult {
@@ -46,6 +49,51 @@ function needsReview(result: WebChatDispatchResult): boolean {
 
 function isSelected(state: Pick<WebBroadcastState, 'retryRecipients' | 'excluded'>, site: WebChatSite): boolean {
   return state.retryRecipients ? state.retryRecipients.get(site.id) === site.url : !state.excluded.has(site.id)
+}
+
+function readWebBroadcast(sites: readonly WebChatSite[]): WebBroadcastState {
+  const empty: WebBroadcastState = { text: '', excluded: new Set(), results: new Map() }
+  try {
+    const saved = JSON.parse(browserStorage()?.getItem(broadcastStorageKey) ?? 'null')
+    if (saved?.version !== 1 || typeof saved.text !== 'string') return empty
+    const results = new Map<string, WebBroadcastOutcome>()
+    const excluded = new Set<string>()
+    const retryRecipients = new Map<string, string>()
+    for (const {id, url} of sites) {
+      if (Array.isArray(saved.excluded) && saved.excluded.includes(id)) excluded.add(id)
+      const outcome = Array.isArray(saved.results) && saved.results.find((item: any) => item?.id === id && item.url === url)
+      if (!outcome || !Object.hasOwn(resultLabels, outcome.result?.status)) continue
+      const {status, message} = outcome.result
+      const result = typeof message === 'string' ? {status, message} : {status}
+      results.set(id, {url, result})
+      if (canRetry(result) && Array.isArray(saved.retryIds) && saved.retryIds.includes(id)) retryRecipients.set(id, url)
+    }
+    const recovery = Array.isArray(saved.retryIds) || [...results.values()].some(({result}) => needsReview(result) || canRetry(result))
+    return {text: saved.text, excluded, results, ...(recovery && {retryRecipients})}
+  } catch { return empty }
+}
+
+function saveWebBroadcast(state: WebBroadcastState): boolean {
+  try {
+    const storage = browserStorage()
+    if (!storage) return false
+    const results = new Map(state.results)
+    const retryIds = state.inFlight || state.retryRecipients ? new Set(state.retryRecipients?.keys()) : undefined
+    // During a reload there is no way to know whether an outstanding guest clicked Send.
+    for (const {id, url} of state.inFlight?.targets ?? []) {
+      const outcome = results.get(id)
+      if (!outcome) results.set(id, {url, result: unconfirmedDelivery(url)})
+      if (outcome && canRetry(outcome.result)) retryIds?.add(id)
+    }
+    storage.setItem(broadcastStorageKey, JSON.stringify({
+      version: 1,
+      text: state.inFlight?.text ?? state.text,
+      excluded: [...state.excluded],
+      results: [...results].map(([id, outcome]) => ({id, ...outcome})),
+      retryIds: retryIds && [...retryIds],
+    }))
+    return true
+  } catch { return false }
 }
 
 export interface BrowserBridge {
@@ -248,11 +296,26 @@ export function createWebChatWorkbench(React: ReactHost, Modal?: any, sessionLab
   const WebChatSitesEditor = createWebChatSitesEditor(React)
   const button = (label: string, props: Record<string, unknown>, content: any = label) =>
     h('button', { type: 'button', className: css('button'), ...props }, content)
-  let broadcastState: WebBroadcastState = { text: '', excluded: new Set(), results: new Map(), sending: false }
+  const initialSites = readWebChatSettings().sites
+  let siteUrls = new Map(initialSites.map(site => [site.id, site.url]))
+  let broadcastState = readWebBroadcast(initialSites)
   const broadcastListeners = new Set<(state: WebBroadcastState) => void>()
   function updateBroadcast(change: Partial<WebBroadcastState>): void {
     broadcastState = { ...broadcastState, ...change }
+    broadcastState.unsaved = !saveWebBroadcast(broadcastState)
     for (const listener of broadcastListeners) listener(broadcastState)
+  }
+  function updateSites(sites: readonly WebChatSite[]): void {
+    const nextUrls = new Map(sites.map(site => [site.id, site.url]))
+    const excluded = new Set([...broadcastState.excluded].filter(id =>
+      nextUrls.has(id) && nextUrls.get(id) === siteUrls.get(id)))
+    siteUrls = nextUrls
+    updateBroadcast({
+      excluded,
+      results: new Map([...broadcastState.results].filter(([id, {url}]) => siteUrls.get(id) === url)),
+      ...(broadcastState.retryRecipients && {retryRecipients: new Map([...broadcastState.retryRecipients]
+        .filter(([id, url]) => siteUrls.get(id) === url))}),
+    })
   }
 
   function WebChatPane({ site, index, visible, checked, busy, toggle, dispatches, result, browser }: {
@@ -295,14 +358,15 @@ export function createWebChatWorkbench(React: ReactHost, Modal?: any, sessionLab
     )
   }
 
-  return function WebChatWorkbench({ onBack, standalone }: { onBack(): void; standalone?: boolean }) {
+  function WebChatWorkbench({ onBack, standalone }: { onBack(): void; standalone?: boolean }) {
     const [settings, setSettings] = React.useState(readWebChatSettings)
     const layout = PRESETS.find(preset => preset.id === settings.layout) ?? PRESETS[1]
     const [mounted, setMounted] = React.useState<ReadonlySet<string>>(() => new Set())
     const [settingsDraft, setSettingsDraft] = React.useState<WebChatSite[] | null>(null)
     const [discardSettings, setDiscardSettings] = React.useState(false)
     const [state, setBroadcastState] = React.useState(() => broadcastState)
-    const {text, results, sending, retryRecipients} = state
+    const {text, results, inFlight, retryRecipients} = state
+    const sending = Boolean(inFlight)
     const [notice, setNotice] = React.useState('')
     const dispatches = React.useRef(new Map<string, GuestDispatch>())
     const browser = browserBridge?.()
@@ -330,7 +394,7 @@ export function createWebChatWorkbench(React: ReactHost, Modal?: any, sessionLab
     }, [])
 
     function setRecipient(id: string, checked: boolean): void {
-      if (broadcastState.sending) return
+      if (broadcastState.inFlight) return
       if (broadcastState.retryRecipients) {
         const site = positions.get(id)?.site
         if (!site) return
@@ -364,13 +428,13 @@ export function createWebChatWorkbench(React: ReactHost, Modal?: any, sessionLab
 
     async function broadcast(): Promise<void> {
       const original = broadcastState
-      if (!browser || original.sending || !original.text.trim()) return
+      if (!browser || original.inFlight || !original.text.trim()) return
       const targets = visible.filter(site => isSelected(original, site))
       if (!targets.length) return
       const previous = new Map<string, WebBroadcastOutcome>(original.retryRecipients
         ? [...original.results].filter(([id, {url}]) => positions.get(id)?.site.url === url) : [])
       for (const site of targets) previous.delete(site.id)
-      updateBroadcast({ text: '', sending: true, results: previous })
+      updateBroadcast({ text: '', inFlight: { text: original.text, targets }, results: previous })
       setNotice('')
       const completed = await Promise.all(targets.map(async (site): Promise<[string, WebBroadcastOutcome]> => {
         const dispatch = dispatches.current.get(site.id)
@@ -389,7 +453,7 @@ export function createWebChatWorkbench(React: ReactHost, Modal?: any, sessionLab
       const keepDraft = retryable.length > 0 || [...results.values()].some(({result}) => needsReview(result))
       const retryRecipients = keepDraft ? new Map(retryable.flatMap(([id, {url}]) =>
         !original.retryRecipients || original.retryRecipients.get(id) === url ? [[id, url] as const] : [])) : undefined
-      updateBroadcast({ results, sending: false, retryRecipients, ...(keepDraft ? { text: original.text } : {}) })
+      updateBroadcast({ results, inFlight: undefined, retryRecipients, ...(keepDraft ? { text: original.text } : {}) })
     }
 
     if (!browser) return h('section', { className: 'dsh-multipane', 'aria-label': '网页对话工作台' },
@@ -419,12 +483,7 @@ export function createWebChatWorkbench(React: ReactHost, Modal?: any, sessionLab
             onSave: (saved: WebChatSettings) => {
               setSettings(saved)
               setSettingsDraft(null)
-              const urls = new Map(saved.sites.map(site => [site.id, site.url]))
-              updateBroadcast({
-                results: new Map([...broadcastState.results].filter(([id, {url}]) => urls.get(id) === url)),
-                ...(broadcastState.retryRecipients && {retryRecipients: new Map([...broadcastState.retryRecipients]
-                  .filter(([id, url]) => urls.get(id) === url))}),
-              })
+              updateSites(saved.sites)
             } }))),
       h('div', {
         className: css('grid') + ' dsh-web-chat__grid', 'data-layout': layout.id,
@@ -442,9 +501,10 @@ export function createWebChatWorkbench(React: ReactHost, Modal?: any, sessionLab
           h('div', { className: css('empty') }, button('添加网站', { onClick: openSettings, disabled: sending }))))),
       h('footer', { className: css('footer') },
         notice && h('div', { className: css('alert'), role: 'status' }, notice),
+        state.unsaved && h('div', { className: css('alert'), role: 'status' }, '网页广播状态未能保存，重载前请核对发送情况。'),
         (feedback || emptyTargets) && h('div', { className: css('alert'), role: 'status' },
           feedback || (visible.length ? '请勾选要发送的网页。' : '请先添加要发送的网站。')),
-        !sending && retryRecipients && button('清空草稿和状态', {
+        !sending && (retryRecipients || results.size > 0) && button('清空草稿和状态', {
           onClick: () => updateBroadcast({text: '', results: new Map(), retryRecipients: undefined}),
         }),
         h(BroadcastComposer, {
@@ -453,10 +513,11 @@ export function createWebChatWorkbench(React: ReactHost, Modal?: any, sessionLab
           selectedPaneIds: selected.map(site => site.id), onSelectRecipient: setRecipient,
           sendBlocked: emptyTargets ? '没有选中的网页' : undefined,
           onTextChange: (text: string) => {
-            if (!broadcastState.sending && text !== broadcastState.text) updateBroadcast({ text })
+            if (!broadcastState.inFlight && text !== broadcastState.text) updateBroadcast({ text })
           },
           onSend: () => { void broadcast() },
         })),
     )
   }
+  return Object.assign(WebChatWorkbench, { updateSites })
 }

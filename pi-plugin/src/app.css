@@ -41,9 +41,6 @@ main { flex: 1; min-height: 0; min-width: 0; overflow: hidden; }
   .app-body > aside { width: 108px; }
   .app-header { flex-wrap: wrap; }
 }
-.web-view { display: flex; flex-direction: column; height: 100%; }
-.web-view > .dsh-multipane { flex: 1; min-height: 0; }
-.desktop-hint { padding: 4px 8px; margin: 0; }
 .approval-panel { position: fixed; z-index: 100; inset: 8px 8px auto auto; width: min(560px, calc(100% - 16px)); padding: 8px 12px; border: 1px solid var(--qask-line); border-radius: var(--qask-radius-panel); background: var(--qask-background); }
 .approval-header, .approval-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
 .approval-path { overflow-wrap: anywhere; }

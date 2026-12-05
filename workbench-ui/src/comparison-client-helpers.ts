@@ -20,6 +20,7 @@ import { comparisonPreferences } from '../../workbench-core/src/comparison-setti
 import type { NativeConversationKit } from './host-contract.js'
 import type { PaneLayout } from '../../workbench-core/src/store.js'
 import type { OpenWorkbenchGroupMenu } from './workbench-groups.js'
+import type { WebChatSite } from './web-chat-settings.js'
 import { verifiedTestStatus } from '../../workbench-core/src/test-evidence.js'
 import type { WorkbenchAdoptionCapabilities } from '../../workbench-core/src/host.js'
 
@@ -48,6 +49,7 @@ export interface WorkbenchProps extends NativeConversationKit {
   onStandalone?(cwd: string): void
   onOrdinary?(): void
   onWeb?(runId: string, view: ComparisonWebReturnView): void
+  onWebSitesSaved?(sites: readonly WebChatSite[]): void
   /** Toolbar overflow trigger with the local menu as its factory fallback. */
   renderToolsTrigger?(actions: ToolsMenuAction[], label: string, fallback: any): any
   onExit(): void
@@ -61,6 +63,7 @@ export interface Services {
   directWorktreeCleanupOnly?: boolean
   workbenchCleanupActions?: boolean
   explicitWorkbenchActions?: boolean
+  keepOtherWindowsOnAdoption?: boolean
   prepareConflictsWithGit?(preview: IntegrationPreview, step: IntegrationStep, cwd?: string):
     {waiting?: string; instructions?: string[]; prompt?: string} | undefined
   webSettingsInWorkbench?: boolean

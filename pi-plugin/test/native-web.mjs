@@ -13,8 +13,8 @@ import { createInterface } from 'node:readline'
 const exec = promisify(execFile)
 const here = path => fileURLToPath(new URL(path,import.meta.url))
 
-test('macOS WebKit delivers to selected sites, keeps login, and retries only definite failures', {
-  skip: process.platform !== 'darwin' || Number(release().split('.')[0]) < 23, timeout:45000,
+test('macOS WebKit restores broadcasts and retries interrupted sites only after explicit selection', {
+  skip: process.platform !== 'darwin' || Number(release().split('.')[0]) < 23, timeout:60000,
 }, async t => {
   const root = await mkdtemp(join(tmpdir(),'qask-web-native-'))
   const state = join(root,'state')
@@ -34,6 +34,9 @@ test('macOS WebKit delivers to selected sites, keeps login, and retries only def
   const {stdout} = await exec(program,[state,adapter,'http://127.0.0.1:'+fixture.address().port],{timeout:30000})
   assert.match(stdout,/READY/)
   await exec(program,['--reopen',state,'http://127.0.0.1:'+fixture.address().port+'/ready'],{timeout:15000})
+  await exec(program,[state,adapter,'--restore-broadcast'],{timeout:15000})
+  await exec(program,[state,adapter,'--restore-completed'],{timeout:15000})
+  await exec(program,[state,adapter,'--restore-draft'],{timeout:15000})
   const legacy = join(root, 'empty-legacy')
   await mkdir(legacy)
   await writeFile(join(legacy, 'web-chat.json'), JSON.stringify({sites:[], layout:'quad'}))

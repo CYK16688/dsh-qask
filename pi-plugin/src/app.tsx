@@ -37,7 +37,8 @@ function updateAppearance(appearance: PiAppearance | null) {
 const initialTheme = document.querySelector<HTMLMetaElement>('meta[name="qask-appearance"]')?.content
 updateAppearance(initialTheme ? JSON.parse(decodeURIComponent(initialTheme)) : null)
 
-type View = 'workbench' | 'session' | 'web' | 'home'
+const canOpenWeb = document.querySelector<HTMLMetaElement>('meta[name="qask-native-web"]')?.content === 'true'
+type View = 'workbench' | 'session' | 'home'
 let intentKey = 0
 const task = (id: string, runId?: string, nativeWorkbench = true): ComparisonOpenIntent =>
   ({ entry: 'task', sourceSessionId: id, nativeWorkbench: nativeWorkbench ? true : undefined, key: ++intentKey, runId })
@@ -54,7 +55,7 @@ async function workbenchCall<T>(method: string, payload: object = {}, signal?: A
 function App() {
   useEffect(() => pollWhileVisible(3500, signal => value<PiAppearance | null>('api/appearance', {}, signal),
     updateAppearance), [])
-  const [view, setView] = useState<View>(() => query.get('view') === 'web' ? 'web' : 'workbench')
+  const [view, setView] = useState<View>('workbench')
   const [intent, setIntent] = useState(() => startSession ? task(startSession, query.get('run') || undefined) :
     standalone(query.get('cwd') || undefined, query.get('run') || undefined, true, query.get('fresh') === '1'))
   const [sessionId, setSessionId] = useState(startSession)
@@ -68,6 +69,8 @@ function App() {
   const [archiveStatus, setArchiveStatus] = useState('')
   const [archiving, setArchiving] = useState(false)
   const [settingsError, setSettingsError] = useState('')
+  const [openingWeb, setOpeningWeb] = useState(false)
+  const [webError, setWebError] = useState('')
   const [reviewedSessionId, setReviewedSessionId] = useState<string>()
   const runId = visibleRun?.key === intent.key ? visibleRun.id : intent.runId
   const visible = useRef({ view, intent, sessionId, runId })
@@ -87,6 +90,7 @@ function App() {
     },
     workbenchArchiving: true,
     workbenchCleanupActions: true,
+    keepOtherWindowsOnAdoption: true,
     prepareConflictsWithGit: nativeConflictResolution,
     webSettingsInWorkbench: false,
     adoption: {...piWorkbenchAdoption, reviewBeforeAdoption: true},
@@ -114,6 +118,14 @@ function App() {
     setSessionId(id)
     setView('session')
     return true
+  }
+  async function openWeb() {
+    if (openingWeb) return
+    setOpeningWeb(true)
+    setWebError('')
+    try { await value<boolean>('api/web/open', {}) }
+    catch (error) { setWebError(error instanceof Error ? error.message : String(error)) }
+    finally { setOpeningWeb(false) }
   }
   function leaveWorkbench() {
     if (closingRunRemoved.current === intent.key) {
@@ -269,9 +281,10 @@ function App() {
       <strong>请外援</strong>
       <nav aria-label="工作台入口">
         <button aria-pressed={view === 'workbench'} onClick={() => setView('workbench')}>工作台</button>
-        <button aria-pressed={view === 'web'} onClick={() => setView('web')}>网页对话</button>
+        {canOpenWeb && <button disabled={openingWeb} onClick={() => void openWeb()}>网页对话</button>}
       </nav>
     </header>
+    {webError && <p role="alert">{webError}</p>}
     <Approvals />
     {settingsError && <p role="alert">工作台设置写入失败：{settingsError}</p>}
     <div className="app-body">
@@ -298,7 +311,7 @@ function App() {
             setIntent(old => ({ ...old, runId: id || undefined }))
           }}
           onStandalone={(cwd) => go(standalone(cwd, undefined, !!intent.nativeWorkbench))}
-          onOrdinary={() => go(standalone())} onWeb={() => setView('web')}
+          onOrdinary={() => go(standalone())} onWeb={canOpenWeb ? () => void openWeb() : undefined}
           onExit={leaveWorkbench} />}
         {view === 'session' && <section className="single-session">
           <header className="app-header">
@@ -317,15 +330,6 @@ function App() {
           {!sidebar && archiveStatus && <p role="status">{archiveStatus}</p>}
           <NativeConversation sessionId={sessionId} />
         </section>}
-        {view === 'web' && <div className="web-view">
-          <div className="desktop-hint">
-            <button type="button" onClick={() => {
-              setActionError('')
-              void value<boolean>('api/web/open', {}).catch(error => setActionError(error.message))
-            }}>打开 Pi 网页窗口</button>
-            {actionError && <p role="alert">{actionError}</p>}
-          </div>
-        </div>}
       </main>
     </div>
     {reviewedSessionId && <PiWorkspaceChanges sessionId={reviewedSessionId} onClose={() => setReviewedSessionId(undefined)} />}

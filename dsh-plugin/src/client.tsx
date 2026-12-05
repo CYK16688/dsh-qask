@@ -251,6 +251,7 @@ export function apply(ctx: any): void {
   const ComparisonWorkbench = createComparisonWorkbench(React, { request: requestComparison, NativeConversation, BroadcastComposer,
     localizeLabel: translateMessage,
     requireWorkbenchWorktrees: true, workbenchArchiving: true, directWorktreeCleanupOnly: true, explicitWorkbenchActions: true,
+    keepOtherWindowsOnAdoption: true,
     adoption: { ...dshWorkbenchAdoption, reviewBeforeAdoption: true },
     openSessionMenu, canOpenGroupMenu, openGroupMenu, openPaneMenu, dissolveGroup: sessionDelete ? openDissolveGroup : undefined,
     onWorkbenchArchived: notifyWorkbenchArchived,
@@ -1047,6 +1048,7 @@ export function apply(ctx: any): void {
         }
       },
       onWeb: webBrowser() ? (runId: string, view: ComparisonWebReturnView) => openWeb(intent, runId, view) : undefined,
+      onWebSitesSaved: WebChatWorkbench.updateSites,
       onExit: () => intent.entry === 'task' ? exitTaskWorkbench(intent.sourceSessionId) : closeNativeWorkbench(),
     })
   }

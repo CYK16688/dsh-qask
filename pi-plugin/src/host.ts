@@ -190,7 +190,8 @@ export async function createHost(options: Pick<PiRuntimeOptions, 'agentDir' | 'd
     manageProjectGitWorktrees: true,
     workbenchCleanupActions,
     adoption: piWorkbenchAdoption,
-  }, { store, native, validateModel: async model => { await runtime.requireModel(model) }, models: () => runtime.models() }))
+  }, { store, native, keepOtherWindowsOnAdoption: true,
+    validateModel: async model => { await runtime.requireModel(model) }, models: () => runtime.models() }))
   const sessionDeletion = createSessionDeletion(nativeDeletion, comparisons, data.paths.sessionDeletionDirectory)
   const workbenchDeletion = createWorkbenchSessionDeletion(nativeDeletion, comparisons, data.paths.legacyPanesDirectory)
   const handlers = createComparisonHandlers(comparisons, { workbenchCleanupActions, isolateNextRound: piWorkbenchAdoption.isolateNextRound })

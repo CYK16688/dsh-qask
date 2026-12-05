@@ -191,6 +191,7 @@ test('packaged host opens a layout, remembers its models and restores a broadcas
     await writeFile(join(project, 'base.txt'), 'initial\n')
     git(project, 'add', 'base.txt')
     git(project, 'commit', '-qm', 'initial')
+    await core('settings.save', {settings:{...await core('settings.get', {}), stopOthersOnSelect:true}})
     const opened = await core('standalone.open', {cwd: project, layout: 'dual', nativeWorkbench: true,
       requireGitChoice: true, clientRequestId: 'git-rounds'})
     const get = () => core('get', {runId: opened.id})
@@ -209,7 +210,13 @@ test('packaged host opens a layout, remembers its models and restores a broadcas
     const select = (route, expectedDecisionId) => ({runId: opened.id, routeId: route.id, resultId: route.result.id,
       continueCurrent: true, expectedDecisionId})
     const [a, b] = first.routes
+    const pendingRequest = {runId:opened.id, routeIds:[b.id], text:'留给窗口乙的待发追问', clientRequestId:'pending-before-adoption'}
+    const reserved = await core('followup.reserve', pendingRequest)
+    assert.equal(reserved.routes[1].dispatches.at(-1).phase, 'not-sent')
     const firstDecision = (await core('select', select(a, null))).run.selection.decisionId
+    const afterAdoption = await get()
+    assert.equal(afterAdoption.routes[1].dispatches.find(item => item.broadcastId === pendingRequest.clientRequestId)?.phase,
+      'not-sent', 'legacy cancellation settings must not cancel another Pi window when adopting')
     const stale = await (await (await client()).post('multipane/api/comparison.select', select(b, firstDecision))).json()
     assert.equal(stale.error?.code, 'comparison-old-result')
     const round = {runId: opened.id, decisionId: firstDecision}

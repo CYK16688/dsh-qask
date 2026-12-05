@@ -175,11 +175,15 @@ static NSUInteger layoutCount(id value) {
 @end
 
 static NSString *outcome(NSString *status) {
-    return @{@"sent":@"已触发发送", @"filled":@"已填入，请在网页确认发送", @"blocked":@"未填入",
-             @"unavailable":@"未填入", @"uncertain":@"未确认发送，请核对网页", @"fill-uncertain":@"未确认填入，请核对网页"}[status];
+    return status ? @{@"sent":@"已触发发送", @"filled":@"已填入，请在网页确认发送", @"blocked":@"未填入",
+             @"unavailable":@"未填入", @"uncertain":@"未确认发送，请核对网页", @"fill-uncertain":@"未确认填入，请核对网页",
+             @"interrupted":@"投递中断，请核对网页消息和草稿"}[status] : nil;
 }
 static BOOL retryable(NSString *status) {
     return [status isEqual:@"blocked"] || [status isEqual:@"unavailable"];
+}
+static BOOL needsReview(NSString *status) {
+    return [status isEqual:@"uncertain"] || [status isEqual:@"fill-uncertain"] || [status isEqual:@"interrupted"];
 }
 
 @interface SitePane : NSObject <WKNavigationDelegate, WKUIDelegate>
@@ -307,6 +311,10 @@ static BOOL retryable(NSString *status) {
 @interface WebWorkbench : NSObject <NSApplicationDelegate, NSWindowDelegate, NSTextViewDelegate>
 @property(nonatomic,copy) NSString *bundleJS;
 @property(nonatomic,strong) NSURL *settingsURL;
+@property(nonatomic,strong) NSURL *broadcastURL;
+@property(nonatomic,strong) NSMutableSet<NSString *> *excludedRecipients;
+@property(nonatomic,strong) NSMutableSet<NSString *> *retryRecipients;
+@property(nonatomic,strong) NSMutableDictionary<NSString *, NSDictionary *> *broadcastResults;
 @property(nonatomic,strong) NSUUID *profileIdentifier;
 @property(nonatomic,strong) WKWebsiteDataStore *store;
 @property(nonatomic,strong) WKWebView *compiler;
@@ -315,8 +323,10 @@ static BOOL retryable(NSString *status) {
 @property(nonatomic,strong) NSStackView *grid;
 @property(nonatomic,strong) NSTextView *draft;
 @property(nonatomic,strong) NSTextField *summary;
+@property(nonatomic,strong) NSTextField *broadcastRecovery;
+@property(nonatomic,strong) NSTextField *broadcastWarning;
 @property(nonatomic,strong) NSButton *sendButton, *retryButton, *selectButton, *resetButton;
-@property(nonatomic,strong) NSPopUpButton *layout;
+@property(nonatomic,strong) NSPopUpButton *layout, *recipientMenu;
 @property(nonatomic,strong) NSMutableArray<NSDictionary *> *sites;
 @property(nonatomic,copy) NSArray<NSDictionary *> *presets;
 @property(nonatomic,strong) NSMutableArray<SitePane *> *panes;
@@ -324,7 +334,6 @@ static BOOL retryable(NSString *status) {
 @property(nonatomic,copy) NSArray<NSString *> *suggestedSites;
 @property(nonatomic,copy) NSArray<SitePane *> *visiblePanes;
 @property(nonatomic) NSUInteger paneCount;
-@property(nonatomic,copy) NSString *previousText;
 @property(nonatomic) BOOL sending;
 @property(nonatomic) BOOL ready;
 - (instancetype)initWithDirectory:(NSURL *)directory adapter:(NSString *)adapter;
@@ -337,6 +346,9 @@ static BOOL retryable(NSString *status) {
     if (!(self = [super init])) return nil;
     self.bundleJS = adapter;
     self.settingsURL = [directory URLByAppendingPathComponent:@"web-workbench.plist"];
+    self.broadcastURL = [directory URLByAppendingPathComponent:@"web-broadcast.plist"];
+    self.excludedRecipients = [NSMutableSet set];
+    self.broadcastResults = [NSMutableDictionary dictionary];
     self.panes = [NSMutableArray array];
     self.sites = [NSMutableArray array];
     self.openSites = @[];
@@ -388,11 +400,21 @@ static BOOL retryable(NSString *status) {
     [scroll.widthAnchor constraintEqualToAnchor:root.widthAnchor].active = YES;
     [scroll.heightAnchor constraintEqualToConstant:64].active = YES;
     NSStackView *actions = stack(NSUserInterfaceLayoutOrientationHorizontal);
+    self.recipientMenu = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:YES];
+    self.recipientMenu.menu.autoenablesItems = NO;
     self.sendButton = [NSButton buttonWithTitle:@"广播给勾选网站" target:self action:@selector(broadcast:)];
-    self.retryButton = [NSButton buttonWithTitle:@"重试未填入的网站" target:self action:@selector(retry:)];
+    self.retryButton = [NSButton buttonWithTitle:@"重试勾选网站" target:self action:@selector(retry:)];
     self.resetButton = [NSButton buttonWithTitle:@"清空广播" target:self action:@selector(newBroadcast:)];
+    [actions addArrangedSubview:self.recipientMenu];
     for (NSButton *button in @[self.sendButton,self.retryButton,self.resetButton]) [actions addArrangedSubview:button];
     [root addArrangedSubview:actions];
+    self.broadcastRecovery = label(@"");
+    self.broadcastRecovery.hidden = YES;
+    [root addArrangedSubview:self.broadcastRecovery];
+    self.broadcastWarning = label(@"网页广播状态未能保存，退出前请核对投递情况。");
+    self.broadcastWarning.hidden = YES;
+    [root addArrangedSubview:self.broadcastWarning];
+    [self updateControls];
     [self.window center]; [self.window makeKeyAndOrderFront:nil];
     [NSApp activateIgnoringOtherApps:YES];
     NSString *presets = [self.bundleJS stringByAppendingString:@"\nreturn QaskWeb.webChatPresets"];
@@ -418,12 +440,56 @@ static BOOL retryable(NSString *status) {
             self.suggestedSites = [[self.sites subarrayWithRange:NSMakeRange(0,MIN(amount,self.sites.count))] valueForKey:@"url"];
         }
         self.openSites = open;
+        [self restoreBroadcast];
         [self.layout selectItemWithTag:(NSInteger)self.paneCount];
         [self renderPanes];
         self.ready = YES;
         [self updateControls];
         fprintf(stdout,"READY\n"); fflush(stdout);
     }];
+}
+- (void)restoreBroadcast {
+    NSDictionary *saved = [NSDictionary dictionaryWithContentsOfURL:self.broadcastURL];
+    if (![saved[@"version"] isEqual:@1] || ![saved[@"draft"] isKindOfClass:NSString.class]) return;
+    self.draft.string = saved[@"draft"];
+    NSArray *retry = [saved[@"retry"] isKindOfClass:NSArray.class] ? saved[@"retry"] : nil;
+    BOOL legacySentDraft = [saved[@"previousText"] isEqual:self.draft.string];
+    if (retry || legacySentDraft) self.retryRecipients = [NSMutableSet set];
+    NSArray *excluded = [saved[@"excluded"] isKindOfClass:NSArray.class] ? saved[@"excluded"] : @[];
+    NSDictionary *results = [saved[@"results"] isKindOfClass:NSDictionary.class] ? saved[@"results"] : @{};
+    BOOL unresolved = NO;
+    for (NSDictionary *site in self.sites) {
+        NSString *url = site[@"url"];
+        if ([excluded containsObject:url]) [self.excludedRecipients addObject:url];
+        id row = results[url];
+        if (![row isKindOfClass:NSDictionary.class]) continue;
+        id status = row[@"status"], message = row[@"message"];
+        if (![status isKindOfClass:NSString.class] || !outcome(status)) continue;
+        self.broadcastResults[url] = @{@"status":status, @"message":[message isKindOfClass:NSString.class] ? message : @""};
+        BOOL failed = retryable(status);
+        unresolved |= failed || needsReview(status);
+        if (failed && (retry ? [retry containsObject:url] : ![excluded containsObject:url]))
+            [self.retryRecipients addObject:url];
+    }
+    if (legacySentDraft && !retry && !unresolved && self.broadcastResults.count) {
+        self.draft.string = @"";
+        self.retryRecipients = nil;
+    }
+}
+- (void)saveBroadcastWithRetry:(NSSet<NSString *> *)retry {
+    NSMutableDictionary *state = [@{@"version":@1, @"draft":self.draft.string,
+        @"excluded":self.excludedRecipients.allObjects, @"results":self.broadcastResults} mutableCopy];
+    if (retry) state[@"retry"] = retry.allObjects;
+    NSData *data = [NSPropertyListSerialization dataWithPropertyList:state format:NSPropertyListBinaryFormat_v1_0 options:0 error:nil];
+    self.broadcastWarning.hidden = [data writeToURL:self.broadcastURL options:NSDataWritingAtomic error:nil];
+}
+- (void)showBroadcastResult:(SitePane *)pane {
+    NSDictionary *result = self.broadcastResults[pane.site[@"url"]];
+    pane.status = result[@"status"];
+    NSString *status = outcome(pane.status) ?: @"";
+    NSString *message = result[@"message"];
+    pane.feedback.stringValue = message.length ? [NSString stringWithFormat:@"%@ · %@",status,message] : status;
+    pane.feedback.toolTip = pane.feedback.stringValue;
 }
 - (BOOL)importSites {
     NSURL *dir = self.settingsURL.URLByDeletingLastPathComponent;
@@ -488,8 +554,9 @@ static BOOL retryable(NSString *status) {
         for (SitePane *cached in self.panes) if ([cached.site[@"url"] isEqual:site[@"url"]]) { pane = cached; break; }
         if (!pane) {
             pane = [[SitePane alloc] initWithSite:site store:self.store];
-            pane.recipient.target = self; pane.recipient.action = @selector(updateControls);
+            pane.recipient.target = self; pane.recipient.action = @selector(changeRecipient:);
             pane.retry.target = self; pane.retry.action = @selector(retryOne:);
+            [self showBroadcastResult:pane];
             [self.panes addObject:pane];
         } else if (![pane.site[@"name"] isEqual:site[@"name"]]) {
             pane.site = site;
@@ -573,71 +640,158 @@ static BOOL retryable(NSString *status) {
             if (![open containsObject:site]) [open addObject:site];
         }
         [self openSelectedSites:open];
+        NSSet *urls = [NSSet setWithArray:[self.sites valueForKey:@"url"]];
+        NSUInteger exclusions = self.excludedRecipients.count;
+        NSUInteger results = self.broadcastResults.count;
+        NSUInteger retry = self.retryRecipients.count;
+        [self.excludedRecipients intersectSet:urls];
+        [self.retryRecipients intersectSet:urls];
+        for (NSString *url in self.broadcastResults.allKeys) {
+            if (![urls containsObject:url]) [self.broadcastResults removeObjectForKey:url];
+        }
+        if (results != self.broadcastResults.count || exclusions != self.excludedRecipients.count ||
+            retry != self.retryRecipients.count) {
+            [self saveBroadcastWithRetry:self.retryRecipients];
+            [self updateControls];
+        }
     }];
+}
+- (BOOL)canSelectRecipient:(SitePane *)pane {
+    return self.ready && !self.sending &&
+        (!self.retryRecipients || !pane.status || retryable(pane.status) || needsReview(pane.status));
+}
+- (BOOL)recipientSelected:(SitePane *)pane {
+    NSString *url = pane.site[@"url"];
+    return self.retryRecipients ? [self.retryRecipients containsObject:url] : ![self.excludedRecipients containsObject:url];
 }
 - (void)updateControls {
     BOOL text = [self.draft.string stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet].length > 0;
-    BOOL same = [self.previousText isEqual:self.draft.string];
-    BOOL checked = NO, failed = NO;
+    BOOL recovery = self.retryRecipients != nil;
+    NSUInteger checked = 0;
+    [self.recipientMenu removeAllItems];
+    [self.recipientMenu addItemWithTitle:@"接收网站"];
     for (SitePane *p in self.visiblePanes) {
-        BOOL canRetry = same && retryable(p.status);
+        BOOL canRetry = recovery && retryable(p.status);
+        BOOL selected = [self recipientSelected:p];
+        BOOL enabled = [self canSelectRecipient:p];
         p.retry.hidden = !canRetry;
-        p.retry.enabled = !self.sending && canRetry;
-        p.recipient.enabled = !self.sending;
-        if (p.recipient.state != NSControlStateValueOn) continue;
-        checked = YES;
-        failed |= canRetry;
+        p.retry.enabled = !self.sending && canRetry && text;
+        p.recipient.state = selected ? NSControlStateValueOn : NSControlStateValueOff;
+        p.recipient.enabled = enabled;
+        NSMenuItem *item = [[NSMenuItem alloc] initWithTitle:p.site[@"name"] action:@selector(changeMenuRecipient:)
+                                               keyEquivalent:@""];
+        item.target = self;
+        item.representedObject = p.site[@"url"];
+        item.enabled = enabled;
+        item.state = p.recipient.state;
+        [self.recipientMenu.menu addItem:item];
+        if (selected) checked++;
+    }
+    self.recipientMenu.itemArray[0].title = [NSString stringWithFormat:@"接收网站 · %lu/%lu",
+        (unsigned long)checked,(unsigned long)self.visiblePanes.count];
+    self.recipientMenu.enabled = self.ready && !self.sending && self.visiblePanes.count > 0;
+    self.broadcastRecovery.hidden = self.sending || !recovery;
+    if (recovery) {
+        BOOL review = NO;
+        for (NSDictionary *result in self.broadcastResults.allValues) review |= needsReview(result[@"status"]);
+        self.broadcastRecovery.stringValue = review ? @"已保留草稿。请先在网页内核对，再勾选确认未投递的网站重试。"
+                                                    : @"可勾选需要重试的网站，或清空广播开始下一条。";
     }
     self.selectButton.enabled = self.ready && !self.sending;
     self.layout.enabled = self.ready && !self.sending;
-    self.sendButton.enabled = self.ready && !self.sending && text && checked && !same;
-    self.retryButton.enabled = !self.sending && same && failed;
-    self.resetButton.enabled = !self.sending && (self.draft.string.length > 0 || self.previousText != nil);
-    self.draft.editable = !self.sending;
+    self.sendButton.hidden = recovery;
+    self.sendButton.enabled = self.ready && !self.sending && text && checked && !recovery;
+    self.retryButton.hidden = !recovery;
+    self.retryButton.enabled = self.ready && !self.sending && text && checked && recovery;
+    self.resetButton.enabled = !self.sending && (self.draft.string.length > 0 || self.broadcastResults.count || recovery);
+    self.draft.editable = self.ready && !self.sending;
 }
-- (void)textDidChange:(NSNotification *)notification { [self updateControls]; }
+- (void)setRecipient:(SitePane *)pane selected:(BOOL)selected {
+    if (![self canSelectRecipient:pane]) return;
+    NSString *url = pane.site[@"url"];
+    NSMutableSet *selection = self.retryRecipients ?: self.excludedRecipients;
+    BOOL include = self.retryRecipients ? selected : !selected;
+    if (include) [selection addObject:url];
+    else [selection removeObject:url];
+    [self saveBroadcastWithRetry:self.retryRecipients];
+    [self updateControls];
+}
+- (void)changeRecipient:(NSButton *)sender {
+    for (SitePane *pane in self.visiblePanes) {
+        if (pane.recipient != sender) continue;
+        [self setRecipient:pane selected:sender.state == NSControlStateValueOn];
+        return;
+    }
+}
+- (void)changeMenuRecipient:(NSMenuItem *)sender {
+    for (SitePane *pane in self.visiblePanes) {
+        if (![pane.site[@"url"] isEqual:sender.representedObject]) continue;
+        [self setRecipient:pane selected:![self recipientSelected:pane]];
+        return;
+    }
+}
+- (void)textDidChange:(NSNotification *)notification {
+    if (self.ready && !self.sending) [self saveBroadcastWithRetry:self.retryRecipients];
+    [self updateControls];
+}
 - (void)newBroadcast:(id)sender {
-    self.previousText = nil; self.draft.string = @"";
-    for (SitePane *p in self.panes) { p.status = nil; p.feedback.stringValue = @""; }
+    self.retryRecipients = nil; self.draft.string = @"";
+    [self.broadcastResults removeAllObjects];
+    for (SitePane *p in self.panes) [self showBroadcastResult:p];
+    [self saveBroadcastWithRetry:nil];
     [self updateControls]; [self.window makeFirstResponder:self.draft];
 }
 - (void)broadcast:(id)sender {
     if (!self.sendButton.enabled) return;
-    for (SitePane *pane in self.panes) { pane.status = nil; pane.feedback.stringValue = @""; }
-    [self sendDraftTo:[self checkedPanes:NO]];
+    [self.broadcastResults removeAllObjects];
+    for (SitePane *pane in self.panes) [self showBroadcastResult:pane];
+    [self sendDraftTo:[self checkedPanes]];
 }
-- (void)retry:(id)sender { if (self.retryButton.enabled) [self sendDraftTo:[self checkedPanes:YES]]; }
+- (void)retry:(id)sender { if (self.retryButton.enabled) [self sendDraftTo:[self checkedPanes]]; }
 - (void)retryOne:(NSButton *)sender {
     for (SitePane *pane in self.visiblePanes) {
         if (pane.retry == sender && sender.enabled) { [self sendDraftTo:@[pane]]; return; }
     }
 }
-- (NSArray<SitePane *> *)checkedPanes:(BOOL)retry {
+- (NSArray<SitePane *> *)checkedPanes {
     NSMutableArray<SitePane *> *recipients = [NSMutableArray array];
     for (SitePane *pane in self.visiblePanes) {
-        if (pane.recipient.state == NSControlStateValueOn && (!retry || retryable(pane.status))) [recipients addObject:pane];
+        if ([self recipientSelected:pane]) [recipients addObject:pane];
     }
     return recipients;
 }
 - (void)sendDraftTo:(NSArray<SitePane *> *)recipients {
     NSString *text = self.draft.string.copy;
     if (!recipients.count) return;
-    self.previousText = text;
     self.sending = YES; [self updateControls];
     __block NSUInteger remaining = recipients.count;
     self.summary.stringValue = [NSString stringWithFormat:@"正在投递到 %lu 个网站…",(unsigned long)remaining];
+    // Record every outstanding recipient before any page can act. Only callbacks can resolve it.
+    NSMutableSet<NSString *> *nextRetry = self.retryRecipients.mutableCopy ?: [NSMutableSet set];
+    for (SitePane *pane in recipients) {
+        NSString *url = pane.site[@"url"];
+        [nextRetry removeObject:url];
+        self.broadcastResults[url] = @{@"status":@"interrupted"};
+    }
+    [self saveBroadcastWithRetry:nextRetry];
     for (SitePane *pane in recipients) {
         pane.feedback.stringValue = @"正在投递…";
         [self dispatchPane:pane text:text completion:^(NSString *status, NSString *message) {
-            pane.status = status;
-            NSString *summary = outcome(status) ?: outcome(@"uncertain");
-            pane.feedback.stringValue = message.length ? [NSString stringWithFormat:@"%@ · %@", summary,message] : summary;
-            pane.feedback.toolTip = pane.feedback.stringValue;
+            NSString *url = pane.site[@"url"];
+            self.broadcastResults[url] = @{@"status":status, @"message":message ?: @""};
+            if (retryable(status)) [nextRetry addObject:url];
+            [self showBroadcastResult:pane];
             if (--remaining == 0) {
+                BOOL unresolved = NO;
+                for (NSDictionary *result in self.broadcastResults.allValues)
+                    unresolved |= retryable(result[@"status"]) || needsReview(result[@"status"]);
+                self.retryRecipients = unresolved ? nextRetry : nil;
+                if (!unresolved) self.draft.string = @"";
                 self.sending = NO;
                 self.summary.stringValue = @"请核对各网站的投递结果。";
                 [self updateControls];
             }
+            [self saveBroadcastWithRetry:remaining ? nextRetry : self.retryRecipients];
         }];
     }
 }

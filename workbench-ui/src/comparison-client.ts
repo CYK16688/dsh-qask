@@ -188,7 +188,7 @@ type IntegrationRequest = { ids: string[]; only?: string; merge?: ComparisonMerg
   continuationResultId?: string; continueInTarget?: true; adoptionDecisionId?: string }
 type IntegrationOpening = { route?: ComparisonRoute; mainlineOnly: boolean }
 type MergedWorktreeCleanup = { removed: string[]; kept: { routeId: string; reason: string }[] }
-type IntegrationReview = IntegrationRequest & { resolver?: string; requestId?: string; preview?: IntegrationPreview;
+type IntegrationReview = IntegrationRequest & { resolver?: string; requestId?: string; preview?: IntegrationPreview; conflictModel?: string;
   result?: IntegrationApplyResult; legacyReceipt?: ComparisonMergeRecord; error?: string; continuationError?: string; continuationHead?: string;
   continuationCompleted?: boolean; deleteMergedWorktrees?: boolean; cleanup?: MergedWorktreeCleanup;
   pushCopyStatus?: 'copying' | 'copied' | 'failed';
@@ -280,7 +280,7 @@ export function createComparisonWorkbench(React: ReactHost, {
   request, NativeConversation, BroadcastComposer, MarkdownText, Modal, Button, fileUpload, directoryPicker, registerProjectDirectory,
   appendNativeDraft, readNativeDraft, preserveNativeDraft, captureRoundDrafts, restoreRoundDrafts, clearRoundDrafts, discardNativeDraft, openWorkspaceDirectory, canReviewWorkspaceChanges,
   reviewWorkspaceChanges, workbenchArchiving, requireWorkbenchWorktrees, directWorktreeCleanupOnly, workbenchCleanupActions,
-  explicitWorkbenchActions, adoption, prepareConflictsWithGit, webSettingsInWorkbench = true,
+  explicitWorkbenchActions, keepOtherWindowsOnAdoption, adoption, prepareConflictsWithGit, webSettingsInWorkbench = true,
   localizeLabel = label => label,
   openSessionMenu, canOpenGroupMenu, openGroupMenu, openPaneMenu, dissolveGroup, onWorkbenchArchived,
 }: Services) {
@@ -564,7 +564,7 @@ export function createComparisonWorkbench(React: ReactHost, {
 
   return function ComparisonWorkbench({
     intent, sourceTitle, onOpen, onExit, onVisibleSession, onVisibleRun, onOpenGroup, onOpenSession,
-    onStandaloneRun, onStandalone, onOrdinary, onWeb,
+    onStandaloneRun, onStandalone, onOrdinary, onWeb, onWebSitesSaved,
     SessionProvider, renderFactorySlot, renderToolsTrigger, nativeLinkSidebar,
   }: WorkbenchProps): any {
     const continueHereHint = '沿用原工作目录'
@@ -2334,6 +2334,7 @@ export function createComparisonWorkbench(React: ReactHost, {
     function saveWebsiteSettings(draft: ComparisonSettings): void {
       try {
         const { sites } = saveWebChatSites(settingsSites)
+        onWebSitesSaved?.(sites)
         sitesBaseline.current = JSON.stringify(sites)
         setSettingsSites(sites)
         setWebsiteError('')
@@ -3501,6 +3502,11 @@ export function createComparisonWorkbench(React: ReactHost, {
             runId, routeId: route.id, sourceHead: step.commit, targetHead: preview.target.head,
           })
           if (!state.ready) throw new Error('未在所选窗口找到这次预览对应的 Git 冲突。请核对工作树和提交。')
+          if (integration.conflictModel) {
+            const selection = availableModels.find(model => modelKey(model) === integration.conflictModel)
+            if (!selection) throw new Error('所选模型已不可用，请重新选择。')
+            await call(standalone ? 'layout.model.select' : 'task.model.select', {sessionId: route.sessionId, selection})
+          }
           verified = true
         }, failure => setIntegration({ ...integration, error: errorText(failure) })).then(() => {
           if (verified) handOffConflict(route, step, plan.prompt)
@@ -3823,6 +3829,11 @@ export function createComparisonWorkbench(React: ReactHost, {
               nativeConflict.waiting && h('p', null, nativeConflict.waiting),
               nativeConflict.instructions && h('ol', null, ...nativeConflict.instructions.map(instruction =>
                 h('li', { key: instruction }, instruction))),
+              nativeConflict.prompt && gitResolver && availableModels.length > 0 &&
+                h('label', null, '处理模型 ', select('处理模型', review.conflictModel ?? '',
+                  value => setIntegration({ ...review, conflictModel: value || undefined }),
+                  [option('', gitResolver.model ? '沿用 ' + modelLabel(gitResolver.model) : '在窗口选择模型'),
+                    ...availableModels.map(model => option(modelKey(model), modelLabel(model)))], working)),
               nativeConflict.prompt && gitResolver && dialogButton('核对 Git 冲突并准备请求',
                 () => handOffConflict(gitResolver, conflictStep), working, true)) :
             resolver ? h('div', { className: mp('actions') },
@@ -5395,7 +5406,7 @@ export function createComparisonWorkbench(React: ReactHost, {
 
       function collaborationSettings(): any {
         return [
-          section('采纳结果后',
+          !keepOtherWindowsOnAdoption && section('采纳结果后',
             h('div', { className: cls('settings-checks') + ' ' + cls('settings-wide') },
               checkbox('采纳后取消其他窗口的待发广播', draft.stopOthersOnSelect, stopOthersOnSelect => patchSettings({ stopOthersOnSelect }))),
             h('small', { className: cls('settings-note') + ' ' + cls('settings-wide') }, '已开始的轮次会继续运行。')),
@@ -5834,9 +5845,7 @@ export function createComparisonWorkbench(React: ReactHost, {
     h('header', { className: mp('header') },
       h('div', { className: mp('header-leading') },
         h('h1', { className: mp('title'), ref: workbenchHeading, tabIndex: -1 }, currentGroup
-          ? button(currentGroup.title, toggleHistory, {
-            className: cls('group-title'), title: currentGroup.title, 'aria-expanded': historyOpen, disabled: working,
-          })
+          ? h('span', { className: cls('group-title'), title: currentGroup.title }, currentGroup.title)
           : localizeLabel(BRAND_NAME)),
         currentRun?.archivedAt && h('span', { className: cls('muted'), title: '恢复工作台后可继续操作' }, '已归档'),
         currentRun && tab === 'conversation' && (standalone || expandedPaneCount > 1 || canManageWindows || showDetachedWindows) &&

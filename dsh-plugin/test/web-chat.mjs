@@ -218,16 +218,22 @@ test('a fill-only guest reports unconfirmed filling even after navigation to a s
   } finally { close() }
 })
 
-test('a partial broadcast keeps the draft and selects only sites that can be retried', async t => {
+function webBroadcastFixture(t) {
   const originalStorage = Object.getOwnPropertyDescriptor(globalThis, 'localStorage')
   t.after(() => {
     if (originalStorage) Object.defineProperty(globalThis, 'localStorage', originalStorage)
     else delete globalThis.localStorage
   })
   const sites = webChatPresets.slice(0, 4).map((site, index) => ({ ...site, id: String(index) }))
+  const storage = new Map([['dsh-multipane.web-chat', JSON.stringify({layout: 'quad', sites})]])
   Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: {
-    getItem: () => JSON.stringify({layout: 'quad', sites}),
+    getItem: key => storage.get(key) ?? null,
+    setItem: (key, value) => storage.set(key, value),
   } })
+  return sites
+}
+
+function webBroadcastView(getBrowser = () => ({})) {
   let cursor = 0
   const slots = []
   const React = {
@@ -250,9 +256,8 @@ test('a partial broadcast keeps the draft and selects only sites that can be ret
     if (!node || typeof node !== 'object') return
     return test(node) ? node : node.children.map(child => find(child, test)).find(Boolean)
   }
-  let browser
-  const WebChat = createWebChatWorkbench(React, undefined, undefined, () => browser)
-  function render() {
+  const WebChat = createWebChatWorkbench(React, undefined, undefined, getBrowser)
+  return function render() {
     cursor = 0
     const tree = WebChat({onBack() {}})
     return {
@@ -264,6 +269,12 @@ test('a partial broadcast keeps the draft and selects only sites that can be ret
       editor: find(tree, node => node.props?.onSave)?.props,
     }
   }
+}
+
+test('a partial broadcast keeps the draft and selects only sites that can be retried', async t => {
+  const sites = webBroadcastFixture(t)
+  let browser
+  const render = webBroadcastView(() => browser)
   assert.equal(render().composer, undefined, 'a host without an embedded browser cannot broadcast to websites')
   browser = {}
   const calls = []
@@ -328,6 +339,96 @@ test('a partial broadcast keeps the draft and selects only sites that can be ret
   assert.equal(render().composer.text, '')
   assert.deepEqual(render().composer.selectedPaneIds, ['0', '1', '2'], 'explicitly clearing restores manual recipient choices')
   assert.ok(sites.every(({id}) => !render().pane(id).result))
+})
+
+test('a reloaded broadcast restores its draft, recipients and delivery status without resending', async t => {
+  const sites = webBroadcastFixture(t)
+  const render = webBroadcastView()
+  render().composer.onTextChange('draft across reload')
+  render().pane('3').toggle(false)
+  let restored = webBroadcastView()
+  assert.equal(restored().composer.text, 'draft across reload')
+  assert.deepEqual(restored().composer.selectedPaneIds, ['0', '1', '2'])
+  restored().composer.onSelectRecipient('3', true)
+  assert.equal(restored().pane('3').checked, true)
+  restored().pane('3').toggle(false)
+
+  const calls = []
+  const pending = Promise.withResolvers()
+  const dispatches = restored().pane('0').dispatches
+  for (const [id, result] of [['0', {status: 'sent'}], ['1', {status: 'unavailable'}], ['2', pending.promise]]) {
+    dispatches.set(id, async text => {
+      calls.push([id, text])
+      return result
+    })
+  }
+  restored().composer.onSend()
+  const interrupted = webBroadcastView()
+  assert.equal(interrupted().composer.text, 'draft across reload')
+  assert.deepEqual(interrupted().composer.selectedPaneIds, [], 'nothing is known safe to retry yet')
+  assert.deepEqual(sites.map(({id}) => interrupted().pane(id).result?.status),
+    ['uncertain', 'uncertain', 'uncertain', undefined])
+  let unexpectedDispatches = 0
+  interrupted().pane('0').dispatches.set('0', async () => {
+    unexpectedDispatches += 1
+    return {status: 'sent'}
+  })
+  interrupted().composer.onSend()
+  await setImmediate()
+
+  const partial = webBroadcastView()
+  assert.equal(unexpectedDispatches, 0, 'an interrupted delivery cannot be retried by default')
+  assert.deepEqual(calls, ['0', '1', '2'].map(id => [id, 'draft across reload']))
+  assert.deepEqual(partial().composer.selectedPaneIds, ['1'])
+  assert.deepEqual(sites.map(({id}) => partial().pane(id).result?.status), ['sent', 'unavailable', 'uncertain', undefined])
+  pending.resolve({status: 'uncertain'})
+  await setImmediate()
+
+  restored = webBroadcastView()
+  assert.equal(restored().composer.text, 'draft across reload')
+  assert.deepEqual(restored().composer.selectedPaneIds, ['1'])
+  assert.deepEqual(sites.map(({id}) => restored().pane(id).result?.status), ['sent', 'unavailable', 'uncertain', undefined])
+  restored().clear()
+  const cleared = webBroadcastView()
+  assert.equal(cleared().composer.text, '')
+  assert.deepEqual(cleared().composer.selectedPaneIds, ['0', '1', '2'])
+  assert.ok(sites.every(({id}) => !cleared().pane(id).result))
+})
+
+test('a reloaded successful broadcast can clear its retained delivery status', async t => {
+  const sites = webBroadcastFixture(t)
+  const render = webBroadcastView()
+  const dispatches = render().pane('0').dispatches
+  for (const {id} of sites) dispatches.set(id, async () => ({status: 'sent'}))
+  render().composer.onTextChange('all sent')
+  render().composer.onSend()
+  await setImmediate()
+  const reloaded = webBroadcastView()
+  assert.deepEqual(sites.map(({id}) => reloaded().pane(id).result?.status), ['sent', 'sent', 'sent', 'sent'])
+  assert.equal(typeof reloaded().clear, 'function', 'successful delivery can still be cleared')
+  reloaded().clear()
+  const cleared = webBroadcastView()
+  assert.equal(cleared().composer.text, '')
+  assert.ok(sites.every(({id}) => !cleared().pane(id).result))
+})
+
+test('replacing or removing a site clears its exclusion while other recipient choices survive reload', t => {
+  const sites = webBroadcastFixture(t)
+  const render = webBroadcastView()
+  const saveSites = next => {
+    render().settings()
+    const saved = saveWebChatSettings({layout: 'quad', sites: next})
+    render().editor.onSave(saved)
+  }
+  render().pane('0').toggle(false)
+  render().pane('1').toggle(false)
+  render().pane('2').toggle(false)
+  assert.deepEqual(render().composer.selectedPaneIds, ['3'])
+  saveSites(sites.slice(1).map(site => site.id === '2' ? {...site, url: 'https://replacement.example/'} : site))
+  assert.deepEqual(render().composer.selectedPaneIds, ['2', '3'])
+  saveSites(sites)
+  assert.deepEqual(render().composer.selectedPaneIds, ['0', '2', '3'])
+  assert.deepEqual(webBroadcastView()().composer.selectedPaneIds, ['0', '2', '3'])
 })
 
 test('a fresh web workspace has all Qask presets in order; saved choices can remove any or all of them', () => {
